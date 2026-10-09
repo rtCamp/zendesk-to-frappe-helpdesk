@@ -1,0 +1,325 @@
+"""Phase 6: plan and apply, a second run that changes nothing, rules imported disabled, guarded clean
+commands, and the reconciliation report.
+
+The gate: a second run is a no-op, and the plan's counts match what apply writes."""
+
+import json
+from unittest.mock import patch
+
+import click
+import frappe
+from frappe.tests import UnitTestCase
+
+from zendesk_migrator.zendesk_migration import plan as plan_module
+from zendesk_migrator.zendesk_migration import targets
+from zendesk_migrator.zendesk_migration.plan import (
+    PlanError,
+    Planner,
+    apply,
+    approve,
+    body_hash,
+    build_plan,
+    check_applicable,
+    counted,
+)
+from zendesk_migrator.zendesk_migration.profile import use_profile
+from zendesk_migrator.zendesk_migration.reconcile import reconcile
+from zendesk_migrator.zendesk_migration.utils import guard_destructive
+
+from .fingerprint import clean_all, deterministic_names, differences, fingerprint
+from .test_step_tickets import reset_ticket_sequence
+from .utils import DUMMY_PROFILE, StepTestCase, extended_or_skip
+
+
+def fake_plan(**over):
+    plan = {
+        "version": plan_module.PLAN_VERSION,
+        "site": frappe.local.site,
+        "profile": {"name": "dummy", "path": "", "hash": plan_module.profile_hash(plan_module.active_profile())},
+        "steps": ["tag"],
+        "options": {},
+        "source_counts": {"tags": 3},
+        "site_counts": {"Tag": 5},
+        "doctypes": {"Tag": {"create": 1, "skip": 2}},
+        "collisions": [],
+        "left_out": {},
+    }
+    plan.update(over)
+    return plan
+
+
+class TestPlanFile(UnitTestCase):
+    """An approved plan runs only as approved, for the site, profile, export and data it was made from."""
+
+    def setUp(self):
+        use_profile(DUMMY_PROFILE)
+        self.site_counts = patch.object(plan_module, "site_counts", return_value={"Tag": 5})
+        self.source = patch.object(plan_module, "source_counts", return_value={"tags": 3})
+        self.connect = patch.object(plan_module, "connect_source")
+        for p in (self.site_counts, self.source, self.connect):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_an_approved_plan_passes(self):
+        check_applicable(approve(fake_plan(), "reviewer"))
+
+    def test_refusals(self):
+        approved = approve(fake_plan(), "reviewer")
+        edited = {**approved, "doctypes": {"Tag": {"create": 9, "skip": 2}}}
+        cases = {
+            "not approved": (fake_plan(), "not approved"),
+            "edited after approval": (edited, "changed after it was approved"),
+            "another site": (approve(fake_plan(site="other.localhost")), "made for other.localhost"),
+            "another profile": (
+                approve(fake_plan(profile={"name": "x", "path": "x.yaml", "hash": "0"})),
+                "profile changed",
+            ),
+            "site changed": (approve(fake_plan(site_counts={"Tag": 4})), "changed since the plan was made"),
+            "export changed": (approve(fake_plan(source_counts={"tags": 2})), "changed since the plan was made"),
+        }
+        for label, (plan, message) in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(PlanError, message):
+                check_applicable(plan)
+
+    def test_the_approval_covers_the_whole_plan(self):
+        plan = approve(fake_plan(), "reviewer")
+        self.assertEqual(plan["approval"]["hash"], body_hash(fake_plan()))
+        self.assertNotEqual(body_hash(fake_plan(options={"rules_active": True})), plan["approval"]["hash"])
+
+
+class TestPlannerCounting(UnitTestCase):
+    def test_a_record_two_steps_want_is_created_once(self):
+        planner = Planner(conn=None)
+        planner.count("User", {"a@x.test", "b@x.test"}, set())  # agents
+        planner.count("User", {"b@x.test", "c@x.test"}, {"c@x.test"})  # customers: b is planned, c exists
+        self.assertEqual((planner.create["User"], planner.skip["User"]), (2, 2))
+
+    def test_collisions_under_stop_plan_no_ticket_rows(self):
+        import datetime
+
+        created = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
+        pages = iter([[(7, created), (8, created)], []])
+        local = [(7, datetime.datetime(2000, 1, 1))]  # ticket 7 on the site is another ticket
+        for on_collision, tickets in (("stop", 0), ("skip", 1)):
+            pages = iter([[(7, created), (8, created)], []])
+            planner = Planner(conn=None, options={"on_collision": on_collision})
+            answers = {"pages": pages}
+
+            def rows(query, params=None, answers=answers):
+                if "ORDER BY id LIMIT" in query:
+                    return next(answers["pages"])
+                if "FILTER (WHERE public)" in query:
+                    return [(2, 1, 0, 0)]
+                return []
+
+            with (
+                patch.object(planner, "rows", rows),
+                patch.object(planner, "site_ticket_creations", return_value=dict(local)),
+                patch.object(plan_module, "existing", return_value=set()),
+            ):
+                planner.plan_tickets()
+            with self.subTest(on_collision):
+                self.assertEqual(planner.collisions, [7])
+                self.assertEqual(planner.create["HD Ticket"], tickets)
+                self.assertEqual(planner.create["Communication"], 2 * tickets)
+
+    def test_tags_only_tickets_carry_are_planned(self):
+        import datetime
+
+        created = datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)
+        pages = iter([[(9, created)], []])
+
+        def rows(query, params=None):
+            if "ORDER BY id LIMIT" in query:
+                return next(pages)
+            if "FILTER (WHERE public)" in query:
+                return [(1, 0, 0, 0)]
+            if "jsonb_array_elements_text" in query:
+                return [("vip",), ("refund",)]
+            return []
+
+        planner = Planner(conn=None, options={"on_collision": "stop"})
+        planner.planned["Tag"] = {"refund"}  # the tag step creates it already
+        with (
+            patch.object(planner, "rows", rows),
+            patch.object(planner, "site_ticket_creations", return_value={}),
+            patch.object(plan_module, "existing", return_value=set()),
+        ):
+            planner.plan_tickets()
+        self.assertEqual((planner.create["Tag"], planner.skip["Tag"]), (1, 1))
+
+
+class TestDestructiveGuard(UnitTestCase):
+    def test_clean_commands_run_only_on_listed_sites(self):
+        target = "zendesk_migrator.zendesk_migration.utils.read_config"
+        with patch(target, return_value={"migration": {"clean_sites": [frappe.local.site]}}):
+            guard_destructive()
+        for config in ({}, {"migration": {"clean_sites": ["other.localhost"]}}):
+            with patch(target, return_value=config), self.assertRaisesRegex(click.UsageError, "clean_sites"):
+                guard_destructive()
+
+    def test_every_clean_command_is_guarded_and_asks_for_yes(self):
+        import inspect
+
+        from zendesk_migrator.zendesk_migration import migrate_zendesk
+
+        cleans = [
+            (group, command)
+            for group in migrate_zendesk.commands.values()
+            if isinstance(group, click.Group)
+            for name, command in group.commands.items()
+            if name.startswith("clean")
+        ]
+        self.assertEqual(len(cleans), 9)
+        for group, command in cleans:
+            with self.subTest(f"{group.name} {command.name}"):
+                self.assertIn("--yes", [opt for param in command.params for opt in param.opts])
+                self.assertIn("guard_destructive()", inspect.getsource(command.callback.__wrapped__))
+
+
+class TestPlanApply(StepTestCase):
+    """Plan, approve and apply on a clean site, then plan and apply again: the gate."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        clean_all(cls.src)
+        reset_ticket_sequence()
+        cls.plan = build_plan()
+        with deterministic_names():
+            cls.result = apply(approve(cls.plan, "test"))
+        cls.after_first = fingerprint(cls.src)
+        cls.second_plan = build_plan()
+        with deterministic_names():
+            cls.second_result = apply(approve(cls.second_plan, "test"))
+        cls.after_second = fingerprint(cls.src)
+
+    def test_apply_writes_what_the_plan_counted(self):
+        self.assertEqual(self.result["errors"], 0)
+        self.assertEqual(self.result["differences"], {})
+        self.assertEqual(self.plan["doctypes"]["HD Ticket"]["create"], self.src.value("SELECT count(*) FROM {tickets}"))
+        self.assertGreater(self.plan["doctypes"]["File"]["create"], 1000)
+
+    def test_the_plan_lists_what_it_leaves_out(self):
+        left_out = self.plan["left_out"]
+        self.assertEqual(len(left_out["agents without an email"]), 2)
+        # "my teams", a specific organization, and hours since solved without helpdesk_extended.
+        self.assertEqual(len(left_out["views for manual review"]), 2 if targets.extended() else 3)
+        self.assertEqual(len(left_out["end users without an email"]), 3)
+
+    def test_second_plan_creates_nothing(self):
+        creates = {d: c["create"] for d, c in self.second_plan["doctypes"].items() if c["create"]}
+        self.assertEqual(creates, {})
+
+    def test_second_run_is_a_no_op(self):
+        self.assertEqual(self.second_result["errors"], 0)
+        self.assertEqual({d: n for d, n in self.second_result["written"].items() if n}, {})
+        self.assertEqual(differences(self.after_first, self.after_second), {})
+
+    def test_macros_are_named_after_their_zendesk_id(self):
+        from zendesk_migrator.zendesk_migration.macros.migrate import macro_name
+
+        extended_or_skip()
+        ids = [str(r["id"]) for r in self.src.rows("SELECT id FROM {macros}")]
+        self.assertEqual(frappe.db.count(targets.MACRO, {"name": ["in", [macro_name(i) for i in ids]]}), len(ids))
+
+    def test_rules_are_imported_disabled(self):
+        extended_or_skip()
+        disabled = targets.RULE_FIELDS["disabled"]
+        self.assertEqual(frappe.db.count(targets.TRIGGER, {disabled: 0}), 0)
+        self.assertEqual(frappe.db.count(targets.AUTOMATION, {disabled: 0}), 0)
+
+    def test_features_without_helpdesk_extended_are_listed(self):
+        targets.reset()
+        if targets.extended():
+            self.skipTest("helpdesk_extended is installed on this site")
+        skipped = self.plan["left_out"]["skipped without helpdesk_extended"]
+        for feature in ("trigger categories", "triggers", "automations", "macros", "ticket triage rows"):
+            self.assertTrue(any(feature in item for item in skipped), feature)
+        self.assertTrue(all(targets.SKIP_REASON in item for item in skipped))
+        restricted = [k for k in self.plan["left_out"] if k.startswith("views imported without their team restriction")]
+        self.assertTrue(restricted)
+        self.assertEqual(reconcile(sample=1)["skipped_features"], targets.skipped_features())
+
+    def test_reconciliation_finds_everything(self):
+        report = reconcile(sample=40)
+        self.assertEqual(report["missing"], {})
+        self.assertEqual(report["samples"]["tickets"]["mismatches"], [])
+        self.assertEqual(report["samples"]["customers"]["mismatches"], [])
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["samples"]["tickets"]["checked"], 40)
+
+    def test_an_old_plan_is_refused(self):
+        with self.assertRaisesRegex(PlanError, "changed since the plan was made"):
+            check_applicable(approve(self.plan, "test"))
+
+    def test_counted_doctypes_cover_the_plan(self):
+        self.assertLessEqual(set(self.plan["doctypes"]), set(counted()))
+        json.dumps(self.plan, default=str)  # the plan file is plain JSON
+
+
+class TestActivateRules(StepTestCase):
+    def test_activate_turns_on_what_zendesk_has_active(self):
+        from zendesk_migrator.zendesk_migration.automation.migrate import AutomationMigration, activate_automations
+        from zendesk_migrator.zendesk_migration.triggers.migrate import TriggerMigration, activate_triggers
+
+        extended_or_skip()
+        disabled = targets.RULE_FIELDS["disabled"]
+        for doctype, migration, activate, table in (
+            (targets.TRIGGER, TriggerMigration, activate_triggers, "{triggers}"),
+            (targets.AUTOMATION, AutomationMigration, activate_automations, "{automations}"),
+        ):
+            if not frappe.db.count(doctype):
+                self.run_step(migration)
+            frappe.db.sql(f"UPDATE `tab{doctype}` SET `{disabled}` = 1")  # nosemgrep
+            names = activate(migration())
+            active = {str(r["id"]) for r in self.src.rows(f"SELECT id FROM {table} WHERE active")}
+            self.assertEqual(set(names), active & set(frappe.get_all(doctype, pluck="name")))
+            enabled = set(frappe.get_all(doctype, {disabled: 0}, pluck="name"))
+            self.assertEqual(enabled, set(names))
+
+
+class TestReconcileFindsGaps(StepTestCase):
+    def test_a_missing_ticket_is_reported(self):
+        from .fingerprint import run_full_migration
+
+        if frappe.db.count("HD Ticket") < self.src.value("SELECT count(*) FROM {tickets}"):
+            clean_all(self.src)
+            reset_ticket_sequence()
+            run_full_migration()
+        last = self.src.value("SELECT max(id) FROM {tickets}")
+        frappe.db.delete("HD Ticket", last)
+        frappe.db.commit()
+        report = reconcile(sample=5)
+        # The ticket, and with it the replies, notes and files a plan would write for it again.
+        self.assertEqual(report["missing"]["HD Ticket"], 1)
+        self.assertFalse(report["ok"])
+
+
+class TestMacrosMigratedBefore(StepTestCase):
+    """Macros migrated before they had stable names are found by the Zendesk id in their description."""
+
+    def test_not_added_again(self):
+        from zendesk_migrator.zendesk_migration.macros.migrate import MacrosMigration, macro_name
+
+        extended_or_skip()
+        if not frappe.db.count(targets.MACRO):
+            self.run_step(MacrosMigration)
+        zendesk_id = str(self.src.value("SELECT min(id) FROM {macros}"))
+        legacy = "legacy-random-name"
+        frappe.db.delete(targets.MACRO, legacy)
+        frappe.db.sql(f"UPDATE `tab{targets.MACRO}` SET name = %s WHERE name = %s", (legacy, macro_name(zendesk_id)))
+        frappe.db.commit()
+        try:
+            before = frappe.db.count(targets.MACRO)
+            planner = Planner(self.src.conn)
+            planner.plan_macros()
+            self.assertEqual(planner.create[targets.MACRO], 0)
+            self.assertEqual(self.run_step(MacrosMigration), 0)
+            self.assertEqual(frappe.db.count(targets.MACRO), before)
+        finally:
+            frappe.db.delete(targets.MACRO, macro_name(zendesk_id))
+            frappe.db.sql(
+                f"UPDATE `tab{targets.MACRO}` SET name = %s WHERE name = %s", (macro_name(zendesk_id), legacy)
+            )
+            frappe.db.commit()
