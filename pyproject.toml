@@ -1,5 +1,5 @@
 [project]
-name = "zendesk_migrator"
+name = "frappe_zendesk_helpdesk_migrator"
 authors = [
     { name = "rtCamp", email = "frappe@rtcamp.com"}
 ]
@@ -8,10 +8,9 @@ requires-python = ">=3.14"
 readme = "README.md"
 dynamic = ["version"]
 dependencies = [
-    "rich",
-    "pandas",
-    "minio",
-    "psycopg2-binary"
+    "rich==15.0.0",
+    "pandas==3.0.6",
+    "psycopg2-binary==2.9.13",
     # "frappe~=16.0.0" # Installed and managed by bench.
 ]
 

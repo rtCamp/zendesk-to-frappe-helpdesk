@@ -1,0 +1,121 @@
+<template>
+  <section class="flex flex-col gap-4">
+    <h2 class="text-lg font-semibold text-ink-gray-9">Zendesk export (PostgreSQL)</h2>
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <FieldInput v-for="f in SOURCE" :key="f[0]" :field="f" />
+    </div>
+    <div class="flex flex-wrap items-center gap-3">
+      <Button
+        :variant="S.test?.ok ? 'outline' : 'solid'"
+        label="Save and test"
+        :loading="S.busy === 'Testing the connection'"
+        :disabled="!!S.busy"
+        @click="actions.saveAndTest"
+      />
+      <Badge v-if="S.test" :theme="S.test.ok ? 'green' : 'red'" :label="S.test.ok ? 'Connected' : 'Not connected'" />
+    </div>
+    <div v-if="S.test?.error" class="rounded-lg bg-surface-red-1 p-3 font-mono text-p-sm text-ink-red-4">
+      {{ S.test.error }}
+    </div>
+    <div v-if="S.test?.ok" class="max-w-lg overflow-hidden rounded-lg border border-outline-gray-2">
+      <div
+        v-for="[k, v] in facts"
+        :key="k"
+        class="flex gap-3 border-t border-outline-gray-1 px-3.5 py-2 text-p-sm first:border-t-0"
+      >
+        <span class="w-40 shrink-0 text-ink-gray-5">{{ k }}</span>
+        <span class="tabular-nums text-ink-gray-8">{{ v }}</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
+    <div>
+      <h2 class="text-lg font-semibold text-ink-gray-9">Zendesk API</h2>
+      <p class="text-p-sm text-ink-gray-5">
+        Optional: used to download attachments when the Zendesk account requires sign-in (sent only to its own
+        hosts), and inline images.
+      </p>
+    </div>
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <FieldInput v-for="f in API" :key="f[0]" :field="f" />
+    </div>
+  </section>
+
+  <section class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
+    <h2 class="text-lg font-semibold text-ink-gray-9">Target site</h2>
+    <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+      <div class="overflow-hidden rounded-lg border border-outline-gray-2">
+        <div class="flex justify-between bg-surface-gray-1 px-3.5 py-2 text-p-sm text-ink-gray-5">
+          <span>App</span><span>Version</span>
+        </div>
+        <div
+          v-for="a in S.server.site.apps"
+          :key="a.name"
+          class="flex justify-between border-t border-outline-gray-1 px-3.5 py-2 text-p-sm"
+        >
+          <span class="font-mono text-ink-gray-8">{{ a.name }}</span>
+          <span class="tabular-nums text-ink-gray-5">{{ a.version }}</span>
+        </div>
+      </div>
+      <div class="overflow-hidden rounded-lg border border-outline-gray-2">
+        <div class="flex bg-surface-gray-1 px-3.5 py-2 text-p-sm text-ink-gray-5">
+          <span class="flex-1">Record type</span><span class="w-44">Supported</span>
+        </div>
+        <div
+          v-for="[label, needsExtended] in CAPABILITIES"
+          :key="label"
+          class="flex items-center border-t border-outline-gray-1 px-3.5 py-2 text-p-sm"
+        >
+          <span class="flex-1 text-ink-gray-8">{{ label }}</span>
+          <span class="w-44">
+            <Badge
+              :theme="!needsExtended || extended ? 'green' : 'gray'"
+              :label="!needsExtended || extended ? 'Yes' : 'Needs helpdesk_extended'"
+            />
+          </span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <StepNav label="Continue" :enabled="!!S.test?.ok || S.server.tables.length > 0" @next="go(1)" />
+</template>
+
+<script setup>
+import { Badge, Button } from "frappe-ui";
+import { computed } from "vue";
+import { S, actions, go } from "../connector";
+import FieldInput from "./FieldInput.vue";
+import StepNav from "./StepNav.vue";
+
+// [Settings field, label, input type]
+const SOURCE = [
+  ["host", "Host", "text"],
+  ["port", "Port", "number"],
+  ["database", "Database", "text"],
+  ["schema", "Schema", "text"],
+  ["username", "Username", "text"],
+  ["password", "Password", "password"],
+];
+const API = [
+  ["zendesk_email", "Zendesk admin email", "text"],
+  ["zendesk_token", "Zendesk API token", "password"],
+];
+// [record type, needs helpdesk_extended]
+const CAPABILITIES = [
+  ["Tickets, comments, attachments", false],
+  ["Customers, agents, teams", false],
+  ["Tags, views", false],
+  ["Triggers, automations, macros", true],
+  ["View team restrictions", true],
+];
+
+const extended = computed(() => S.server.site.extended);
+const facts = computed(() => [
+  ["Server", S.test.server],
+  ["Schema", S.test.schema],
+  ["Session", S.test.readonly ? "read only" : "read and write"],
+  ["Tables and views", S.test.tables],
+]);
+</script>

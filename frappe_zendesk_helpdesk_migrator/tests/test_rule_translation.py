@@ -1,0 +1,377 @@
+"""Golden tests for rule translation: given these Zendesk trigger and automation rules, expect this output.
+
+None as the expected output means the condition or action has no exact Helpdesk equivalent, so the whole rule
+is left out and reported."""
+
+from unittest.mock import patch
+
+from frappe.tests import UnitTestCase
+
+from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.automation.migrate import AutomationMigration
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import use_profile
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.rule_translation import (
+    AUTOMATION,
+    TRIGGER,
+    RuleTranslator,
+    Untranslatable,
+)
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.triggers.migrate import TriggerMigration
+
+from .test_logic import DUMMY, bare
+
+TRIAGE = targets.TRIAGE_FIELDS
+
+FIELDS = {
+    "26440216690203": {"key": None, "title": "Category"},
+    "26440354760475": {"key": None, "title": "Payout Subcategory"},
+    "500": {"key": "ml_triage_sentiment", "title": "Sentiment"},
+    "501": {"key": "ml_triage_intent_confidence", "title": "Intent confidence"},
+}
+USERS = {"7": "agent@example.test", "8": "jane@example.test"}
+
+
+def setUpModule():
+    use_profile(DUMMY)
+
+
+def translator(context):
+    return RuleTranslator(
+        context,
+        DUMMY,
+        group_id_map={"10": "Support"},
+        ticket_field_id_map=FIELDS,
+        user_email=lambda user_id: USERS.get(user_id, ""),
+        ticket_columns={"name", "subject", "ticket_type"},
+    )
+
+
+def condition(context, c):
+    try:
+        return translator(context).conditions([c])
+    except Untranslatable:
+        return None
+
+
+def action(context, a):
+    try:
+        return translator(context).action(a)
+    except Untranslatable:
+        return None
+
+
+def row(sub_category, value="", category="Ticket", subject="", message=""):
+    return {"category": category, "sub_category": sub_category, "value": value, "subject": subject, "message": message}
+
+
+# Conditions both contexts translate the same way.
+SHARED_CONDITIONS = [
+    [{"field": "status", "operator": "is", "value": "pending"}, [["Ticket", "status", "==", "Pending"]]],
+    # A list in Zendesk's order: Helpdesk compares statuses by its own order, which differs per site.
+    [
+        {"field": "status", "operator": "less_than", "value": "solved"},
+        [["Ticket", "status", "in", "New,Open,Pending,Hold"]],
+    ],
+    [
+        {"field": "custom_status_id", "operator": "greater_than", "value": "pending"},
+        [["Ticket", "status", "in", "Hold,Solved,Closed"]],
+    ],
+    [{"field": "group_id", "operator": "is", "value": "10"}, [["Ticket", "agent_group", "==", "Support"]]],
+    [{"field": "group_id", "operator": "is", "value": "99"}, None],
+    [{"field": "group_id", "operator": "is", "value": "current_groups"}, None],
+    [{"field": "priority", "operator": "is", "value": "normal"}, [["Ticket", "priority", "==", "Medium"]]],
+    [
+        {"field": "priority", "operator": "greater_than", "value": "normal"},
+        [["Ticket", "priority", "in", "High,Urgent"]],
+    ],
+    [{"field": "priority", "operator": "greater_than", "value": "urgent"}, None],
+    [{"field": "type", "operator": "is", "value": "incident"}, [["Ticket", "ticket_type", "==", "Incident"]]],
+    [{"field": "assignee_id", "operator": "is", "value": ""}, [["Ticket", "_assignee", "is", "not set"]]],
+    [{"field": "assignee_id", "operator": "is_not", "value": ""}, [["Ticket", "_assignee", "is", "set"]]],
+    [
+        {"field": "assignee_id", "operator": "is_not", "value": "7"},
+        [["Ticket", "_assignee", "!=", "agent@example.test"]],
+    ],
+    [{"field": "assignee_id", "operator": "is", "value": "404"}, None],
+    [{"field": "requester_id", "operator": "is", "value": "8"}, [["Ticket", "raised_by", "==", "jane@example.test"]]],
+    [
+        {"field": "current_tags", "operator": "includes", "value": "vip urgent"},
+        [["Ticket", "_tags", "in", "vip,urgent"]],
+    ],
+    [
+        {"field": "current_tags", "operator": "not_includes", "value": "no_close"},
+        [["Ticket", "_tags", "not in", "no_close"]],
+    ],
+    [{"field": "ticket_is_public", "operator": "is", "value": "private"}, None],
+    [{"field": "satisfaction_score", "operator": "is", "value": "good"}, [["Ticket", "feedback_rating", "==", 0.8]]],
+    [
+        {"field": "satisfaction_score", "operator": "is", "value": "offered"},
+        [["Ticket", targets.SATISFACTION_OFFERED, "==", "Yes"]],
+    ],
+    [
+        {"field": "custom_fields_501", "operator": "is", "value": "intent_confidence__high"},
+        [["AI Triage", TRIAGE["confidence_intent"], "==", 0.9]],
+    ],
+    [
+        {"field": "custom_fields_500", "operator": "is", "value": "sentiment__negative"},
+        [["AI Triage", TRIAGE["sentiment"], "==", "Negative"]],
+    ],
+    [
+        {"field": "custom_fields_26440216690203", "operator": "is", "value": "payout"},
+        [["Ticket", "ticket_type", "==", "Payout"]],
+    ],
+    # No ticket field mapped for the subcategory.
+    [{"field": "custom_fields_26440354760475", "operator": "is", "value": "payout_delay"}, None],
+    [
+        {"field": "subject_includes_word", "operator": "includes", "value": "refund chargeback"},
+        [[["Ticket", "subject", "like", "refund"], "or", ["Ticket", "subject", "like", "chargeback"]]],
+    ],
+    [{"field": "current_via_id", "operator": "is", "value": "4"}, None],
+]
+
+TRIGGER_CONDITIONS = [
+    [{"field": "update_type", "operator": "is", "value": "Create"}, [["Ticket", "_ticket_event", "is", "created"]]],
+    [{"field": "status", "operator": "changed", "value": None}, [["Ticket", "status", "changed", ""]]],
+    [
+        {"field": "assignee_id", "operator": "is", "value": "current_user"},
+        [["Ticket", "_assignee", "==", "(current-user)"]],
+    ],
+    [{"field": "role", "operator": "is", "value": "end_user"}, [["Current User", "", "==", "(end-user)"]]],
+    [{"field": "comment_is_public", "operator": "is", "value": "true"}, [["Ticket", "_communication", "is", "added"]]],
+    [
+        {"field": "comment_includes_word", "operator": "includes", "value": "refund"},
+        [[["Ticket", "_communication_text", "like", "refund"], "or", ["Ticket", "_comment_text", "like", "refund"]]],
+    ],
+    # Always true in Helpdesk: left out of the leaves without changing what matches.
+    [{"field": "ticket_is_public", "operator": "is", "value": "public"}, []],
+    [{"field": "SOLVED", "operator": "greater_than", "value": "24"}, None],
+]
+
+AUTOMATION_CONDITIONS = [
+    [
+        {"field": "SOLVED", "operator": "greater_than", "value": "24"},
+        [["Ticket", "_hours_since_status_Solved", ">", "24"]],
+    ],
+    [{"field": "update_type", "operator": "is", "value": "Create"}, None],
+    [{"field": "status", "operator": "changed", "value": None}, None],
+    [{"field": "assignee_id", "operator": "is", "value": "current_user"}, None],
+    [{"field": "role", "operator": "is", "value": "end_user"}, None],
+    [{"field": "comment_is_public", "operator": "is", "value": "true"}, None],
+]
+
+SHARED_ACTIONS = [
+    [{"field": "status", "value": "pending"}, row("status", "Pending")],
+    [{"field": "priority", "value": "normal"}, row("priority", "Medium")],
+    [{"field": "type", "value": "task"}, row("ticket_type", "Task")],
+    [{"field": "group_id", "value": "10"}, row("agent_group", "Support")],
+    [{"field": "group_id", "value": "99"}, None],
+    [{"field": "assignee_id", "value": "7"}, row("_assignee", "agent@example.test")],
+    [{"field": "assignee_id", "value": ""}, row("_assignee", "-")],
+    [{"field": "current_tags", "value": "vip escalated"}, row("_add_tags", "vip,escalated")],
+    [{"field": "remove_tags", "value": "vip"}, row("_remove_tags", "vip")],
+    [{"field": "set_tags", "value": "vip"}, None],
+    [{"field": "satisfaction_score", "value": "offered"}, row(targets.SATISFACTION_OFFERED, "1")],
+    [
+        {"field": "comment_value__internal_note", "value": ["channel:web", "Escalated {{ticket.id}}"]},
+        row("_add_comment", message="Escalated {{ ticket.name }}"),
+    ],
+    [{"field": "reply_public", "value": "We are on it"}, row("_autoreply", message="We are on it")],
+    [
+        {
+            "field": "notification_user",
+            "value": ["requester_id", "Re: {{ticket.title}}", "Hello {{ticket.requester.first_name}}\nThanks"],
+        },
+        row(
+            "user_email",
+            "Requester",
+            category="Notify By",
+            subject="Re: {{ ticket.subject }}",
+            message="Hello {{ requester.first_name }}<br>Thanks",
+        ),
+    ],
+    [
+        {"field": "notification_group", "value": ["group_id", "New ticket", "See it"]},
+        row("team_email", "_assigned_team", category="Notify By", subject="New ticket", message="See it"),
+    ],
+    [{"field": "notification_webhook", "value": ["1", "{}"]}, None],
+]
+
+TRIGGER_ACTIONS = [[{"field": "assignee_id", "value": "current_user"}, row("_assignee", "(current_user)")]]
+AUTOMATION_ACTIONS = [[{"field": "assignee_id", "value": "current_user"}, None]]
+
+
+class TestTriggerTranslation(UnitTestCase):
+    def test_conditions(self):
+        with patch.object(targets, "extended", return_value=True):
+            for c, expected in SHARED_CONDITIONS + TRIGGER_CONDITIONS:
+                self.assertEqual(condition(TRIGGER, c), expected, c)
+
+    def test_actions(self):
+        with patch.object(targets, "extended", return_value=True):
+            for a, expected in SHARED_ACTIONS + TRIGGER_ACTIONS:
+                self.assertEqual(action(TRIGGER, a), expected, a)
+
+
+class TestAutomationTranslation(UnitTestCase):
+    def test_conditions(self):
+        with patch.object(targets, "extended", return_value=True):
+            for c, expected in SHARED_CONDITIONS + AUTOMATION_CONDITIONS:
+                self.assertEqual(condition(AUTOMATION, c), expected, c)
+
+    def test_actions(self):
+        with patch.object(targets, "extended", return_value=True):
+            for a, expected in SHARED_ACTIONS + AUTOMATION_ACTIONS:
+                self.assertEqual(action(AUTOMATION, a), expected, a)
+
+
+class TestStockTarget(UnitTestCase):
+    """What only helpdesk_extended stores has no condition or action without it."""
+
+    def test_extended_only(self):
+        with patch.object(targets, "extended", return_value=False):
+            for c in (
+                {"field": "satisfaction_score", "operator": "is", "value": "offered"},
+                {"field": "custom_fields_500", "operator": "is", "value": "sentiment__negative"},
+            ):
+                self.assertIsNone(condition(TRIGGER, c), c)
+            self.assertIsNone(action(TRIGGER, {"field": "satisfaction_score", "value": "offered"}))
+
+
+class TestWholeRules(UnitTestCase):
+    """A rule is translated whole or left out whole, never with a condition dropped."""
+
+    def migration(self, cls):
+        migration = bare(
+            cls,
+            doctype=targets.TRIGGER if cls is TriggerMigration else targets.AUTOMATION,
+            dry_run=True,
+            left_out_items=[],
+            _ticket_columns={"name", "subject", "ticket_type"},
+            group_id_map={"10": "Support"},
+            ticket_field_id_map=FIELDS,
+        )
+        migration.get_assignee_name = lambda user_id: USERS.get(user_id, "")
+        return migration
+
+    def test_translated(self):
+        migration = self.migration(TriggerMigration)
+        rule = {
+            "id": 1,
+            "title": "Tag VIP",
+            "conditions": {
+                "all": [{"field": "update_type", "operator": "is", "value": "Create"}],
+                "any": [{"field": "group_id", "operator": "is", "value": "10"}],
+            },
+            "actions": [{"field": "current_tags", "value": "vip"}],
+        }
+        meet_all, meet_any, actions = migration.translate_rule(rule)
+        self.assertEqual(meet_all, [["Ticket", "_ticket_event", "is", "created"]])
+        self.assertEqual(meet_any, [["Ticket", "agent_group", "==", "Support"]])
+        rows = migration.action_rows("Tag VIP", actions)
+        self.assertEqual(
+            [{k: r[k] for k in ("parent", "parenttype", "idx")} for r in rows],
+            [{"parent": "Tag VIP", "parenttype": targets.TRIGGER, "idx": 1}],
+        )
+        self.assertEqual(rows[0][targets.ACTION_FIELDS["sub_category"]], "_add_tags")
+        self.assertEqual(migration.left_out_items, [])
+
+    def test_one_untranslatable_condition_leaves_the_rule_out(self):
+        migration = self.migration(TriggerMigration)
+        rule = {
+            "id": 2,
+            "title": "Web only",
+            "conditions": {
+                "all": [
+                    {"field": "update_type", "operator": "is", "value": "Create"},
+                    {"field": "current_via_id", "operator": "is", "value": "4"},
+                ]
+            },
+            "actions": [{"field": "status", "value": "open"}],
+        }
+        self.assertIsNone(migration.translate_rule(rule))
+        self.assertEqual(len(migration.left_out_items), 1)
+        self.assertIn("'Web only'", migration.left_out_items[0])
+
+    def test_no_condition_left_leaves_the_rule_out(self):
+        migration = self.migration(AutomationMigration)
+        rule = {
+            "id": 3,
+            "title": "Public",
+            "conditions": {"all": [{"field": "ticket_is_public", "operator": "is", "value": "public"}]},
+            "actions": [{"field": "status", "value": "open"}],
+        }
+        self.assertIsNone(migration.translate_rule(rule))
+        self.assertIn("no condition left", migration.left_out_items[0])
+
+    def test_ticket_types_a_rule_uses_are_created_with_it(self):
+        migration = self.migration(TriggerMigration)
+        created = []
+        migration.create_ticket_type = lambda title: created.append(title) or title
+        rule = {
+            "id": 4,
+            "title": "Tasks",
+            "conditions": {"all": [{"field": "type", "operator": "is", "value": "problem"}]},
+            "actions": [{"field": "type", "value": "task"}],
+        }
+        self.assertIsNotNone(migration.translate_rule(rule))
+        self.assertEqual(sorted(created), ["Problem", "Task"])
+        # A rule left out creates nothing.
+        created.clear()
+        rule["conditions"]["all"].append({"field": "current_via_id", "operator": "is", "value": "4"})
+        self.assertIsNone(migration.translate_rule(rule))
+        self.assertEqual(created, [])
+
+
+class TestFlatAutomations(UnitTestCase):
+    """helpdesk_extended checks automation conditions as flat lists, so an OR group is moved into meet_any
+    when that keeps its meaning, and the rule is left out when it does not."""
+
+    def rule(self, all_=(), any_=()):
+        try:
+            return translator(AUTOMATION).rule({"all": list(all_), "any": list(any_)})
+        except Untranslatable:
+            return None
+
+    def test_one_or_group_becomes_meet_any(self):
+        pending = {"field": "status", "operator": "is", "value": "pending"}
+        words = {"field": "subject_includes_word", "operator": "includes", "value": "refund chargeback"}
+        self.assertEqual(
+            self.rule([pending, words]),
+            (
+                [["Ticket", "status", "==", "Pending"]],
+                [["Ticket", "subject", "like", "refund"], ["Ticket", "subject", "like", "chargeback"]],
+            ),
+        )
+        self.assertEqual(
+            self.rule([pending], [words, {"field": "priority", "operator": "is", "value": "high"}]),
+            (
+                [["Ticket", "status", "==", "Pending"]],
+                [
+                    ["Ticket", "subject", "like", "refund"],
+                    ["Ticket", "subject", "like", "chargeback"],
+                    ["Ticket", "priority", "==", "High"],
+                ],
+            ),
+        )
+
+    def test_an_or_group_beside_meet_any_is_left_out(self):
+        words = {"field": "subject_includes_word", "operator": "includes", "value": "refund chargeback"}
+        self.assertIsNone(self.rule([words], [{"field": "priority", "operator": "is", "value": "high"}]))
+        self.assertIsNone(self.rule([words, {**words, "value": "late slow"}]))
+
+
+class TestMacroTicketTypes(UnitTestCase):
+    """A macro that sets a type creates it, or Helpdesk's validation refuses the macro."""
+
+    def test_type_a_macro_sets_is_created(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros import migrate as macros
+
+        migration = bare(
+            macros.MacrosMigration, doctype=targets.MACRO, dry_run=False, ticket_field_keys={}, ticket_fields={}
+        )
+        with patch.object(macros, "ensure_ticket_type") as ensure:
+            self.assertEqual(migration.macro_action("type", "task"), ("ticket_type", "Task"))
+            ensure.assert_called_once_with("Task", False)
+            ensure.reset_mock()
+            migration.macro_action("priority", "high")
+            ensure.assert_not_called()

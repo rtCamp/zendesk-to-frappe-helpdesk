@@ -1,0 +1,70 @@
+"""Step tests: source preparation and paging, against the dummy Zendesk export."""
+
+from psycopg2 import sql
+
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.indexes import SOURCE_INDEXES, SourceIndexMigration
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.customer_migrate import CustomerMigration
+
+from .utils import StepTestCase
+
+
+class TestSourceIndex(StepTestCase):
+    def setUp(self):
+        # Start without the indexes, so the test sees the command create them.
+        migration = SourceIndexMigration()
+        self.expected = {f"zdm_{table}_{'_'.join(columns)}"[:63] for table, columns in migration.targets()}
+        with migration.postgres_conn.cursor() as cursor:
+            for name in self.expected:
+                cursor.execute(sql.SQL("DROP INDEX IF EXISTS {}").format(sql.Identifier(name)))
+        migration.postgres_conn.commit()
+
+    def test_indexes_are_created_and_a_second_run_is_safe(self):
+        self.assertEqual(self.run_step(SourceIndexMigration), 0)
+        self.assertEqual(self.run_step(SourceIndexMigration), 0)
+        existing = {
+            r["indexname"]
+            for r in self.src.rows("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()")
+        }
+        # Every entity the dummy export has gets its indexes.
+        self.assertEqual(len(self.expected), sum(len(sets) for sets in SOURCE_INDEXES.values()))
+        self.assertEqual(self.expected - existing, set())
+
+
+class TestKeysetPaging(StepTestCase):
+    """Pages continue after the last key of the page before: no row is skipped or repeated."""
+
+    def test_pages_cover_every_ticket_once_in_order(self):
+        migration = SourceIndexMigration()
+        select = sql.SQL("SELECT id FROM {}").format(sql.Identifier("zendesk_incremental_tickets"))
+        seen, start = [], 0
+        while True:
+            page = migration._pg_page("tickets", select, start, 7)
+            seen.extend(row[0] for row in page)
+            if len(page) < 7:
+                break
+            start += 7
+        self.assertEqual(seen, [r["id"] for r in self.src.rows("SELECT id FROM {tickets} ORDER BY id")])
+
+    def test_first_page_honours_start_as_an_offset(self):
+        migration = SourceIndexMigration()
+        select = sql.SQL("SELECT id FROM {}").format(sql.Identifier("zendesk_incremental_tickets"))
+        ids = [r["id"] for r in self.src.rows("SELECT id FROM {tickets} ORDER BY id")]
+        self.assertEqual([row[0] for row in migration._pg_page("tickets", select, 10, 5)], ids[10:15])
+
+    def test_customer_pages_hold_each_latest_end_user_once(self):
+        """Duplicate user ids and emails (Airbyte appends) must not repeat or drop a customer across pages,
+        and an address a user no longer has is no one's."""
+        size = 7  # small pages: many boundaries fall between rows of one user id
+        migration = CustomerMigration()
+        emails, start = [], 0
+        while True:
+            page = list(migration.get_data(start=start, limit=size))
+            emails.extend(user["email"] for user in page)
+            if len(page) < size:
+                break
+            start += size
+        self.assertEqual(len(emails), len(set(emails)))
+        self.assertEqual(set(emails), set(self.src.customer_users))
+        latest = {email: row["id"] for email, row in self.src.customer_users.items()}
+        ids = {user["email"]: user["id"] for user in migration.get_data(start=0, limit=None)}
+        self.assertEqual(ids, latest)

@@ -7,20 +7,11 @@ username = ""
 password = ""
 
 
-[s3]
-endpoint_url = ""
-access_key = ""
-secret_key = ""
-bucket_name = ""
-bucket_region = ""
-bucket_path = ""
-secure = false
-
 [env]
 db_type = "postgres"
 
 [migration]
-# Client profile: a path to a YAML file built by `migrate-zendesk init` (README: Client profile).
+# Client profile: a path to a YAML file built by `zendesk-helpdesk-migrator init` (README: Client profile).
 # profile = "sites/acme.localhost/acme.yaml"
 # Sites where the clean commands may delete migrated data; leave a live site out.
 # clean_sites = ["scratch.localhost"]

@@ -1,0 +1,176 @@
+{
+ "actions": [],
+ "autoname": "naming_series:",
+ "creation": "2026-10-15 10:00:00.000000",
+ "description": "A migration run, from its plan to its reconciliation, or a reset of what a migration wrote.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "naming_series",
+  "run_type",
+  "status",
+  "column_1",
+  "planned_on",
+  "approved_by",
+  "approved_on",
+  "column_2",
+  "started_on",
+  "completed_on",
+  "seconds",
+  "errors",
+  "section_steps_section",
+  "steps",
+  "error",
+  "section_data_section",
+  "plan",
+  "profile",
+  "reconciliation"
+ ],
+ "fields": [
+  {
+   "fieldname": "naming_series",
+   "fieldtype": "Select",
+   "hidden": 1,
+   "label": "Series",
+   "options": "MIG-RUN-.YYYY.-.#####"
+  },
+  {
+   "default": "Migration",
+   "fieldname": "run_type",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Type",
+   "options": "Migration\nReset",
+   "read_only": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Planned\nApproved\nQueued\nRunning\nSucceeded\nPartial\nFailed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "planned_on",
+   "fieldtype": "Datetime",
+   "label": "Planned on",
+   "read_only": 1
+  },
+  {
+   "fieldname": "approved_by",
+   "fieldtype": "Link",
+   "label": "Approved by",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "approved_on",
+   "fieldtype": "Datetime",
+   "label": "Approved on",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "started_on",
+   "fieldtype": "Datetime",
+   "in_list_view": 1,
+   "label": "Started on",
+   "read_only": 1
+  },
+  {
+   "fieldname": "completed_on",
+   "fieldtype": "Datetime",
+   "label": "Completed on",
+   "read_only": 1
+  },
+  {
+   "fieldname": "seconds",
+   "fieldtype": "Float",
+   "label": "Seconds",
+   "read_only": 1
+  },
+  {
+   "fieldname": "errors",
+   "fieldtype": "Int",
+   "label": "Errors logged",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_steps_section",
+   "fieldtype": "Section Break",
+   "label": "Steps"
+  },
+  {
+   "fieldname": "steps",
+   "fieldtype": "Table",
+   "label": "Steps",
+   "options": "Zendesk Migration Run Step"
+  },
+  {
+   "fieldname": "error",
+   "fieldtype": "Small Text",
+   "label": "Error",
+   "read_only": 1
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "section_data_section",
+   "fieldtype": "Section Break",
+   "label": "Plan and result"
+  },
+  {
+   "fieldname": "plan",
+   "fieldtype": "JSON",
+   "label": "Plan",
+   "read_only": 1
+  },
+  {
+   "fieldname": "profile",
+   "fieldtype": "JSON",
+   "label": "Profile",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reconciliation",
+   "fieldtype": "JSON",
+   "label": "Reconciliation",
+   "read_only": 1
+  }
+ ],
+ "links": [],
+ "modified": "2026-10-15 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Frappe Zendesk Helpdesk Migrator",
+ "name": "Zendesk Migration Run",
+ "naming_rule": "By \"Naming Series\" field",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

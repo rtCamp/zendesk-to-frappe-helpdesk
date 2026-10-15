@@ -1,21 +1,23 @@
-# Zendesk Migrator
+# Frappe Zendesk Helpdesk Migrator
 
 A Frappe app that migrates a Zendesk instance into Frappe Helpdesk.
 
-It reads a Zendesk export that has already been loaded into **PostgreSQL**, pulls
-attachments from **S3**, calls the **Zendesk API** for a few fields that exports omit, and bulk-inserts
-everything into stock Helpdesk's doctypes, plus the optional `helpdesk_extended` app's when the site has it.
+It reads a Zendesk export that has already been loaded into **PostgreSQL** and bulk-inserts it into
+stock Helpdesk's doctypes, plus the optional `helpdesk_extended` app's when the site has it.
 
 ```
-Zendesk export  ─┐
- (PostgreSQL)    │
-                 ├──►  bench migrate-zendesk  ──►  HD Ticket, HD Agent, HD Customer,
-S3 attachments  ─┤                                  HD Team, HD View, Tag, …
-                 │                                  with helpdesk_extended: triggers,
-Zendesk API     ─┘                                  automations, macros, AI triage, …
+Zendesk export  ──►  bench zendesk-helpdesk-migrator  ──►  HD Ticket, HD Agent, HD Customer,
+ (PostgreSQL)                                              HD Team, HD View, Tag, …
+                                                           with helpdesk_extended: triggers,
+                                                           automations, macros, AI triage, …
 ```
 
-Everything runs from the command line. There is no UI.
+Attachments are copied into the site's own storage: the run downloads each one from Zendesk and saves it
+as a File, so whatever the site stores files in (its disk, an S3 or Azure app, Frappe Cloud) holds it. A
+team that has placed the files somewhere itself sets `attachments.file_url` instead, and the Files link
+there.
+
+Run it from the connector page on the site (`/zendesk_migration`) or from the command line: both run the same code and write the same files.
 
 ---
 
@@ -27,8 +29,10 @@ Everything runs from the command line. There is no UI.
 4. [Check your source data](#4-check-your-source-data)
 5. [Do a dry run](#5-do-a-dry-run)
 6. [Run the migration in order](#6-run-the-migration-in-order)
-7. [Command reference](#7-command-reference)
-8. [Tests](#8-tests)
+7. [The connector page](#7-the-connector-page)
+8. [Going live](#8-going-live)
+9. [Command reference](#9-command-reference)
+10. [Tests](#10-tests)
 
 ---
 
@@ -42,8 +46,8 @@ Work through this checklist before running anything.
 | 2 | `helpdesk` installed on the site | Owns the `HD *` doctypes |
 | 3 | Optional: `helpdesk_extended` installed on the site | Holds rules, macros, view team restrictions and AI triage; without it they are skipped and reported (see [Target](#target-stock-helpdesk-with-or-without-helpdesk-extended)) |
 | 4 | Your Zendesk export loaded into PostgreSQL | This app does not call the Zendesk export API for you |
-| 5 | S3 (or S3-compatible) credentials for attachments | Ticket attachments are fetched from object storage |
-| 6 | Zendesk API email + token | A few ticket fields are read live from Zendesk |
+| 5 | Network access from the site to the Zendesk account | Attachments are downloaded from Zendesk into the site's storage |
+| 6 | Optional: Zendesk API email + token | For an account that requires sign-in to download attachments (sent only to its own hosts), and for inline images |
 | 7 | **A database backup of the target site** | Migrations bulk-insert and `clean` commands truncate tables |
 
 > [!IMPORTANT]
@@ -67,26 +71,21 @@ cd $PATH_TO_YOUR_BENCH
 bench get-app $URL_OF_THIS_REPO --branch main
 
 # Install onto your site
-bench --site $SITE install-app zendesk_migrator
+bench --site $SITE install-app frappe_zendesk_helpdesk_migrator
 ```
 
 If `install-app` reports a missing dependency, install the apps listed in `required_apps` in
-`zendesk_migrator/hooks.py` first, then run it again.
+`frappe_zendesk_helpdesk_migrator/hooks.py` first, then run it again.
 
 Confirm the CLI is wired up:
 
 ```bash
-bench --site $SITE migrate-zendesk --help
+bench --site $SITE zendesk-helpdesk-migrator --help
 ```
 
 You should see the commands `discover`, `init`, `profile`, `plan`, `approve`, `apply` and `reconcile`,
 and the command groups `automation`, `macros`, `source`, `tag`, `ticket`, `trigger`,
 `trigger-category`, `user` and `views`.
-
-> [!IMPORTANT]
-> Another app may register its own `migrate-zendesk` command, and bench runs the one of whichever app
-> comes later in `sites/apps.txt`. If `migrate-zendesk --help` does not list `source`, you are reaching
-> that one: use `bench zendesk-migrator`, which always runs this app.
 
 Every command exits non-zero when it logged an error, even if it ran to the end; check the log and
 the `migration_errors_*.csv` files in the site directory.
@@ -94,12 +93,14 @@ the `migration_errors_*.csv` files in the site directory.
 <details>
 <summary>Installing from a local directory instead</summary>
 
-If the app is already sitting in `apps/`, register it with the bench environment and site:
+If the app is already sitting in `apps/`, add `frappe_zendesk_helpdesk_migrator` on its own line in
+`sites/apps.txt`, then register it with the bench environment and site:
 
 ```bash
 cd $PATH_TO_YOUR_BENCH
-./env/bin/pip install -e apps/zendesk_migrator
-bench --site $SITE install-app zendesk_migrator
+./env/bin/pip install -e apps/frappe_zendesk_helpdesk_migrator
+bench build --app frappe_zendesk_helpdesk_migrator   # the connector page (section 7)
+bench --site $SITE install-app frappe_zendesk_helpdesk_migrator
 ```
 </details>
 
@@ -110,7 +111,7 @@ bench --site $SITE install-app zendesk_migrator
 Copy the sample and fill it in:
 
 ```bash
-cd apps/zendesk_migrator
+cd apps/frappe_zendesk_helpdesk_migrator
 cp config.toml.sample config.toml
 ```
 
@@ -118,7 +119,9 @@ The file is looked up in this order — **the first one found wins**:
 
 1. `sites/$SITE/config.toml`  ← use this for per-site credentials
 2. `$BENCH/config.toml`
-3. `apps/zendesk_migrator/config.toml`
+3. `apps/frappe_zendesk_helpdesk_migrator/config.toml`
+
+Settings saved on the [connector page](#7-the-connector-page) are laid over the file, section by section.
 
 ### What each section does
 
@@ -133,16 +136,7 @@ database = "zendesk"
 username = ""
 password = ""
 
-[s3]                      # Ticket attachments. endpoint_url, access_key and
-endpoint_url = ""         # secret_key are all required or the run aborts.
-access_key = ""
-secret_key = ""
-bucket_name = ""
-bucket_region = ""        # defaults to us-east-1
-bucket_path = ""
-secure = false            # true for https endpoints
-
-[zendesk]                 # Live API lookups during ticket migration
+[zendesk]                 # Optional: inline image downloads (--save-files-from-url)
 email = ""                # your Zendesk account email
 token = ""                # API token
 ```
@@ -164,11 +158,11 @@ hosts, conditions to leave out of rules, and these policies:
 | `customers.duplicate_name_suffix` | `" ({email})"` | Added to a customer name another customer already has |
 | `teams.assignment_rule` | Helpdesk's own team rule | Name, condition, days and priority of the rule made for a team that has none |
 | `tickets.on_collision` | `stop` | Tickets keep their Zendesk ids; what to do with an id the site already uses (`--on-collision` overrides it) |
-| `attachments.file_url` | none: required | File URL of a migrated attachment; `ticket run` stops without it |
+| `attachments.file_url` | empty: copy | Empty: each attachment is copied into the site's storage. Set (with `{id}` and `{file_name}`): Files link to attachments the team placed there, and nothing is copied |
 
-A profile is a YAML file laid over [`profiles/default.yaml`](zendesk_migrator/profiles/default.yaml)
+A profile is a YAML file laid over [`profiles/default.yaml`](frappe_zendesk_helpdesk_migrator/profiles/default.yaml)
 (mappings merge key by key; lists and single values replace) and checked against
-[`profiles/profile.schema.json`](zendesk_migrator/profiles/profile.schema.json), which describes every
+[`profiles/profile.schema.json`](frappe_zendesk_helpdesk_migrator/profiles/profile.schema.json), which describes every
 key. Only the defaults ship with the app: a client's profile is built by `init` (below) and kept in the
 client's site or bench folder.
 
@@ -181,14 +175,13 @@ profile = "sites/acme.localhost/acme.yaml"
 ```
 
 ```bash
-bench --site $SITE migrate-zendesk --profile sites/$SITE/acme.yaml ticket run
-bench --site $SITE migrate-zendesk --profile sites/$SITE/acme.yaml profile   # check it and print it as read
+bench --site $SITE zendesk-helpdesk-migrator --profile sites/$SITE/acme.yaml ticket run
+bench --site $SITE zendesk-helpdesk-migrator --profile sites/$SITE/acme.yaml profile   # check it and print it as read
 ```
 
 > [!IMPORTANT]
 > Without a profile the migration uses the defaults alone: no custom statuses, categories, intents or
-> file-name repairs, and Helpdesk's own team rule, and `ticket run` stops until `attachments.file_url`
-> is set.
+> file-name repairs, and Helpdesk's own team rule; attachments are copied into the site's storage.
 
 ### Target: stock Helpdesk, with or without Helpdesk Extended
 
@@ -211,10 +204,28 @@ links them; an address a user no longer has in the export is not imported. A sus
 agent becomes a disabled user and an inactive agent. Assignees become Helpdesk's own assignment (`_assign`
 and an open `ToDo`, also on resolved tickets, as Helpdesk leaves them), written in bulk.
 
-The value of the category drop-down (`ticket_fields.category`) becomes each ticket's type, as rules,
-views and macros compare it; without a value, Zendesk's own type. A subcategory fills the HD Ticket field
-`ticket_fields.subcategory_fields` maps it to: add that field to the site first (Customize Form), as the
-migrator creates no fields.
+**Custom fields.** The value of the category drop-down (`ticket_fields.category`) becomes each ticket's
+type, as rules, views and macros compare it; without a value, Zendesk's own type. Every other ticket field
+goes where `ticket_fields.fields` says (field id -> HD Ticket fieldname), and each user field where
+`customers.fields` or `contacts.fields` says (key -> HD Customer or Contact fieldname). A drop-down is
+written as its option's label, a multi-select as its labels joined by ", ", a checkbox as 1 or 0.
+A field in none of these is not migrated, and `plan` lists it with the tickets or users that have a value.
+
+A field the site does not have yet goes in `create_fields`; the run's first step creates it (after the
+plan is approved), named `zendesk_<title>`, of the type that fits the Zendesk field (Select with the
+option labels for a drop-down, Int, Float, Date, Check, else Small Text; a user field is Small Text).
+`plan` refuses a profile that writes to a field the site neither has nor creates. Resetting the site
+keeps created fields.
+
+```yaml
+ticket_fields:
+  category: "360001234567"
+  fields: {"360001234568": zendesk_order_number, "360001234569": custom_vip}
+create_fields:
+  - {doctype: HD Ticket, fieldname: zendesk_order_number, label: Order number, fieldtype: Small Text}
+contacts:
+  fields: {amember_link: custom_member_link}
+```
 
 Helpdesk fills a new ticket's customer from its contact only with "Auto set customer from contact" on in
 HD Settings; turn it on if new tickets from migrated customers should carry their customer.
@@ -227,9 +238,9 @@ whose file name has no extension, brands, and what the business rules refer to. 
 by one aggregate query: about 1.2 s for 100,000 tickets, so about 20 s for 1.5 million.
 
 ```bash
-bench --site $SITE migrate-zendesk discover                       # sites/$SITE/zendesk_inventory.json
-bench --site $SITE migrate-zendesk init --name acme               # asks the open questions
-bench --site $SITE migrate-zendesk init --name acme --non-interactive --answers answers.yaml
+bench --site $SITE zendesk-helpdesk-migrator discover                       # sites/$SITE/zendesk_inventory.json
+bench --site $SITE zendesk-helpdesk-migrator init --name acme               # asks the open questions
+bench --site $SITE zendesk-helpdesk-migrator init --name acme --non-interactive --answers answers.yaml
 ```
 
 `init` derives what the data and the site already decide, and asks the rest:
@@ -238,7 +249,7 @@ bench --site $SITE migrate-zendesk init --name acme --non-interactive --answers 
 |---|---|
 | `zendesk.hosts` | the brands: each `<subdomain>.zendesk.com` and custom domain |
 | `statuses.custom` | the custom statuses of the system "Ticket status" field |
-| `ticket_fields` | drop-downs titled "<value> Subcategory" and the most used field that has those values |
+| `ticket_fields.category` | drop-downs titled "<value> Subcategory" and the most used field that has those values; where every other used ticket field goes is asked |
 | `rules.requester_fields`, `rules.skip_conditions` | user fields matched to HD Customer columns by name; rule conditions on the others are skipped |
 | `ai.intents` | the options of the triage intent field, then any other value tickets use |
 | `attachments.file_names` | attachments with no extension in their name: `<id>` plus the extension of their content type |
@@ -256,8 +267,24 @@ can answer them all.
 ## 4. Check your source data
 
 Each command reads a specific table in PostgreSQL. **The names below are
-the defaults** — if your export used different names, override them with the matching
-`--*-collection-name` option.
+the defaults**, as Airbyte's Zendesk connector writes them. An export loaded another way can name its
+tables and columns as it likes: choose them on the connector page's Tables and Mapping steps, or give
+them in the profile:
+
+```yaml
+source:
+  tables:
+    tickets: zd_tickets           # kind of data -> the export's table
+  columns:
+    tickets:
+      subject: title              # field the migration reads -> the table's column
+      via: null                   # not in this export: read as empty
+values:                           # Zendesk value -> Helpdesk name, over default.yaml's
+  role: {staff: "Agent", bot: "Not migrated"}   # Customer, Agent, Agent Manager or Not migrated
+  status: {hold: "Paused"}
+  priority: {urgent: "Urgent"}
+  type: {incident: "Bug", task: null}           # Zendesk's own type; null = no ticket type
+```
 
 | Default name | Used by |
 |---|---|
@@ -291,7 +318,7 @@ psql "$PG_URI" -c 'SELECT count(*) FROM zendesk_incremental_tickets;'
 Every `run` command accepts `--dry-run`. Start small:
 
 ```bash
-bench --site $SITE migrate-zendesk ticket run --limit 10 --dry-run
+bench --site $SITE zendesk-helpdesk-migrator ticket run --limit 10 --dry-run
 ```
 
 This connects, reads, transforms and logs everything it *would* insert. Use it to confirm your
@@ -314,14 +341,18 @@ config and collection names are right before touching data.
 The safe way to migrate is a plan you review before anything is written:
 
 ```bash
-bench --site $SITE migrate-zendesk plan                   # writes sites/$SITE/zendesk_plan.json, changes nothing
-bench --site $SITE migrate-zendesk approve sites/$SITE/zendesk_plan.json
-bench --site $SITE migrate-zendesk apply sites/$SITE/zendesk_plan.json
+bench --site $SITE zendesk-helpdesk-migrator plan                   # writes sites/$SITE/zendesk_plan.json, changes nothing
+bench --site $SITE zendesk-helpdesk-migrator approve sites/$SITE/zendesk_plan.json
+bench --site $SITE zendesk-helpdesk-migrator apply sites/$SITE/zendesk_plan.json
 ```
 
 `plan` counts, per doctype, the records the migration would create and the ones it would skip
 because the site already has them, and lists every ticket id the site uses for another ticket and
-every source record it leaves out (agents and end users without an email, views for manual review).
+every source record it leaves out (users without an email or with an invalid one, users whose role
+is not migrated, views for manual review). It refuses to plan while the users use a role, or the
+tickets a status or priority, that the profile maps to nothing: no user becomes an agent and no
+ticket gets a status by guess. An email with spaces or without an "@" is listed with its value, to be
+fixed in the export; it is never repaired.
 `approve` signs the plan file. `apply` runs the steps below in order, and only an approved plan that
 was not edited since, made for this site and profile, while the site's and the export's row counts
 are still what the plan saw; otherwise it asks for a new plan. It then checks that it wrote exactly
@@ -333,15 +364,15 @@ fixed sample of tickets compared field by field with the export (subject, status
 creation, requester, and the number of replies, notes and attachments) and a sample of customers.
 
 ```bash
-bench --site $SITE migrate-zendesk reconcile --sample 50   # sites/$SITE/zendesk_reconciliation.json
+bench --site $SITE zendesk-helpdesk-migrator reconcile --sample 50   # sites/$SITE/zendesk_reconciliation.json
 ```
 
 Migrated triggers and automations start **disabled**, so none acts on live tickets before you are
 ready. After the switch, turn on the ones that are active in Zendesk:
 
 ```bash
-bench --site $SITE migrate-zendesk trigger activate
-bench --site $SITE migrate-zendesk automation activate
+bench --site $SITE zendesk-helpdesk-migrator trigger activate
+bench --site $SITE zendesk-helpdesk-migrator automation activate
 ```
 
 `--keep-active` on `trigger run` and `automation run` (`--keep-rules-active` on `plan`) keeps each
@@ -354,7 +385,7 @@ comments, metric events, scores and notifications up by ticket id for every batc
 each batch scans those tables. The command is safe to run again (`CREATE INDEX IF NOT EXISTS`):
 
 ```bash
-bench --site $SITE migrate-zendesk source index
+bench --site $SITE zendesk-helpdesk-migrator source index
 ```
 
 A fresh Helpdesk site holds a sample ticket, "Welcome to Helpdesk", as ticket 1 (named `0001`). Zendesk
@@ -374,7 +405,8 @@ graph LR
     E --> F["6. automation"]
     F --> G["7. macros"]
     G --> H["8. ticket"]
-    H --> I["9. views"]
+    H --> J["9. ticket<br/>attachments"]
+    J --> I["10. views"]
 ```
 
 | Step | Command | Creates | Depends on |
@@ -383,11 +415,12 @@ graph LR
 | 2 | `user migrate-agents` | `User`, `HD Agent`, **`HD Team`**, `HD Team Member`, `Assignment Rule` | — |
 | 3 | `user migrate-customers` | `User`, `Contact`, `HD Customer` | — |
 | 4 | `trigger-category run` | trigger categories (with `helpdesk_extended`) | — |
-| 5 | `trigger run` | triggers and their actions (with `helpdesk_extended`), plus the `HD Ticket Type` of each category value a condition uses; a subcategory condition needs a ticket field mapped in `ticket_fields.subcategory_fields` and is reported otherwise | steps 2, 4 |
+| 5 | `trigger run` | triggers and their actions (with `helpdesk_extended`), plus the `HD Ticket Type` of each category value a condition uses; a condition on another custom field needs that field in `ticket_fields.fields` and is reported otherwise | steps 2, 4 |
 | 6 | `automation run` | automations and their actions (with `helpdesk_extended`) | step 2 |
 | 7 | `macros run` | macros, their actions and teams (with `helpdesk_extended`) | step 2 |
-| 8 | `ticket run` | `HD Ticket`, `Communication`, `HD Ticket Comment`, `File`, `Tag Link`, `Document Follow`, `ToDo`, plus **`HD Ticket Status`**, `HD Ticket Type` and the AI intent / sub-intent / sentiment records and triage rows (with `helpdesk_extended`) | steps 1, 2, 3 |
-| 9 | `views run` | `HD View`, and their team restrictions with `helpdesk_extended` | steps 2, 8 |
+| 8 | `ticket run` | `HD Ticket`, `Communication`, `HD Ticket Comment`, `File` (linked, when `attachments.file_url` is set), `Tag Link`, `Document Follow`, `ToDo`, plus **`HD Ticket Status`**, `HD Ticket Type` and the AI intent / sub-intent / sentiment records and triage rows (with `helpdesk_extended`) | steps 1, 2, 3 |
+| 9 | `ticket attachments` | `File`: each attachment downloaded from Zendesk and saved into the site's storage, on its message (and its ticket with `--ticket-file-copies`). Nothing to do when `attachments.file_url` is set: `ticket run` linked them. A failed download is logged with the attachment and its ticket; a re-run fetches only what is missing | step 8 |
+| 10 | `views run` | `HD View`, and their team restrictions with `helpdesk_extended` | steps 2, 8 |
 
 Re-running a step is safe: migrated rows are named after their Zendesk ids (or derived from them),
 or are skipped when the site already has them, so a second run adds and changes nothing. A record
@@ -404,12 +437,72 @@ order. Likewise a trigger or automation with any condition or action Helpdesk ca
 left out whole and listed.
 
 
-## 7. Command reference
+## 7. The connector page
+
+System Managers open **`/zendesk_migration`** on the site that receives the data. It walks through the
+same steps as the commands above and calls the same code, so a run through the page writes exactly what
+a run from the command line writes (a test checks this against the baseline):
+
+| Step | What it does | Command line |
+|---|---|---|
+| Connect | Saves the export's Postgres settings and the optional Zendesk API settings, and tests the connection (read only). The form shows the settings in effect; secrets are never sent to the page, and an empty secret keeps the saved one. | edit `config.toml` |
+| Tables | Which table of the export holds each kind of Zendesk data. **Detect tables** picks the standard Airbyte names; any table can be chosen instead. Tickets, comments, users, groups, memberships and ticket fields are required. | `source.tables` in the profile |
+| Mapping | Per table, which column holds each field the migration reads, with a sample value; then every ticket and user custom field (each to an existing field of a fitting type, to a new field created on the doctype you choose, or not migrated; one that has values must be decided), rule placeholders, and role, status, priority and ticket type values. A role, status or priority the export uses that is not Zendesk's own starts empty and must be chosen (a role is never Agent by default). **Refresh suggestions** fills what the export decides (same names, the fields' own options) and keeps every row you set. Lock it to plan. | `source.columns`, `values` and the rest of the profile |
+| Review | The plan: what will be created and skipped, what is left out and why, and ticket numbers already taken (Helpdesk's sample ticket can be deleted from here). Approve it. | `plan`, `approve` |
+| Run | Applies the approved plan in a background job on the long queue, with live progress per step; then reconciles and offers a Markdown report. "Enable rules" and "Set customer from contact" are here for going live | `apply`, `trigger activate`, `automation activate` |
+
+Everything the page saves is in the site's doctypes, under the module *Frappe Zendesk Helpdesk Migrator*:
+
+| Doctype | Holds |
+|---|---|
+| Zendesk Migration Settings | The connection and API settings (laid over `config.toml`, section by section), the run options, the tables and the mapping lock |
+| Zendesk Migration Mapping | One record per mapping section, with a row per field or value: Auto (suggested), Mapped (set by you), Unresolved or Skipped |
+| Zendesk Migration Run | Each plan, run and reset: the plan, the profile it was built from, a row per step with its counts and timing, and the reconciliation |
+
+The profile a run uses is built from these records when you plan, and stored on the run. Columns and
+tables that are named differently are read through temporary views under the standard names, so the
+migration code reads one shape of export; a field with no column reads as empty.
+
+**Reset the site** (in the sidebar) removes what a migration of the connected export wrote, so the site
+can be migrated again: the export's tickets with everything attached to them, its customers and agents
+(never the signed-in user or a System Manager), the teams the migration created once empty (teams
+the site had before stay), its views and rules, and the ticket checkpoints. The connection, the tables,
+the mapping and the run history are kept; a plan not yet run is dropped. Records are found by the
+export's ids and emails, so nothing else on the site is touched. It asks you to type the site's name,
+runs in the background, and cannot be undone: take a backup first if the data matters.
+
+The page is a Vue app built with [frappe-ui](https://github.com/frappe/frappe-ui), as Helpdesk's own
+desk is. Its source is in `frontend/`; `bench build --app frappe_zendesk_helpdesk_migrator` builds it into
+`frappe_zendesk_helpdesk_migrator/public/frontend` and `frappe_zendesk_helpdesk_migrator/www/zendesk_migration.html` (both generated,
+not committed), so a site needs that build after installing or updating the app. After changing the
+page, run `yarn build` in `frontend/` and reload. The background job needs a worker on the `long` queue
+that can reach the site's database.
+
+---
+
+## 8. Going live
+
+The migration is one load: there is no delta sync, so Zendesk is frozen while it runs.
+
+1. **Try it on a copy first.** Restore copies of the export and of the site on the server you will use,
+   and run the migration there. The run's timings tell you how long the freeze lasts; check the result in
+   Helpdesk. To try again, reset the site.
+2. **On the day:** tell agents and customers; set Zendesk read-only; let the final export sync finish;
+   `bench --site $SITE backup --with-files`.
+3. **Run** the migration on the real site and check the reconciliation is clean.
+4. **Switch:** turn rules on, turn on "Auto set customer from contact", point the support email at
+   Helpdesk and send a test email.
+
+If the run or the check fails before you switch, restore the backup and end the Zendesk freeze.
+
+---
+
+## 9. Command reference
 
 All commands take the form:
 
 ```bash
-bench --site $SITE migrate-zendesk <group> <command> [options]
+bench --site $SITE zendesk-helpdesk-migrator <group> <command> [options]
 ```
 
 Every `clean` command deletes data. It asks for confirmation (`--yes` skips it) and runs only on a
@@ -569,14 +662,14 @@ Comment authors without an email get the sender `zendesk-user-<id>@invalid`.
 
 ---
 
-## 8. Tests
+## 10. Tests
 
-The tests are Frappe test cases in `zendesk_migrator/tests`. Run them on a scratch site that has the
+The tests are Frappe test cases in `frappe_zendesk_helpdesk_migrator/tests`. Run them on a scratch site that has the
 app installed (`bench --site <site> set-config allow_tests true` once):
 
 ```bash
-bench --site zdtest-stock.localhost run-tests --app zendesk_migrator   # stock Helpdesk
-bench --site zdtest-hdx.localhost run-tests --app zendesk_migrator     # with helpdesk_extended
+bench --site zdtest-stock.localhost run-tests --app frappe_zendesk_helpdesk_migrator   # stock Helpdesk
+bench --site zdtest-hdx.localhost run-tests --app frappe_zendesk_helpdesk_migrator     # with helpdesk_extended
 ```
 
 | Kind | Files | What they need |
@@ -595,6 +688,6 @@ A change meant to alter what the migration writes fails `TestDummyProfileBaselin
 is recorded again; record it only for such a change:
 
 ```bash
-bench --site zdtest-stock.localhost execute zendesk_migrator.tests.fingerprint.record --kwargs "{'force': True}"
+bench --site zdtest-stock.localhost execute frappe_zendesk_helpdesk_migrator.tests.fingerprint.record --kwargs "{'force': True}"
 ```
 

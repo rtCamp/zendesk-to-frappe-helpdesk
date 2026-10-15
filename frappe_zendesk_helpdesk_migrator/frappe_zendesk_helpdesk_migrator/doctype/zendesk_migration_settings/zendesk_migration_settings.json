@@ -1,0 +1,217 @@
+{
+ "actions": [],
+ "creation": "2026-10-15 10:00:00.000000",
+ "description": "Where the Zendesk export is, where its tables are, and how the migration runs.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "section_source",
+  "host",
+  "port",
+  "column_source_1",
+  "database",
+  "schema",
+  "column_source_2",
+  "username",
+  "password",
+  "section_api",
+  "zendesk_email",
+  "column_api_1",
+  "zendesk_token",
+  "section_tables_section",
+  "tables",
+  "section_options",
+  "on_collision",
+  "unknown_assignee",
+  "duplicate_name_suffix",
+  "column_options_1",
+  "attachment_file_url",
+  "rules_active",
+  "sub_intents",
+  "section_lock",
+  "mapping_locked",
+  "column_lock_1",
+  "mapping_locked_by",
+  "mapping_locked_on"
+ ],
+ "fields": [
+  {
+   "fieldname": "section_source",
+   "fieldtype": "Section Break",
+   "label": "Zendesk export"
+  },
+  {
+   "fieldname": "host",
+   "fieldtype": "Data",
+   "label": "Host"
+  },
+  {
+   "default": "5432",
+   "fieldname": "port",
+   "fieldtype": "Int",
+   "label": "Port"
+  },
+  {
+   "fieldname": "column_source_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "database",
+   "fieldtype": "Data",
+   "label": "Database"
+  },
+  {
+   "description": "Empty: the database's default schema",
+   "fieldname": "schema",
+   "fieldtype": "Data",
+   "label": "Schema"
+  },
+  {
+   "fieldname": "column_source_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "username",
+   "fieldtype": "Data",
+   "label": "Username"
+  },
+  {
+   "fieldname": "password",
+   "fieldtype": "Password",
+   "label": "Password"
+  },
+  {
+   "description": "Optional: only the command line's --save-files-from-url uses it, to download inline images.",
+   "fieldname": "section_api",
+   "fieldtype": "Section Break",
+   "label": "Zendesk API"
+  },
+  {
+   "fieldname": "zendesk_email",
+   "fieldtype": "Data",
+   "label": "Admin email"
+  },
+  {
+   "fieldname": "column_api_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "zendesk_token",
+   "fieldtype": "Password",
+   "label": "API token"
+  },
+  {
+   "fieldname": "section_tables_section",
+   "fieldtype": "Section Break",
+   "label": "Tables"
+  },
+  {
+   "fieldname": "tables",
+   "fieldtype": "Table",
+   "label": "Tables",
+   "options": "Zendesk Migration Table"
+  },
+  {
+   "fieldname": "section_options",
+   "fieldtype": "Section Break",
+   "label": "Options"
+  },
+  {
+   "default": "stop",
+   "description": "stop: refuse the run; skip: leave those tickets out and list them",
+   "fieldname": "on_collision",
+   "fieldtype": "Select",
+   "label": "Ticket ID already used",
+   "options": "stop\nskip"
+  },
+  {
+   "default": "unassigned",
+   "fieldname": "unknown_assignee",
+   "fieldtype": "Select",
+   "label": "Assignee not in the export",
+   "options": "unassigned\nadministrator"
+  },
+  {
+   "default": " ({email})",
+   "description": "Appended to a customer name another customer has; {email} is the customer's email",
+   "fieldname": "duplicate_name_suffix",
+   "fieldtype": "Data",
+   "label": "Customer name already used"
+  },
+  {
+   "fieldname": "column_options_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Where the copied attachment files are; {id} and {file_name} are filled in",
+   "fieldname": "attachment_file_url",
+   "fieldtype": "Data",
+   "label": "Attachment file URL"
+  },
+  {
+   "fieldname": "rules_active",
+   "fieldtype": "Check",
+   "label": "Keep triggers and automations active"
+  },
+  {
+   "description": "One per line, as key: title. Created as triage sub-intents with helpdesk_extended",
+   "fieldname": "sub_intents",
+   "fieldtype": "Small Text",
+   "label": "AI sub-intents"
+  },
+  {
+   "fieldname": "section_lock",
+   "fieldtype": "Section Break",
+   "label": "Mapping"
+  },
+  {
+   "fieldname": "mapping_locked",
+   "fieldtype": "Check",
+   "label": "Mapping locked",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_lock_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "mapping_locked_by",
+   "fieldtype": "Link",
+   "label": "Locked by",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "mapping_locked_on",
+   "fieldtype": "Datetime",
+   "label": "Locked on",
+   "read_only": 1
+  }
+ ],
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-10-15 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Frappe Zendesk Helpdesk Migrator",
+ "name": "Zendesk Migration Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}
