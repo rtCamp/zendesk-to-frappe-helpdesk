@@ -1,5 +1,6 @@
-// The connector's state and actions: Connect, Tables, Mapping, Review, Run, and a reset.
-// Everything lives in the site's doctypes; each action is one call to frappe_zendesk_helpdesk_migrator.api.
+// The connector's state and actions: Connect (and, from a Zendesk account, the pull), Tables, Mapping, Review,
+// Run, and a reset. Everything lives in the site's doctypes; each action is one call to
+// frappe_zendesk_helpdesk_migrator.api. Runs work in the background: the page only starts, pauses and reads them.
 import { frappeRequest, toast } from "frappe-ui";
 import { computed, reactive } from "vue";
 
@@ -7,6 +8,21 @@ export const SITE = window.site_name || window.location.hostname;
 export const STEPS = ["Connect", "Tables", "Mapping", "Review", "Run"];
 export const STEP_ICONS = ["lucide-plug", "lucide-table-2", "lucide-arrow-left-right", "lucide-clipboard-check", "lucide-play"];
 export const LIVE = ["Queued", "Running"];
+export const ZENDESK = "Zendesk account";
+export const POSTGRES = "PostgreSQL export";
+// The badge theme of a run's or a step's status.
+export const THEMES = {
+  Pending: "gray",
+  Queued: "gray",
+  Running: "blue",
+  Paused: "orange",
+  "Needs attention": "orange",
+  Succeeded: "green",
+  Partial: "orange",
+  Failed: "red",
+  Skipped: "gray",
+  Stopped: "red",
+};
 // Select options cannot be empty: this one stands for "nothing" and is sent as "".
 export const NONE = "__none__";
 
@@ -64,18 +80,30 @@ export async function act(label, fn) {
 // State
 // ---------------------------------------------------------------------------
 
+// A run the page follows: queued or running, and not stopped with nothing to restart it.
+export const isLive = (r) => !!r && LIVE.includes(r.status) && !r.stopped;
 export const run = computed(() => S.server?.run);
 export const resetRun = computed(() => S.server?.reset);
-export const runLive = computed(() => !!run.value && LIVE.includes(run.value.status) && !run.value.stopped);
-export const resetLive = computed(
-  () => !!resetRun.value && LIVE.includes(resetRun.value.status) && !resetRun.value.stopped
-);
+export const pullRun = computed(() => S.server?.pull);
+export const runLive = computed(() => isLive(run.value));
+export const resetLive = computed(() => isLive(resetRun.value));
+export const pullLive = computed(() => isLive(pullRun.value));
+// The saved source: the page reads a Zendesk account through its pulled file.
+export const fromZendesk = computed(() => S.server?.settings.source === ZENDESK);
+export const pulled = computed(() => !!S.server?.settings.staging_file);
+export const anyLive = computed(() => runLive.value || resetLive.value || pullLive.value);
+
+// A run's status as the page shows it: Stopped when nothing will restart it.
+export const statusLabel = (r) => (r.stopped ? "Stopped" : r.status);
+// A step left Running by a run that is not live shows the run's state (Paused, Needs attention, ...).
+export const stepStatus = (r, s) => (s.status === "Running" && !isLive(r) ? statusLabel(r) : s.status);
 export const locked = computed(() => !!S.server?.lock.locked);
 export const missingTables = computed(() => (S.server?.tables || []).filter((t) => t.status === "Not found"));
 export const suggested = computed(() => (S.server?.sections || []).some((s) => Object.keys(s.counts).length));
 export const started = computed(() => !!run.value && !["Planned", "Approved"].includes(run.value.status));
 
 export async function refresh() {
+  S.now = Date.now();
   S.server = await api("get_state", null, true);
   S.settings = { ...S.server.settings };
 }
@@ -96,19 +124,23 @@ export async function boot() {
 // lock (a run from before it belongs to an earlier mapping).
 function firstStep() {
   if (runLive.value) return 4;
+  if (pullLive.value || (fromZendesk.value && !pulled.value)) return 0;
   if (!locked.value) return suggested.value ? 2 : S.server.tables.length ? 1 : 0;
   return started.value && run.value.started_on > S.server.lock.on ? 4 : 3;
 }
 
+// The export can be read: a pulled file, or a PostgreSQL export that answered (or whose tables were saved).
+const connected = () => (fromZendesk.value ? pulled.value : !!S.test?.ok || S.server.tables.length > 0);
+
 export function reachable(i) {
   const tabled = S.server.tables.length > 0;
-  return [true, !!S.test?.ok || tabled, tabled && !missingTables.value.length, locked.value, !!run.value][i];
+  return [true, connected(), tabled && !missingTables.value.length, locked.value, !!run.value][i];
 }
 
 export function done(i) {
   const tabled = S.server.tables.length > 0;
   return [
-    !!S.test?.ok || tabled,
+    connected(),
     tabled && !missingTables.value.length,
     locked.value,
     started.value,
@@ -124,13 +156,15 @@ export async function go(step) {
 }
 
 // ---------------------------------------------------------------------------
-// Polling: a live run or reset, every 2.5 s
+// Polling: every live run, every 2.5 s. Closing the page stops nothing: the runs carry on, and the page
+// finds them as they stand when it opens again.
 // ---------------------------------------------------------------------------
 
+const KINDS = ["run", "reset", "pull"];
 let timer = null;
 
 export function syncPolling() {
-  const live = runLive.value || resetLive.value;
+  const live = anyLive.value;
   if (live && !timer) timer = setInterval(poll, 2500);
   if (!live && timer) {
     clearInterval(timer);
@@ -141,9 +175,10 @@ export function syncPolling() {
 async function poll() {
   S.now = Date.now();
   try {
-    const watched = resetLive.value ? "reset" : "run";
-    S.server[watched] = await api("get_run", { name: S.server[watched].name }, true);
-    if (!runLive.value && !resetLive.value) await refresh();
+    for (const kind of KINDS.filter((k) => isLive(S.server[k]))) {
+      S.server[kind] = await api("get_run", { name: S.server[kind].name }, true);
+    }
+    if (!anyLive.value) await refresh();
   } catch (e) {
     // keep polling
   }
@@ -239,6 +274,21 @@ export const actions = {
       S.server.reset = await api("start_reset", { confirm: S.resetConfirm });
       S.resetOpen = false;
       toast.success("Resetting the site in the background.");
+      syncPolling();
+    }),
+  pull: () =>
+    act("Starting the pull", async () => {
+      S.server.pull = await api("start_pull");
+      syncPolling();
+    }),
+  pause: (kind) =>
+    act("Pausing", async () => {
+      S.server[kind] = await api("pause_run", { name: S.server[kind].name });
+      syncPolling();
+    }),
+  resume: (kind) =>
+    act("Resuming", async () => {
+      S.server[kind] = await api("resume_run", { name: S.server[kind].name });
       syncPolling();
     }),
   rulesOn: () =>

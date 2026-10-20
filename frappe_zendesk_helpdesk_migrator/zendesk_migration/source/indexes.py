@@ -2,6 +2,7 @@ from psycopg2 import sql
 
 from ..base import ZendeskMigrationBase
 from ..profile import active_profile
+from . import duck
 from .adapter import column_of, table_of
 
 # Entity -> field lists to index. Airbyte creates no indexes, and every ticket batch looks comments,
@@ -42,6 +43,9 @@ class SourceIndexMigration(ZendeskMigrationBase):
         return out
 
     def migrate(self):
+        if duck.is_duck(self.postgres_conn):
+            self._logger.info("The export is a sealed pull, sorted for the steps' lookups: no index to create.")
+            return
         with self.postgres_conn.cursor() as cursor:
             cursor.execute("SELECT current_schema()")
             schema = cursor.fetchone()[0]

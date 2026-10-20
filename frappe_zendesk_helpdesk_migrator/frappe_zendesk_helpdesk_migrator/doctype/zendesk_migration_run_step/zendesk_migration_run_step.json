@@ -14,7 +14,9 @@
   "failed",
   "seconds",
   "started_on",
-  "completed_on"
+  "completed_on",
+  "through",
+  "cursor"
  ],
  "fields": [
   {
@@ -89,11 +91,23 @@
    "fieldtype": "Datetime",
    "label": "Completed on",
    "read_only": 1
+  },
+  {
+   "fieldname": "through",
+   "fieldtype": "Datetime",
+   "label": "Through",
+   "read_only": 1
+  },
+  {
+   "fieldname": "cursor",
+   "fieldtype": "Small Text",
+   "label": "Cursor",
+   "read_only": 1
   }
  ],
  "istable": 1,
  "links": [],
- "modified": "2026-10-15 10:00:00.000000",
+ "modified": "2026-10-20 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Frappe Zendesk Helpdesk Migrator",
  "name": "Zendesk Migration Run Step",

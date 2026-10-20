@@ -15,6 +15,7 @@ from datetime import date, datetime
 
 import frappe
 
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.source import duck
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import STANDARD_TABLES
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import get_logger, read_config
 
@@ -49,11 +50,14 @@ class Discovery:
     def _present_tables(self) -> set[str]:
         """The entities whose table this session can read (a table, or a view source/adapter.py made)."""
         with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT name FROM unnest(%s) AS name WHERE to_regclass(quote_ident(name)) IS NOT NULL",
-                [list(self.tables.values())],
-            )
-            names = {row[0] for row in cur.fetchall()}
+            if duck.is_duck(cur):
+                names = duck.visible_tables(cur, list(self.tables.values()))
+            else:
+                cur.execute(
+                    "SELECT name FROM unnest(%s) AS name WHERE to_regclass(quote_ident(name)) IS NOT NULL",
+                    [list(self.tables.values())],
+                )
+                names = {row[0] for row in cur.fetchall()}
         return {key for key, table in self.tables.items() if table in names}
 
     def rows(self, query: str, params=None) -> list[tuple]:
@@ -134,9 +138,9 @@ class Discovery:
         """Per custom field, how many tickets set it; per drop-down value, how many tickets use it."""
         dropdowns = [f["id"] for f in fields if f["type"] in DROPDOWN_TYPES]
         rows = self.rows(
-            """SELECT f->>'id', CASE WHEN f->>'id' = ANY(%s) THEN f->>'value' END, count(*)
-            FROM {tickets}, jsonb_array_elements(coalesce(custom_fields, '[]'::jsonb)) f
-            WHERE f->>'value' IS NOT NULL AND f->>'value' <> ''
+            """SELECT f.value->>'id', CASE WHEN f.value->>'id' = ANY(%s) THEN f.value->>'value' END, count(*)
+            FROM {tickets}, jsonb_array_elements(coalesce(custom_fields, '[]'::jsonb)) AS f(value)
+            WHERE f.value->>'value' IS NOT NULL AND f.value->>'value' <> ''
             GROUP BY 1, 2""",
             (dropdowns,),
         )
@@ -152,9 +156,9 @@ class Discovery:
         roles = dict(self.rows("SELECT coalesce(role, ''), count(DISTINCT id) FROM {users} GROUP BY 1"))
         fields = dict(
             self.rows(
-                """SELECT k, count(*) FROM {users}, jsonb_object_keys(
-                    CASE WHEN jsonb_typeof(user_fields) = 'object' THEN user_fields ELSE '{{}}'::jsonb END) k
-                GROUP BY k"""
+                """SELECT k.key, count(*) FROM {users}, jsonb_object_keys(
+                    CASE WHEN jsonb_typeof(user_fields) = 'object' THEN user_fields ELSE '{{}}'::jsonb END) AS k(key)
+                GROUP BY k.key"""
             )
         )
         return {"roles": roles, "user_fields": fields}
@@ -162,10 +166,10 @@ class Discovery:
     def attachments(self) -> dict:
         """Attachment totals, content types, and the attachments whose file name has no extension."""
         rows = self.rows(
-            """SELECT a->>'content_type', count(*), sum(coalesce((a->>'size')::bigint, 0)),
-                array_agg(json_build_array(a->>'id', a->>'file_name')) FILTER (
-                    WHERE coalesce(a->>'file_name', '') !~ %s)
-            FROM {comments}, jsonb_array_elements(attachments) a
+            """SELECT a.value->>'content_type', count(*), sum(coalesce((a.value->>'size')::bigint, 0)),
+                array_agg(json_build_array(a.value->>'id', a.value->>'file_name')) FILTER (
+                    WHERE coalesce(a.value->>'file_name', '') !~ %s)
+            FROM {comments}, jsonb_array_elements(attachments) AS a(value)
             WHERE jsonb_typeof(attachments) = 'array' AND attachments <> '[]'::jsonb
             GROUP BY 1""",
             (EXTENSION_RE,),

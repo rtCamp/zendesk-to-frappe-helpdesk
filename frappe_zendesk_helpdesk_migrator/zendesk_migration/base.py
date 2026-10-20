@@ -167,7 +167,7 @@ class ZendeskMigrationBase:
         try:
             return connect(readonly=False)
         except Exception as e:
-            frappe.throw(frappe._("Failed to connect to PostgreSQL: {0}").format(str(e)))
+            frappe.throw(frappe._("Failed to connect to the export: {0}").format(str(e)))
 
     def run(self):
         """Template method: runs migration then flushes the error CSV."""

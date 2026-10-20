@@ -145,8 +145,9 @@ class Planner:
             if custom_fields.is_custom({"type": ftype, "key": key})
         }
         used = self.rows(
-            """SELECT f->>'id', count(*) FROM {tickets}, jsonb_array_elements(coalesce(custom_fields, '[]'::jsonb)) f
-            WHERE f->>'value' IS NOT NULL AND f->>'value' NOT IN ('', '[]') GROUP BY 1 ORDER BY 1"""
+            """SELECT f.value->>'id', count(*)
+            FROM {tickets}, jsonb_array_elements(coalesce(custom_fields, '[]'::jsonb)) AS f(value)
+            WHERE f.value->>'value' IS NOT NULL AND f.value->>'value' NOT IN ('', '[]') GROUP BY 1 ORDER BY 1"""
         )
         self.leave_out(
             "ticket fields not migrated",
@@ -154,9 +155,9 @@ class Planner:
         )
         user_mapped = {*profile.customer_fields, *profile.contact_fields}
         users = self.rows(
-            """SELECT k, count(*) FROM {users}, jsonb_each(
-                CASE WHEN jsonb_typeof(user_fields) = 'object' THEN user_fields ELSE '{{}}'::jsonb END) e(k, v)
-            WHERE v NOT IN ('null'::jsonb, '""'::jsonb, '[]'::jsonb) GROUP BY 1 ORDER BY 1"""
+            """SELECT e.k, count(*) FROM {users}, jsonb_each(
+                CASE WHEN jsonb_typeof(user_fields) = 'object' THEN user_fields ELSE '{{}}'::jsonb END) AS e(k, v)
+            WHERE e.v NOT IN ('null'::jsonb, '""'::jsonb, '[]'::jsonb) GROUP BY 1 ORDER BY 1"""
         )
         self.leave_out("user fields not migrated", [f"{k}: {n} users" for k, n in users if k not in user_mapped])
 
@@ -352,9 +353,9 @@ class Planner:
             tags.update(
                 r[0]
                 for r in self.rows(
-                    """SELECT DISTINCT t FROM {tickets}, jsonb_array_elements_text(
-                        CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) t
-                    WHERE id = ANY(%s) AND t <> ''""",
+                    """SELECT DISTINCT t.value FROM {tickets}, jsonb_array_elements_text(
+                        CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) AS t(value)
+                    WHERE id = ANY(%s) AND t.value <> ''""",
                     (new,),
                 )
             )
@@ -463,9 +464,9 @@ def approve(plan: dict, approver: str | None = None) -> dict:
     return plan
 
 
-def check_applicable(plan: dict) -> None:
+def check_applicable(plan: dict, site: bool = True) -> None:
     """Refuse a plan that is not approved, was edited after approval, or no longer fits the export,
-    the site or the profile."""
+    the site or the profile. *site* False leaves out the site's counts, which a resumed run has changed."""
     approval = plan.get("approval")
     if not approval:
         raise PlanError("The plan is not approved: review it, then run `zendesk-helpdesk-migrator approve <plan>`.")
@@ -478,7 +479,7 @@ def check_applicable(plan: dict) -> None:
     profile = active_profile()
     if plan["profile"]["hash"] != profile_hash(profile):
         raise PlanError(f"The profile changed since the plan was made ({plan['profile']['path']}): plan again.")
-    stale = {d: (n, now) for d, n in plan["site_counts"].items() if (now := site_counts().get(d)) != n}
+    stale = {d: (n, now) for d, n in plan["site_counts"].items() if site and (now := site_counts().get(d)) != n}
     conn = connect_source()
     try:
         sources = source_counts(conn)
@@ -520,9 +521,10 @@ def summary(plan: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
-def run_steps(plan: dict, on_step=None) -> int:
-    """The migration steps of the plan, in the README's order. Returns the number of errors logged.
-    *on_step(step, "start" | "end")*, when given, is told as each step starts and ends."""
+def run_steps(plan: dict, on_step=None, skip=(), on_page=None) -> int:
+    """The migration steps of the plan, in the README's order, but those in *skip*. Returns the number of
+    errors logged. *on_step(step, "start" | "end")*, when given, is told as each step starts and ends, and
+    *on_page()* after each page of tickets is committed."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.attachments import AttachmentMigration
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.automation.migrate import AutomationMigration
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.custom_fields import create_fields
@@ -550,12 +552,15 @@ def run_steps(plan: dict, on_step=None) -> int:
             unknown_assignee=options["unknown_assignee"],
             ticket_file_copies=options["ticket_file_copies"],
             save_files_from_url=False,
+            on_page=on_page,
         ).run(),
         "attachments": lambda: AttachmentMigration(ticket_file_copies=options["ticket_file_copies"]).run(),
         "views": lambda: ViewsMigration().run(),
     }
     before = ERROR_COUNTER.count
     for step in plan["steps"]:
+        if step in skip:
+            continue
         get_logger().info("Applying step: %s", step)
         if on_step:
             on_step(step, "start")
@@ -566,11 +571,12 @@ def run_steps(plan: dict, on_step=None) -> int:
     return ERROR_COUNTER.count - before
 
 
-def apply(plan: dict, on_step=None) -> dict:
-    """Run an approved plan and compare what it wrote with what it planned."""
-    check_applicable(plan)
-    before = site_counts()
-    errors = run_steps(plan, on_step)
+def apply(plan: dict, on_step=None, resume: bool = False, skip=(), on_page=None) -> dict:
+    """Run an approved plan and compare what it wrote with what it planned. *resume* continues a run that
+    was interrupted, skipping the steps in *skip*: the comparison counts from the plan's own site counts."""
+    check_applicable(plan, site=not resume)
+    before = plan["site_counts"] if resume else site_counts()
+    errors = run_steps(plan, on_step, skip, on_page)
     after = site_counts()
     written = {d: after[d] - before[d] for d in after}
     planned = {d: c["create"] for d, c in plan["doctypes"].items()}

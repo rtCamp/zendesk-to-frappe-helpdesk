@@ -1,0 +1,278 @@
+"""The DuckDB files in the site's private folder: the pull file a pull appends to, and the pulled files
+migrations read.
+
+A pull appends each page of records to the pull file as one bulk insert, with a running `_seq` per table.
+The pull file records the account it holds and an id (identify()), so a cursor saved with one file is never
+used with another. Sealing writes a pulled file from it: every table sorted by the column the steps look rows
+up by (ticket_id, else id), `_seq` kept as `ctid`, the order the steps break ties by, and with `dedupe` only
+the latest copy of each record (by id, by name for tags, else by all its values; the newest updated_at, then
+the last pulled). Nothing here deletes a file on its own; files go only when someone deletes them (delete()).
+
+DuckDB takes up to 80% of the machine's memory unless told otherwise; here a writer and a seal each get a
+share (SETTINGS), and spill to a folder beside their file.
+
+The tables keep the names and columns of Airbyte's Zendesk export, so the source adapter reads a pulled
+file as it reads PostgreSQL (source/duck.py).
+"""
+
+import contextlib
+import datetime
+import decimal
+import glob
+import json
+import os
+import shutil
+import uuid
+
+import duckdb
+import frappe
+
+FOLDER = "zendesk_migration"
+PULL_FILE = "pull.duckdb"
+
+# Each connection's share of the bench. The checkpoint threshold keeps a writer from stopping to checkpoint
+# every few pages (measured: 2.6 times the pages per second, and half the file).
+SETTINGS = {
+    "writer": {"memory_limit": "1GB", "threads": 2, "checkpoint_threshold": "1GB"},
+    "seal": {"memory_limit": "2GB", "threads": 2},
+}
+
+# PostgreSQL column type -> the DuckDB type that holds it (copy_from_postgres).
+POSTGRES_TYPES = {
+    "bigint": "BIGINT",
+    "integer": "BIGINT",
+    "smallint": "BIGINT",
+    "numeric": "DOUBLE",
+    "double precision": "DOUBLE",
+    "real": "DOUBLE",
+    "boolean": "BOOLEAN",
+    "json": "JSON",
+    "jsonb": "JSON",
+    "ARRAY": "JSON",
+    "timestamp with time zone": "TIMESTAMPTZ",
+    "timestamp without time zone": "TIMESTAMP",
+    "date": "DATE",
+}
+
+
+class StagingError(Exception):
+    pass
+
+
+def folder() -> str:
+    path = frappe.get_site_path("private", FOLDER)
+    os.makedirs(path, exist_ok=True)
+    return os.path.abspath(path)
+
+
+def path_of(name: str) -> str:
+    """A file by its name in the folder; an absolute path is taken as it is."""
+    return name if os.path.isabs(name) else os.path.join(folder(), name)
+
+
+def open_file(path: str, kind: str) -> duckdb.DuckDBPyConnection:
+    """A connection that writes *path*, within its share of memory and threads, spilling beside it."""
+    config = {**SETTINGS[kind], "temp_directory": f"{path}.tmp"}
+    db = duckdb.connect(path, config={k: str(v) for k, v in config.items()})
+    db.execute("SET TimeZone = 'UTC'")
+    return db
+
+
+def sealed_name(label: str) -> str:
+    return f"export-{frappe.scrub(label)}.duckdb"
+
+
+def quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def plain(value):
+    """A value as JSON can carry it to read_json."""
+    if isinstance(value, datetime.datetime | datetime.date):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    return str(value)
+
+
+class Writer:
+    """Appends records to a pull file, one bulk insert per page."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.db = open_file(path, "writer")
+        for stale in glob.glob(f"{glob.escape(path)}.page-*.ndjson"):  # left by a writer that was killed
+            with contextlib.suppress(OSError):  # harmless if it cannot go
+                os.remove(stale)
+        self.page_file = f"{path}.page-{os.getpid()}.ndjson"
+
+    def close(self):
+        self.db.close()
+        if os.path.exists(self.page_file):
+            os.remove(self.page_file)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def identify(self, account: str) -> str:
+        """The pull file's id, given to it on first use for *account*; raises StagingError when it holds
+        another account."""
+        self.db.execute("CREATE TABLE IF NOT EXISTS _pull (account VARCHAR, id VARCHAR)")
+        row = self.db.execute("SELECT account, id FROM _pull").fetchone()
+        if not row:
+            row = (account, uuid.uuid4().hex)
+            self.db.execute("INSERT INTO _pull VALUES (?, ?)", list(row))
+        if row[0] != account:
+            raise StagingError(
+                f"The pull file holds {row[0]}, not {account}: delete it in All runs, Pulled files, to pull this "
+                "account, or set the account back."
+            )
+        return row[1]
+
+    def columns(self, table: str) -> list[str]:
+        return [
+            r[0]
+            for r in self.db.execute(
+                "SELECT column_name FROM duckdb_columns() WHERE table_name = ? ORDER BY column_index", [table]
+            ).fetchall()
+        ]
+
+    def ensure(self, table: str, columns: dict[str, str]):
+        """Create *table* with *columns* (name -> DuckDB type), or add the columns it lacks."""
+        present = self.columns(table)
+        if not present:
+            spec = ", ".join(f"{quote(c)} {t}" for c, t in {"_seq": "BIGINT", **columns}.items())
+            self.db.execute(f"CREATE TABLE {quote(table)} ({spec})")
+            return
+        for column, kind in columns.items():
+            if column not in present:
+                self.db.execute(f"ALTER TABLE {quote(table)} ADD COLUMN {quote(column)} {kind}")
+
+    def clear(self, table: str):
+        """Empty *table*: a stream read whole on every pull starts again."""
+        if self.columns(table):
+            self.db.execute(f"DELETE FROM {quote(table)}")
+
+    def write(self, table: str, columns: dict[str, str], rows: list[dict]):
+        """Append *rows* to *table* in one insert."""
+        if not rows:
+            return
+        self.ensure(table, columns)
+        start = self.db.execute(f"SELECT coalesce(max(_seq), 0) FROM {quote(table)}").fetchone()[0]
+        with open(self.page_file, "w") as f:
+            for seq, row in enumerate(rows, start + 1):
+                record = {"_seq": seq, **{c: row.get(c) for c in columns}}
+                f.write(json.dumps(record, default=plain) + "\n")
+        spec = ", ".join(f"{quote(c)}: '{t}'" for c, t in {"_seq": "BIGINT", **columns}.items())
+        self.db.execute(
+            f"INSERT INTO {quote(table)} BY NAME SELECT * FROM read_json(?, format = 'newline_delimited', "
+            f"columns = {{{spec}}})",
+            [self.page_file],
+        )
+
+
+def sort_keys(columns: list[str]) -> list[str]:
+    """What the steps look rows up by: ticket_id for a ticket's records, else id; then pull order."""
+    keys = [c for c in ("ticket_id", "id") if c in columns]
+    return [*keys, "_seq"]
+
+
+def seal(source: str, target: str, dedupe: bool = True) -> dict[str, int]:
+    """Write *target* from the pull file *source*: each table sorted, `_seq` as `ctid`, and with *dedupe*
+    only the latest copy of each record. Writes beside *target* first, so a seal cut short leaves no
+    half-written file under its name. Returns each table's row count."""
+    partial = f"{target}.part"
+    remove(partial)
+    counts = {}
+    db = open_file(partial, "seal")
+    try:
+        db.execute(f"ATTACH '{source}' AS pulled (READ_ONLY)")
+        tables = db.execute(
+            "SELECT table_name FROM duckdb_tables() WHERE database_name = 'pulled' "
+            "AND NOT starts_with(table_name, '_') ORDER BY 1"
+        ).fetchall()
+        for (table,) in tables:
+            columns = [
+                r[0]
+                for r in db.execute(
+                    "SELECT column_name FROM duckdb_columns() WHERE database_name = 'pulled' AND table_name = ?",
+                    [table],
+                ).fetchall()
+            ]
+            query = f"SELECT * EXCLUDE (_seq), _seq AS ctid FROM pulled.main.{quote(table)}"
+            if dedupe:
+                # A record is its id, else its name (tags), else all it holds (email notifications); the
+                # latest copy is the one the steps would choose: by updated_at, then pull order.
+                key = next(([k] for k in ("id", "name") if k in columns), [c for c in columns if c != "_seq"])
+                latest = "updated_at DESC NULLS LAST, _seq DESC" if "updated_at" in columns else "_seq DESC"
+                partition = ", ".join(quote(k) for k in key)
+                query += f" QUALIFY row_number() OVER (PARTITION BY {partition} ORDER BY {latest}) = 1"
+            order = ", ".join(quote(k) for k in sort_keys(columns))
+            db.execute(f"CREATE TABLE {quote(table)} AS {query} ORDER BY {order}")
+            counts[table] = db.execute(f"SELECT count(*) FROM {quote(table)}").fetchone()[0]
+    finally:
+        db.close()
+        remove_spill(partial)
+    os.replace(partial, target)
+    return counts
+
+
+def delete(name: str) -> bool:
+    """Delete one file in the folder, with DuckDB's log and spill folder beside it; False when it was
+    already gone."""
+    path = path_of(name)
+    if os.path.dirname(path) != folder():
+        raise StagingError(f"{name} is not a file in {folder()}")
+    existed = os.path.exists(path)
+    remove(path)
+    return existed
+
+
+def remove(path: str):
+    """Remove a DuckDB file of this module's own, with its log, spill folder and page files (a killed
+    writer leaves its own), wherever they exist."""
+    for leftover in (path, f"{path}.wal", *glob.glob(f"{glob.escape(path)}.page-*.ndjson")):
+        if os.path.exists(leftover):
+            os.remove(leftover)
+    remove_spill(path)
+
+
+def remove_spill(path: str):
+    if os.path.isdir(f"{path}.tmp"):
+        shutil.rmtree(f"{path}.tmp")
+
+
+def size_of(name: str) -> int:
+    path = path_of(name)
+    return os.path.getsize(path) if os.path.exists(path) else 0
+
+
+def copy_from_postgres(conn, target: str) -> dict[str, int]:
+    """Stage a PostgreSQL export as it is (every table in its schema, duplicates kept) into the sealed
+    file *target*: an export moved off PostgreSQL, and the second backend the tests run on."""
+    pull = f"{target}.pull"
+    remove(pull)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT table_name, column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position"
+        )
+        layout: dict[str, dict[str, str]] = {}
+        for table, column, kind in cur.fetchall():
+            layout.setdefault(table, {})[column] = POSTGRES_TYPES.get(kind, "VARCHAR")
+    try:
+        with Writer(pull) as writer:
+            for table, columns in layout.items():
+                writer.ensure(table, columns)
+                with conn.cursor(name=f"stage_{table}") as cur:
+                    cur.itersize = 5000
+                    cur.execute(f"SELECT {', '.join(quote(c) for c in columns)} FROM {quote(table)}")
+                    while rows := cur.fetchmany(5000):
+                        writer.write(table, columns, [dict(zip(columns, row, strict=True)) for row in rows])
+        return seal(pull, target, dedupe=False)
+    finally:
+        remove(pull)

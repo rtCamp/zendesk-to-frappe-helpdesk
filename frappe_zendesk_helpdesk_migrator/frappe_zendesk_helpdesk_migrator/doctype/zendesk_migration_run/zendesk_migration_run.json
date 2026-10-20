@@ -2,7 +2,7 @@
  "actions": [],
  "autoname": "naming_series:",
  "creation": "2026-10-15 10:00:00.000000",
- "description": "A migration run, from its plan to its reconciliation, or a reset of what a migration wrote.",
+ "description": "A pull from Zendesk, a migration run from its plan to its reconciliation, or a reset of what a migration wrote.",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -21,6 +21,19 @@
   "section_steps_section",
   "steps",
   "error",
+  "section_progress",
+  "heartbeat",
+  "wait_reason",
+  "resume_at",
+  "column_progress_1",
+  "attempt",
+  "failures",
+  "pause_requested",
+  "section_file",
+  "staging_file",
+  "column_file_1",
+  "file_deleted_on",
+  "file_deleted_by",
   "section_data_section",
   "plan",
   "profile",
@@ -41,7 +54,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Type",
-   "options": "Migration\nReset",
+   "options": "Migration\nReset\nPull",
    "read_only": 1
   },
   {
@@ -50,7 +63,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
-   "options": "Planned\nApproved\nQueued\nRunning\nSucceeded\nPartial\nFailed",
+   "options": "Planned\nApproved\nQueued\nRunning\nPaused\nNeeds attention\nSucceeded\nPartial\nFailed",
    "read_only": 1
   },
   {
@@ -124,6 +137,81 @@
   },
   {
    "collapsible": 1,
+   "fieldname": "section_progress",
+   "fieldtype": "Section Break",
+   "label": "Progress"
+  },
+  {
+   "fieldname": "heartbeat",
+   "fieldtype": "Datetime",
+   "label": "Last activity",
+   "read_only": 1
+  },
+  {
+   "fieldname": "wait_reason",
+   "fieldtype": "Data",
+   "label": "Waiting for",
+   "read_only": 1
+  },
+  {
+   "fieldname": "resume_at",
+   "fieldtype": "Datetime",
+   "label": "Resumes at",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_progress_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "attempt",
+   "fieldtype": "Int",
+   "label": "Attempt",
+   "read_only": 1
+  },
+  {
+   "fieldname": "failures",
+   "fieldtype": "Int",
+   "label": "Failed attempts in a row",
+   "read_only": 1
+  },
+  {
+   "fieldname": "pause_requested",
+   "fieldtype": "Check",
+   "label": "Pause requested",
+   "read_only": 1
+  },
+  {
+   "depends_on": "eval:doc.run_type == \"Pull\"",
+   "fieldname": "section_file",
+   "fieldtype": "Section Break",
+   "label": "Pulled file"
+  },
+  {
+   "fieldname": "staging_file",
+   "fieldtype": "Data",
+   "label": "File",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_file_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "file_deleted_on",
+   "fieldtype": "Datetime",
+   "label": "Deleted on",
+   "read_only": 1
+  },
+  {
+   "fieldname": "file_deleted_by",
+   "fieldtype": "Link",
+   "label": "Deleted by",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "collapsible": 1,
    "fieldname": "section_data_section",
    "fieldtype": "Section Break",
    "label": "Plan and result"
@@ -147,8 +235,9 @@
    "read_only": 1
   }
  ],
+ "in_create": 1,
  "links": [],
- "modified": "2026-10-15 10:00:00.000000",
+ "modified": "2026-10-20 16:00:00.000000",
  "modified_by": "Administrator",
  "module": "Frappe Zendesk Helpdesk Migrator",
  "name": "Zendesk Migration Run",

@@ -2,15 +2,24 @@
 
 A Frappe app that migrates a Zendesk instance into Frappe Helpdesk.
 
-It reads a Zendesk export that has already been loaded into **PostgreSQL** and bulk-inserts it into
-stock Helpdesk's doctypes, plus the optional `helpdesk_extended` app's when the site has it.
+It reads Zendesk from one of two sources and bulk-inserts it into stock Helpdesk's doctypes, plus the
+optional `helpdesk_extended` app's when the site has it:
+
+- **The Zendesk account itself.** A pull reads it through the Zendesk API (an admin email and API token)
+  into a DuckDB file in the site's private folder, in the background (see [Pulling from
+  Zendesk](#pulling-from-zendesk)).
+- **A Zendesk export already loaded into PostgreSQL**, such as Airbyte's.
 
 ```
-Zendesk export  ──►  bench zendesk-helpdesk-migrator  ──►  HD Ticket, HD Agent, HD Customer,
- (PostgreSQL)                                              HD Team, HD View, Tag, …
-                                                           with helpdesk_extended: triggers,
-                                                           automations, macros, AI triage, …
+Zendesk account ──pull──► sealed DuckDB file ─┐
+                                              ├──► migration ──►  HD Ticket, HD Agent, HD Customer,
+Zendesk export (PostgreSQL) ──────────────────┘                   HD Team, HD View, Tag, …
+                                                                  with helpdesk_extended: triggers,
+                                                                  automations, macros, AI triage, …
 ```
+
+Both read the same way: a pulled file has the tables and columns of an Airbyte export, and the migration's
+SQL runs on it through a small compatibility layer (`zendesk_migration/source/duck.py`).
 
 Attachments are copied into the site's own storage: the run downloads each one from Zendesk and saves it
 as a File, so whatever the site stores files in (its disk, an S3 or Azure app, Frappe Cloud) holds it. A
@@ -45,9 +54,9 @@ Work through this checklist before running anything.
 | 1 | A Frappe bench on **Python ≥ 3.14**, Frappe `>=15.40.4,<17` | The app targets `py314` |
 | 2 | `helpdesk` installed on the site | Owns the `HD *` doctypes |
 | 3 | Optional: `helpdesk_extended` installed on the site | Holds rules, macros, view team restrictions and AI triage; without it they are skipped and reported (see [Target](#target-stock-helpdesk-with-or-without-helpdesk-extended)) |
-| 4 | Your Zendesk export loaded into PostgreSQL | This app does not call the Zendesk export API for you |
+| 4 | A Zendesk admin email and API token, or your Zendesk export loaded into PostgreSQL | The pull reads the account through the API; an export in PostgreSQL is read as it is. With an export, the token is optional: it downloads attachments from an account that requires sign-in (sent only to its own hosts) |
 | 5 | Network access from the site to the Zendesk account | Attachments are downloaded from Zendesk into the site's storage |
-| 6 | Optional: Zendesk API email + token | For an account that requires sign-in to download attachments (sent only to its own hosts), and for inline images |
+| 6 | A running scheduler on the site | Resumes pulls and migrations after a restart, a handover or a wait (see [Runs that outlive the page](#runs-that-outlive-the-page)) |
 | 7 | **A database backup of the target site** | Migrations bulk-insert and `clean` commands truncate tables |
 
 > [!IMPORTANT]
@@ -136,10 +145,17 @@ database = "zendesk"
 username = ""
 password = ""
 
-[zendesk]                 # Optional: inline image downloads (--save-files-from-url)
-email = ""                # your Zendesk account email
+[zendesk]                 # The account a pull reads; also attachments and inline images
+url = ""                  # https://<subdomain>.zendesk.com
+email = ""                # an admin's email
 token = ""                # API token
+
+[staging]                 # Read a sealed DuckDB file instead of [postgres] (set by the page after a pull)
+file = ""                 # its name in sites/$SITE/private/zendesk_migration/, or a path
 ```
+
+Choosing **Zendesk account** as the source on the connector page sets `[zendesk]` and, after each pull,
+`[staging]`; `[staging]` in the file is for tests and for an export staged with `source stage`.
 
 > [!WARNING]
 > `config.toml` holds live credentials and is gitignored. Never commit it.
@@ -445,11 +461,11 @@ a run from the command line writes (a test checks this against the baseline):
 
 | Step | What it does | Command line |
 |---|---|---|
-| Connect | Saves the export's Postgres settings and the optional Zendesk API settings, and tests the connection (read only). The form shows the settings in effect; secrets are never sent to the page, and an empty secret keeps the saved one. | edit `config.toml` |
+| Connect | Chooses the source. **Zendesk account**: the account URL, admin email and API token, a sign-in test that counts tickets and users, and the pull ([below](#pulling-from-zendesk)). **PostgreSQL export**: the export's settings and a read-only connection test. The form shows the settings in effect; secrets are never sent to the page, and an empty secret keeps the saved one. | edit `config.toml` |
 | Tables | Which table of the export holds each kind of Zendesk data. **Detect tables** picks the standard Airbyte names; any table can be chosen instead. Tickets, comments, users, groups, memberships and ticket fields are required. | `source.tables` in the profile |
 | Mapping | Per table, which column holds each field the migration reads, with a sample value; then every ticket and user custom field (each to an existing field of a fitting type, to a new field created on the doctype you choose, or not migrated; one that has values must be decided), rule placeholders, and role, status, priority and ticket type values. A role, status or priority the export uses that is not Zendesk's own starts empty and must be chosen (a role is never Agent by default). **Refresh suggestions** fills what the export decides (same names, the fields' own options) and keeps every row you set. Lock it to plan. | `source.columns`, `values` and the rest of the profile |
 | Review | The plan: what will be created and skipped, what is left out and why, and ticket numbers already taken (Helpdesk's sample ticket can be deleted from here). Approve it. | `plan`, `approve` |
-| Run | Applies the approved plan in a background job on the long queue, with live progress per step; then reconciles and offers a Markdown report. "Enable rules" and "Set customer from contact" are here for going live | `apply`, `trigger activate`, `automation activate` |
+| Run | Applies the approved plan in the background, with live progress per step, and resumes it after any interruption ([below](#runs-that-outlive-the-page)); then reconciles and offers a Markdown report. "Enable rules" and "Set customer from contact" are here for going live | `apply`, `trigger activate`, `automation activate` |
 
 Everything the page saves is in the site's doctypes, under the module *Frappe Zendesk Helpdesk Migrator*:
 
@@ -457,11 +473,55 @@ Everything the page saves is in the site's doctypes, under the module *Frappe Ze
 |---|---|
 | Zendesk Migration Settings | The connection and API settings (laid over `config.toml`, section by section), the run options, the tables and the mapping lock |
 | Zendesk Migration Mapping | One record per mapping section, with a row per field or value: Auto (suggested), Mapped (set by you), Unresolved or Skipped |
-| Zendesk Migration Run | Each plan, run and reset: the plan, the profile it was built from, a row per step with its counts and timing, and the reconciliation |
+| Zendesk Migration Run | Each pull, plan, run and reset: a row per step (or stream) with its counts, timing and cursor; the plan, the profile it was built from and the reconciliation; the attempt, heartbeat and wait; a pull's file; and, as comments, its timeline |
 
 The profile a run uses is built from these records when you plan, and stored on the run. Columns and
 tables that are named differently are read through temporary views under the standard names, so the
 migration code reads one shape of export; a field with no column reads as empty.
+
+### Pulling from Zendesk
+
+**Pull** copies the account into the site through the Zendesk API, in the background: the page can be
+closed and opened again at any time. It reads 16 streams, each into the table and columns Airbyte writes:
+the lists (groups, memberships, ticket fields, tags, brands, views, trigger categories, triggers,
+automations, macros) whole on every pull, then users, tickets and comments (from the ticket events
+export) by Zendesk's incremental exports, satisfaction ratings, and two optional streams chosen on Connect:
+ticket metric events (100 a request, so slow on large accounts; only response and resolution times read
+them) and email notifications (email threading).
+
+- **Pages and cursors.** Each page is appended to the pull file, `pull.duckdb`, in one insert, and its
+  stream's cursor is saved on the run in the site database. A pull resumes from the last page saved, and a
+  new pull starts each stream where the last one left it, so a top-up before cutover fetches only what
+  changed. The pull file records its account, and its cursors are only used with it: a pull whose pull
+  file was deleted pulls everything again, and a pull file of another account must be deleted first.
+- **Rate limits.** Zendesk allows 10 incremental-export requests a minute (30 with its High Volume
+  add-on); the pull follows `Retry-After`. A wait over a minute ends the job, and the run resumes when the
+  wait is over. At 1,000 records a request, 1.5M tickets take about 2.5 hours, and comments take at least
+  as many requests as there are thousands of comments.
+- **The seal.** The last step writes the pulled file, `export-<run>.duckdb`: every table sorted by
+  `ticket_id`, else `id`, with only the latest copy of each record. Migrations read this file, and the sort is what makes their
+  lookups fast (on 15M comments, a batch's comments in 0.08 s instead of 15 s). DuckDB is held to 1 GB and
+  2 threads per connection (2 GB for the seal), and spills to a folder beside its file.
+- **Files stay until you delete them.** Each pull keeps its pulled file. **All runs → Pulled files** lists
+  them and the pull file with their sizes, marks the one migrations read, and deletes the ones you choose;
+  a pull's own form has **Delete file**. While a run is live, the file it reads and the pull file are
+  refused. Deleting the pull file makes the next pull start from the beginning.
+
+### Runs that outlive the page
+
+Pulls, migrations and resets are runs of the site, not of the page: each works in background jobs on the
+`long` queue and saves its progress as it goes (a pull after each page, a migration after each step and
+each ticket batch, a reset after each batch it deletes). At every scheduler tick (4 minutes by default in
+Frappe 16), the watchdog starts the next attempt of any run whose job the queue no longer has: after a
+pull's 50-minute handover, the queue's time limit, a rate-limit wait, a pull's transient error (retried
+after 15 minutes), or a restarted worker (once the queue notices it is gone). Five failures in a row with
+no progress between make the run **Needs attention**, as does anything a person must fix, such as a refused
+sign-in. Each attempt carries a number, and a job that finds the run on a newer attempt stops without
+writing; starting or resuming a run takes a lock, so only one run is ever live. A pull or a migration can be
+paused on the page (a pull after its page, a migration after its step) and resumed; a migration cannot be
+resumed after a reset or a pull that came after it started. The page shows the last activity, what a run waits for and its timeline, and whoever
+started the run gets a notification when it ends or needs attention. If the site's scheduler is off, the
+page says so: nothing then resumes a run that stops, except **Resume**.
 
 **Reset the site** (in the sidebar) removes what a migration of the connected export wrote, so the site
 can be migrated again: the export's tickets with everything attached to them, its customers and agents
@@ -475,8 +535,9 @@ The page is a Vue app built with [frappe-ui](https://github.com/frappe/frappe-ui
 desk is. Its source is in `frontend/`; `bench build --app frappe_zendesk_helpdesk_migrator` builds it into
 `frappe_zendesk_helpdesk_migrator/public/frontend` and `frappe_zendesk_helpdesk_migrator/www/zendesk_migration.html` (both generated,
 not committed), so a site needs that build after installing or updating the app. After changing the
-page, run `yarn build` in `frontend/` and reload. The background job needs a worker on the `long` queue
-that can reach the site's database.
+page, run `yarn build` in `frontend/` and reload. The background jobs need a worker on the `long` queue
+that can reach the site's database (and, for a pull, the Zendesk account), and the scheduler to resume
+them.
 
 ---
 
@@ -658,7 +719,8 @@ Comment authors without an email get the sender `zendesk-user-<id>@invalid`.
 
 | Command | Purpose |
 |---|---|
-| `source index` | Create the Postgres indexes the migration relies on (`--dry-run` prints them). Run before migrating, and again after Airbyte recreates the tables. |
+| `source index` | Create the Postgres indexes the migration relies on (`--dry-run` prints them). Run before migrating, and again after Airbyte recreates the tables. A sealed pull needs none. |
+| `source stage [--name N]` | Copy the PostgreSQL export, as it is, into a sealed DuckDB file, `export-<N>.duckdb`, in the site's private folder: an export moved off PostgreSQL, and the second backend the tests run on. |
 
 ---
 
@@ -676,6 +738,7 @@ bench --site zdtest-hdx.localhost run-tests --app frappe_zendesk_helpdesk_migrat
 |---|---|---|
 | Logic tests | `test_logic.py`, `test_rule_translation.py` | Nothing: they feed dicts to the transformation code and check the output. `test_rule_translation.py` holds golden cases for trigger and automation rules. |
 | Step tests | `test_step_*.py` | The dummy Zendesk export in Postgres (`zendesk-dummy-pg`), reached through the site's `config.toml`. Each runs one migration step and checks the site's data against the source. They skip with "start zendesk-dummy-pg first" when Postgres is down. |
+| Pull tests | `test_pull.py` | The dummy export, served as a Zendesk API by `tests/zendesk_fake.py`. A pull stages every record once; the migration of a pull matches the baseline; a second pull fetches only changes; handovers, waits, a refused sign-in, a failure partway, a newer attempt and a pause all end where they should. |
 | Profile tests | `test_profile.py` | The loader, schema and target checks need nothing; one test scans the app for any former client's name. `TestDummyProfileBaseline` runs every step with the dummy profile and compares row counts and column hashes of every table the migration writes with this target's baseline, `tests/fixtures/dummy_baseline_stock.json` or `dummy_baseline_extended.json` (`tests/fingerprint.py`). `TestDefaultProfile` runs every step with the defaults alone. Both need the dummy export. |
 
 Step tests delete the rows they check before running, because the migrator commits as it goes. Run
@@ -683,6 +746,14 @@ them only on scratch sites. They use the `dummy` profile (`tests/fixtures/dummy.
 from the dummy export with the answers in `tests/fixtures/dummy_answers.yaml`. Tests of
 `helpdesk_extended`'s features skip with "install helpdesk_extended on zdtest-hdx.localhost first" on a
 site without it.
+
+To run the whole suite on DuckDB, stage the dummy export and name the file in the site's `config.toml`,
+then remove `[staging]` again:
+
+```bash
+bench --site zdtest-stock.localhost zendesk-helpdesk-migrator source stage --name dummy
+printf '\n[staging]\nfile = "export-dummy.duckdb"\n' >> sites/zdtest-stock.localhost/config.toml
+```
 
 A change meant to alter what the migration writes fails `TestDummyProfileBaseline` until the baseline
 is recorded again; record it only for such a change:

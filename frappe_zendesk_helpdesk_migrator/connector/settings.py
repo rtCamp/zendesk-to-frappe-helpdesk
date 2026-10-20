@@ -1,5 +1,7 @@
-"""Zendesk Migration Settings: the export's connection, attachment storage, Zendesk API, run options and
-tables."""
+"""Zendesk Migration Settings: the source (a PostgreSQL export, or the Zendesk account a pull reads), its
+connection, the Zendesk API, run options and tables."""
+
+import os
 
 import frappe
 from frappe import _
@@ -7,9 +9,11 @@ from frappe.utils.password import get_decrypted_password
 from psycopg2 import sql
 
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.source import duck
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import ENTITIES, connect
 
 SETTINGS = "Zendesk Migration Settings"
+POSTGRES, ZENDESK = "PostgreSQL export", "Zendesk account"
 
 # config.toml section -> {its key: the Settings field}. The migration reads these as it reads config.toml.
 CONFIG = {
@@ -21,10 +25,13 @@ CONFIG = {
         "username": "username",
         "password": "password",
     },
-    "zendesk": {"email": "zendesk_email", "token": "zendesk_token"},
+    "zendesk": {"url": "zendesk_url", "email": "zendesk_email", "token": "zendesk_token"},
 }
 SECRETS = ("password", "zendesk_token")
 EDITABLE = [field for fields in CONFIG.values() for field in fields.values()] + [
+    "source",
+    "pull_metric_events",
+    "pull_email_notifications",
     "on_collision",
     "unknown_assignee",
     "duplicate_name_suffix",
@@ -63,10 +70,12 @@ def settings():
 
 
 def config() -> dict:
-    """The config sections the Settings fill in (utils.read_config lays them over config.toml's); empty
-    until a host is saved."""
+    """The config sections the Settings fill in (utils.read_config lays them over config.toml's). With the
+    Zendesk account as the source, the export is the pulled data ([staging]); with a PostgreSQL export,
+    nothing until a host is saved."""
     values = frappe.db.get_singles_dict(SETTINGS, cast=True)
-    if not values.get("host"):
+    pulled = values.get("source") == ZENDESK
+    if not (pulled or values.get("host")):
         return {}
     for field in SECRETS:
         values[field] = get_decrypted_password(SETTINGS, SETTINGS, field, raise_exception=False)
@@ -74,7 +83,16 @@ def config() -> dict:
         section: {key: values[field] for key, field in fields.items() if values.get(field) not in (None, "")}
         for section, fields in CONFIG.items()
     }
+    if pulled:
+        return {"zendesk": out["zendesk"], "staging": {"file": values.get("staging_file") or ""}}
     return {**out, "env": {"db_type": "postgres"}}
+
+
+def zendesk_account() -> dict:
+    """The Zendesk account's URL, admin email and API token, as the migration reads them."""
+    from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import read_config
+
+    return (read_config() or {}).get("zendesk") or {}
 
 
 def read() -> dict:
@@ -90,6 +108,7 @@ def read() -> dict:
             out[field] = (effective.get(section) or {}).get(key, out[field])
     for field in SECRETS:
         out[f"{field}_set"] = bool(out.pop(field))
+    out["staging_file"] = doc.staging_file
     return out
 
 
@@ -114,26 +133,47 @@ def require_unlocked():
 
 
 def test_connection() -> dict:
-    """Connect to the export as it is (no mapping) and say what it is."""
+    """Connect to the export as it is (no mapping) and say what it is; with the Zendesk account as the
+    source, sign in to it and count what a pull would read."""
+    if settings().source == ZENDESK:
+        return test_zendesk()
     try:
         conn = connect(adapted=False)
     except Exception as e:
         return {"ok": False, "error": str(e).strip()}
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT current_setting('server_version'), current_schema(), current_setting('transaction_read_only')"
-            )
-            version, schema, readonly = cur.fetchone()
+            if duck.is_duck(cur):
+                cur.execute("SELECT version()")
+                server, schema, readonly = f"DuckDB {cur.fetchone()[0]}", os.path.basename(conn.path), "on"
+            else:
+                cur.execute(
+                    "SELECT current_setting('server_version'), current_schema(), current_setting('transaction_read_only')"
+                )
+                version, schema, readonly = cur.fetchone()
+                server = f"PostgreSQL {version.split()[0]}"
     finally:
         conn.close()
     return {
         "ok": True,
-        "server": f"PostgreSQL {version.split()[0]}",
+        "server": server,
         "schema": schema,
         "readonly": readonly == "on",
         "tables": len(source_tables()),
     }
+
+
+def test_zendesk() -> dict:
+    from frappe_zendesk_helpdesk_migrator.connector.pull import client
+    from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.zendesk_api import ZendeskError
+
+    try:
+        api = client()
+        # Read here, not with api.count(), which takes a refused sign-in for "no count".
+        tickets = api.get("tickets/count.json")["count"]["value"]
+    except (ZendeskError, KeyError, TypeError) as e:
+        return {"ok": False, "error": str(e).strip()}
+    return {"ok": True, "server": api.base, "tickets": tickets, "users": api.count("users")}
 
 
 def source_tables() -> list[str]:

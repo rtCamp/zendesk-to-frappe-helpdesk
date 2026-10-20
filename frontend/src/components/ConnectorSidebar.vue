@@ -69,7 +69,7 @@
 <script setup>
 import { Button, LoadingIndicator, Sidebar, SidebarItem, SidebarLabel } from "frappe-ui";
 import { computed, onBeforeUnmount, ref } from "vue";
-import { S, STEPS, STEP_ICONS, done, fmt, go, reachable, resetLive, resetRun, runLive } from "../connector";
+import { S, STEPS, STEP_ICONS, done, fmt, go, pullLive, reachable, resetLive, resetRun, runLive } from "../connector";
 
 // Narrow screens get the icon rail, as Helpdesk's sidebar does.
 const query = window.matchMedia("(max-width: 639px)");
@@ -79,7 +79,7 @@ query.addEventListener("change", onQuery);
 onBeforeUnmount(() => query.removeEventListener("change", onQuery));
 
 const blocked = (i) => !!S.busy || !reachable(i);
-const resetBlocked = computed(() => !!S.busy || resetLive.value || runLive.value);
+const resetBlocked = computed(() => !!S.busy || resetLive.value || runLive.value || pullLive.value);
 const removed = computed(() => (resetRun.value?.steps || []).reduce((a, s) => a + (s.ok || 0), 0));
 
 function openReset() {

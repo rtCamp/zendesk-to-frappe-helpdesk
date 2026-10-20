@@ -1,0 +1,61 @@
+<template>
+  <div class="flex flex-col gap-3">
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-p-sm text-ink-gray-5">
+      <span v-if="live && run.heartbeat_age !== null">Last activity {{ ago(run.heartbeat_age) }}</span>
+      <span v-if="run.wait_reason" class="text-ink-amber-3">
+        {{ run.wait_reason }}{{ run.resume_at ? `, until ${when(run.resume_at).slice(11)}` : "" }}
+      </span>
+      <span v-if="run.pause_requested">Pausing after the current {{ kind === "pull" ? "page" : "step" }}...</span>
+      <div class="ms-auto flex gap-2">
+        <Button
+          v-if="live && !run.pause_requested"
+          variant="outline"
+          icon-left="lucide-pause"
+          label="Pause"
+          :disabled="!!S.busy"
+          @click="actions.pause(kind)"
+        />
+        <Button
+          v-if="run.resumable"
+          variant="solid"
+          icon-left="lucide-play"
+          label="Resume"
+          :disabled="!!S.busy"
+          @click="actions.resume(kind)"
+        />
+      </div>
+    </div>
+    <div v-if="live && S.server.scheduler_off" class="rounded-lg bg-surface-amber-1 p-3 text-p-sm text-ink-amber-3">
+      The scheduler is disabled on this site, so a run that stops will not resume by itself.
+    </div>
+    <div v-if="run.stopped" class="rounded-lg bg-surface-amber-1 p-3 text-p-sm text-ink-amber-3">
+      The background job stopped and nothing will restart it. Resume carries on from where it stopped.
+    </div>
+    <div v-if="run.error" class="rounded-lg bg-surface-red-1 p-3 font-mono text-p-sm text-ink-red-4">{{ run.error }}</div>
+    <details v-if="run.timeline?.length" class="text-p-sm">
+      <summary class="cursor-pointer text-ink-gray-5">What happened ({{ run.timeline.length }})</summary>
+      <ul class="mt-2 flex flex-col gap-1">
+        <li v-for="(e, i) in run.timeline" :key="i" class="flex gap-3">
+          <span class="w-36 shrink-0 tabular-nums text-ink-gray-5">{{ when(e.creation) }}</span>
+          <span class="text-ink-gray-8">{{ e.content }}</span>
+        </li>
+      </ul>
+    </details>
+  </div>
+</template>
+
+<script setup>
+import { Button } from "frappe-ui";
+import { computed } from "vue";
+import { S, actions, isLive, when } from "../connector";
+
+// kind: "run" or "pull", the run's place in the page's state.
+const props = defineProps({ run: Object, kind: String });
+const live = computed(() => isLive(props.run));
+
+// Seconds since the job last beat, as the server measured it when the page last read the run.
+function ago(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
+}
+</script>

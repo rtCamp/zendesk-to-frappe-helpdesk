@@ -1,0 +1,112 @@
+"""The Zendesk API, as a pull reads it: an admin's email and API token, one page at a time, within
+Zendesk's rate limits.
+
+Zendesk answers a request over its limit with 429 and the seconds to wait in Retry-After. A short wait is
+slept here; a longer one raises RateLimited, so the job can end and the run resume when the wait is over
+instead of holding a worker. Pacing to Retry-After rather than to a fixed rate fits every plan and the
+High Volume add-on alike. Timeouts and 5xx answers are retried a few times, with a smaller page for an
+export that timed out, as Zendesk advises; a request Zendesk refuses (any other 4xx) is never retried.
+"""
+
+import time
+from urllib.parse import urlparse
+
+import requests
+
+TIMEOUT = 120  # seconds per request
+RETRIES = 3  # for timeouts and 5xx answers
+MAX_SLEEP = 60  # longer rate-limit waits end the job (RateLimited)
+MIN_PAGE = 100
+
+
+class ZendeskError(Exception):
+    pass
+
+
+class Refused(ZendeskError):
+    """Zendesk refused the request (4xx): retrying will not help until a person fixes the cause."""
+
+
+class SignInRefused(Refused):
+    pass
+
+
+class RateLimited(ZendeskError):
+    def __init__(self, seconds: int):
+        super().__init__(f"Zendesk's rate limit: retry in {seconds} s")
+        self.seconds = seconds
+
+
+def account_url(value: str) -> str:
+    """The account's base URL from a subdomain ("acme"), a host or a URL; https unless the URL says else."""
+    value = (value or "").strip().rstrip("/")
+    if not value:
+        raise Refused("Set the Zendesk account URL, such as https://acme.zendesk.com.")
+    url = urlparse(value if "://" in value else f"https://{value}")
+    host = url.hostname or ""
+    if "." not in host:
+        host = f"{host}.zendesk.com"
+    return f"{url.scheme}://{host}" + (f":{url.port}" if url.port else "")
+
+
+class Client:
+    def __init__(self, url: str, email: str, token: str, session=None, sleep=None, on_wait=None):
+        if not (email and token):
+            raise Refused("Set the Zendesk admin email and API token.")
+        self.base = account_url(url)
+        self.origin = urlparse(self.base)[:2]  # scheme and host: the token goes nowhere else
+        self.auth = (f"{email}/token", token)
+        self.session = session or requests.Session()
+        self.sleep = sleep or time.sleep
+        self.on_wait = on_wait or (lambda seconds: None)  # told before each rate-limit sleep
+
+    def url(self, path: str) -> str:
+        """An API path, or a next-page URL Zendesk gave; only ever on the account's own host."""
+        if "://" not in path:
+            return f"{self.base}/api/v2/{path.lstrip('/')}"
+        if urlparse(path)[:2] != self.origin:
+            raise ZendeskError(f"Zendesk pointed to another host: {path}")
+        return path
+
+    def get(self, path: str, params: dict | None = None) -> dict:
+        url, params = self.url(path), dict(params or {})
+        failures = 0
+        while True:
+            try:
+                response = self.session.get(url, params=params, auth=self.auth, timeout=TIMEOUT)
+            except requests.RequestException as e:
+                failures = self.retry(failures, f"{type(e).__name__}: {e}", params)
+                continue
+            if response.status_code == 429:
+                seconds = int(float(response.headers.get("Retry-After") or 60))
+                if seconds > MAX_SLEEP:
+                    raise RateLimited(seconds)
+                self.on_wait(seconds)
+                self.sleep(seconds)
+                continue
+            if response.status_code in (401, 403):
+                raise SignInRefused(
+                    f"Zendesk refused the sign-in (HTTP {response.status_code}): check the email and API token."
+                )
+            if response.status_code >= 500:
+                failures = self.retry(failures, f"HTTP {response.status_code}", params)
+                continue
+            if response.status_code != 200:
+                raise Refused(f"Zendesk answered HTTP {response.status_code} for {path}: {response.text[:300]}")
+            return response.json()
+
+    def retry(self, failures: int, reason: str, params: dict) -> int:
+        """Wait before another try, with a smaller export page; raise once the tries are used up."""
+        if failures >= RETRIES:
+            raise ZendeskError(f"Zendesk did not answer after {RETRIES + 1} tries: {reason}")
+        if params.get("per_page", 0) > MIN_PAGE:
+            params["per_page"] = max(MIN_PAGE, params["per_page"] // 2)
+        self.sleep(5 * 2**failures)
+        return failures + 1
+
+    def count(self, what: str) -> int | None:
+        """Zendesk's count of tickets or users (approximate on large accounts); None when it has none."""
+        try:
+            return int(self.get(f"{what}/count.json")["count"]["value"])
+        except (ZendeskError, KeyError, TypeError, ValueError):
+            return None

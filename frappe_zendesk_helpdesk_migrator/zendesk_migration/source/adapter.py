@@ -13,9 +13,18 @@ they are, and an export that already uses the standard names gets no view at all
 lacks reads as NULL, and an entity with no table reads as empty.
 """
 
+import os
 from dataclasses import dataclass
 
+import duckdb
+import psycopg2
 from psycopg2 import sql
+
+from . import duck
+from .staging import StagingError
+
+# What reading the export raises, from either backend.
+SOURCE_ERRORS = (psycopg2.Error, duckdb.Error, StagingError)
 
 
 @dataclass(frozen=True)
@@ -311,6 +320,8 @@ def column_of(entity: str, field: str, mapping: dict) -> str | None:
 
 def table_columns(cur, table: str) -> list[str]:
     """The columns of *table* as this session sees it, in order; [] when there is no such table."""
+    if duck.is_duck(cur):
+        return duck.table_columns(cur, table)
     cur.execute(
         "SELECT attname FROM pg_attribute WHERE attrelid = to_regclass(%s) AND attnum > 0 AND NOT attisdropped "
         "ORDER BY attnum",
@@ -319,9 +330,10 @@ def table_columns(cur, table: str) -> list[str]:
     return [r[0] for r in cur.fetchall()]
 
 
-def view_query(entity: str, mapping: dict, present: list[str]) -> sql.Composed | None:
+def view_query(entity: str, mapping: dict, present: list[str], source=None, staged=False) -> sql.Composed | None:
     """The view that shows the client's table under *entity*'s standard name, or None when the client's
-    table already is it. *present* is the client's table's columns."""
+    table already is it. *present* is the client's table's columns; *source* names that table in the
+    view's query, when its bare name would not do; *staged* says it is in a DuckDB file ([staging])."""
     spec = ENTITIES[entity]
     table = table_of(entity, mapping)
     renamed = {f: column_of(entity, f, mapping) for f in spec.fields if column_of(entity, f, mapping) != f}
@@ -337,7 +349,9 @@ def view_query(entity: str, mapping: dict, present: list[str]) -> sql.Composed |
     # column, and fields the table lacks read as NULL of their type. The row's ctid passes through too:
     # steps order duplicate rows by it, and a view has none of its own.
     taken = set(renamed) | {f for f in spec.fields if f not in present}
-    kept = [sql.Identifier(c) for c in [*present, "ctid"] if c not in taken]
+    kept = [sql.Identifier(c) for c in present if c not in taken]
+    if "ctid" not in present:  # a pulled file's tables carry it as a column; other DuckDB tables have rowid
+        kept.append(sql.SQL("rowid AS ctid") if staged else sql.Identifier("ctid"))
     added = [
         sql.SQL("{} AS {}").format(sql.Identifier(col), sql.Identifier(f))
         if col
@@ -349,29 +363,23 @@ def view_query(entity: str, mapping: dict, present: list[str]) -> sql.Composed |
         if f not in present and f not in renamed
     ]
     return sql.SQL("CREATE TEMP VIEW {} AS SELECT {} FROM {}").format(
-        sql.Identifier(spec.table), sql.SQL(", ").join(kept + added), sql.Identifier(table)
+        sql.Identifier(spec.table), sql.SQL(", ").join(kept + added), source or sql.Identifier(table)
     )
 
 
 def connect(readonly: bool = True, adapted: bool = True):
-    """A connection to the export, from [postgres] in the config, in its `schema` when one is set.
-    *adapted* adds the views for the active profile's `source`; *readonly* makes the session read only
-    and autocommitting (the steps' connections stay transactional, for their server-side cursors)."""
-    import psycopg2
-
+    """A connection to the export: the pulled file a pull from Zendesk sealed when the config names one
+    ([staging] file), else PostgreSQL from [postgres], in its `schema` when one is set. *adapted* adds the
+    views for the active profile's `source`; *readonly* makes a PostgreSQL session read only and
+    autocommitting (the steps' connections stay transactional). A pulled file is always read only."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import active_profile
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import read_config
 
-    pg = (read_config() or {}).get("postgres") or {}
-    conn = psycopg2.connect(
-        host=pg.get("host"),
-        port=pg.get("port", 5432),
-        dbname=pg.get("database"),
-        user=pg.get("username"),
-        password=pg.get("password"),
-        connect_timeout=10,
-        options=f"-c search_path={pg['schema']}" if pg.get("schema") else None,
-    )
+    config = read_config() or {}
+    if "staging" in config:
+        conn = connect_staged((config["staging"] or {}).get("file"))
+    else:
+        conn = connect_postgres(config.get("postgres") or {})
     if adapted:
         adapt(conn, active_profile().source)
         conn.commit()  # temporary views outlive the transaction, for the whole session
@@ -380,13 +388,40 @@ def connect(readonly: bool = True, adapted: bool = True):
     return conn
 
 
+def connect_staged(name: str | None):
+    from . import staging
+
+    if not name:
+        raise StagingError("Nothing has been pulled from Zendesk yet: run a pull first.")
+    path = staging.path_of(name)
+    if not os.path.exists(path):
+        raise StagingError(f"The pulled data, {os.path.basename(path)}, is no longer on the site.")
+    return duck.connect(path)
+
+
+def connect_postgres(pg: dict):
+    import psycopg2
+
+    return psycopg2.connect(
+        host=pg.get("host"),
+        port=pg.get("port", 5432),
+        dbname=pg.get("database"),
+        user=pg.get("username"),
+        password=pg.get("password"),
+        connect_timeout=10,
+        options=f"-c search_path={pg['schema']}" if pg.get("schema") else None,
+    )
+
+
 def adapt(conn, mapping: dict) -> int:
     """Create this session's views for *mapping* (the profile's `source`); returns how many."""
     made = 0
+    staged = duck.is_duck(conn)
     with conn.cursor() as cur:
         for entity in ENTITIES:
             table = table_of(entity, mapping)
-            query = view_query(entity, mapping, table_columns(cur, table) if table else [])
+            source = duck.qualified(cur, table) if staged and table else None
+            query = view_query(entity, mapping, table_columns(cur, table) if table else [], source, staged)
             if query is not None:
                 cur.execute(query)
                 made += 1

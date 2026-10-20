@@ -5,7 +5,7 @@ from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 from rich.progress import Progress
 
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import sanitize_group_name, valid_email
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import name_parts, sanitize_group_name, valid_email
 
 from ..base import ZendeskMigrationBase
 from ..profile import active_profile
@@ -116,8 +116,8 @@ class AgentMigration(ZendeskMigrationBase):
                         "name": doc.get("email"),
                         "username": doc.get("email"),
                         "full_name": name,
-                        "first_name": name.split()[0] if name else "",
-                        "last_name": " ".join(name.split()[1:]) if name and len(name.split()) >= 2 else "",
+                        "first_name": name_parts(name)[0],
+                        "last_name": name_parts(name)[1],
                     }
                     frappe_doc = _dict(frappe_doc)
 

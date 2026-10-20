@@ -23,6 +23,9 @@ add_to_apps_screen = [
 # also imports rules, macros, view restrictions and AI triage (see zendesk_migration/targets.py).
 required_apps = ["helpdesk"]
 
+# Restarts runs whose job stopped: a handover, a wait that is over, a restarted worker (connector/jobs.py).
+scheduler_events = {"cron": {"* * * * *": ["frappe_zendesk_helpdesk_migrator.connector.jobs.watchdog"]}}
+
 # Bench CLI
 # ------------------
 # Exposes `bench zendesk-helpdesk-migrator <macros|tag|trigger-category|ticket|user|trigger|automation|views>`

@@ -11,6 +11,7 @@ dependencies = [
     "rich==15.0.0",
     "pandas==3.0.6",
     "psycopg2-binary==2.9.13",
+    "duckdb>=1.4,<2",  # the pulled data's file; Frappe itself requires a 1.4 release
     # "frappe~=16.0.0" # Installed and managed by bench.
 ]
 

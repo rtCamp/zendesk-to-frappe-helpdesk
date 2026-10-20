@@ -5,7 +5,7 @@
       variant="solid"
       label="Make the plan"
       :loading="S.busy === 'Planning'"
-      :disabled="!!S.busy || runLive"
+      :disabled="!!S.busy || runLive || pullLive"
       @click="actions.plan"
     />
   </div>
@@ -88,7 +88,7 @@
 <script setup>
 import { Badge, Button, Checkbox } from "frappe-ui";
 import { computed } from "vue";
-import { S, actions, fmt, run, runLive, when } from "../connector";
+import { S, actions, fmt, pullLive, run, runLive, when } from "../connector";
 
 // The plan under review: a run that has not started yet.
 const plan = computed(() => (["Planned", "Approved"].includes(run.value?.status) ? run.value.plan : null));

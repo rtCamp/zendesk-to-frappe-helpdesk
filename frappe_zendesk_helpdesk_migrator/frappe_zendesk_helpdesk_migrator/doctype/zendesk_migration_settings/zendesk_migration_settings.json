@@ -5,6 +5,10 @@
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
+  "section_kind",
+  "source",
+  "column_kind_1",
+  "staging_file",
   "section_source",
   "host",
   "port",
@@ -15,9 +19,12 @@
   "username",
   "password",
   "section_api",
+  "zendesk_url",
   "zendesk_email",
   "column_api_1",
   "zendesk_token",
+  "pull_metric_events",
+  "pull_email_notifications",
   "section_tables_section",
   "tables",
   "section_options",
@@ -36,6 +43,31 @@
  ],
  "fields": [
   {
+   "fieldname": "section_kind",
+   "fieldtype": "Section Break",
+   "label": "Source"
+  },
+  {
+   "default": "PostgreSQL export",
+   "description": "Where the migration reads Zendesk's data: an export already loaded into PostgreSQL, or the Zendesk account itself, pulled through its API.",
+   "fieldname": "source",
+   "fieldtype": "Select",
+   "label": "Source",
+   "options": "PostgreSQL export\nZendesk account"
+  },
+  {
+   "fieldname": "column_kind_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "The pulled file migrations read, in the site's private zendesk_migration folder.",
+   "fieldname": "staging_file",
+   "fieldtype": "Data",
+   "label": "Pulled file",
+   "read_only": 1
+  },
+  {
+   "depends_on": "eval:doc.source != \"Zendesk account\"",
    "fieldname": "section_source",
    "fieldtype": "Section Break",
    "label": "Zendesk export"
@@ -81,10 +113,16 @@
    "label": "Password"
   },
   {
-   "description": "Optional: only the command line's --save-files-from-url uses it, to download inline images.",
+   "description": "The account a pull reads, and where attachments are downloaded from.",
    "fieldname": "section_api",
    "fieldtype": "Section Break",
    "label": "Zendesk API"
+  },
+  {
+   "description": "Such as https://acme.zendesk.com",
+   "fieldname": "zendesk_url",
+   "fieldtype": "Data",
+   "label": "Account URL"
   },
   {
    "fieldname": "zendesk_email",
@@ -99,6 +137,20 @@
    "fieldname": "zendesk_token",
    "fieldtype": "Password",
    "label": "API token"
+  },
+  {
+   "default": "0",
+   "description": "Costly: 100 a request against the incremental export limit. Only the tickets' response and resolution times read them.",
+   "fieldname": "pull_metric_events",
+   "fieldtype": "Check",
+   "label": "Pull ticket metric events"
+  },
+  {
+   "default": "0",
+   "description": "One per email Zendesk sent: read only for email threading.",
+   "fieldname": "pull_email_notifications",
+   "fieldtype": "Check",
+   "label": "Pull email notifications"
   },
   {
    "fieldname": "section_tables_section",
@@ -190,7 +242,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-10-15 10:00:00.000000",
+ "modified": "2026-10-20 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Frappe Zendesk Helpdesk Migrator",
  "name": "Zendesk Migration Settings",

@@ -10,9 +10,9 @@ import frappe
 from frappe import _
 from frappe.utils import now
 
-from frappe_zendesk_helpdesk_migrator.connector import mapping
+from frappe_zendesk_helpdesk_migrator.connector import jobs, mapping
 from frappe_zendesk_helpdesk_migrator.connector import settings as conf
-from frappe_zendesk_helpdesk_migrator.connector.runs import RUN, busy, enqueue, view
+from frappe_zendesk_helpdesk_migrator.connector.runs import RUN, view
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.discover import connect_source
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import active_profile, use_profile
@@ -26,44 +26,45 @@ def start(confirm: str) -> dict:
     """Queue a reset. *confirm* must be the site's name, as typed in the page's dialog."""
     if confirm.strip() != frappe.local.site:
         raise conf.ConnectorError(_("Type the site's name, {0}, to reset it.").format(frappe.local.site))
-    if busy():
+    jobs.claim()
+    if jobs.busy():
         raise conf.ConnectorError(_("A run or a reset is already in progress."))
     mapping.drop_plans()  # what they counted is about to change
     run = frappe.get_doc({"doctype": RUN, "run_type": "Reset", "status": "Queued"}).insert()
-    enqueue("frappe_zendesk_helpdesk_migrator.connector.reset.reset_job", name=run.name)
+    jobs.launch(run, _("Started by {0}.").format(frappe.session.user))
     return view(run)
 
 
-def reset_job(name: str) -> None:
+def reset_job(name: str, attempt: int) -> None:
+    """One attempt of a reset; a resumed reset starts again, finding only what is left to delete, and adds to
+    what it counted. A pause takes effect at the next batch it deletes."""
+    lease = jobs.start_attempt(name, attempt)
+    if not lease:
+        return
     run = frappe.get_doc(RUN, name)
-    run.update({"status": "Running", "started_on": now()})
-    run.save(ignore_permissions=True)
-    frappe.db.commit()
-    rows = {}
+    rows = {row.target: row for row in run.steps}
 
-    def note(doctype: str, n: int):
+    def counted(doctype: str, n: int):
         if not n:
             return
-        row = rows.get(doctype) or run.append("steps", {"step": "delete", "target": doctype, "status": "Running"})
-        rows[doctype] = row
+        frappe.db.commit()  # the batch just deleted: before the check, which reads afresh
+        lease.check()
+        row = rows.get(doctype)
+        if not row:
+            row = rows[doctype] = run.append("steps", {"step": "delete", "target": doctype, "status": "Running"})
+            row.name = jobs.unique_name("step")
+            row.db_insert()
         row.ok = (row.ok or 0) + n
-        run.save(ignore_permissions=True)
-        frappe.db.commit()
+        row.db_update()
+        lease.beat(progress=True)
 
     try:
-        kept = reset_site(note)
+        kept = reset_site(counted)
         for row in run.steps:
             row.status = "Succeeded"
-        run.update({"status": "Succeeded", "error": f"Kept: {', '.join(kept)}" if kept else None})
+        jobs.finish(run, "Succeeded", f"Kept: {', '.join(kept)}" if kept else None)
     except Exception as e:
-        frappe.db.rollback()
-        run.reload()
-        run.update({"status": "Failed", "error": f"{type(e).__name__}: {e}"})
-        raise
-    finally:
-        run.completed_on = now()
-        run.save(ignore_permissions=True)
-        frappe.db.commit()
+        jobs.settle(name, attempt, e)
 
 
 def reset_site(note=lambda doctype, n: None) -> list[str]:

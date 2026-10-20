@@ -31,10 +31,10 @@ import StepMapping from "./components/StepMapping.vue";
 import StepReview from "./components/StepReview.vue";
 import StepRun from "./components/StepRun.vue";
 import StepTables from "./components/StepTables.vue";
-import { S, STEPS, boot, resetLive, runLive, syncPolling } from "./connector";
+import { S, STEPS, boot, pullLive, resetLive, runLive, syncPolling } from "./connector";
 
 const VIEWS = [StepConnect, StepTables, StepMapping, StepReview, StepRun];
 
 onMounted(boot);
-watch([runLive, resetLive], syncPolling);
+watch([runLive, resetLive, pullLive], syncPolling);
 </script>

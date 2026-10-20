@@ -19,6 +19,12 @@ def valid_email(value) -> bool:
     return isinstance(value, str) and re.fullmatch(EMAIL_PATTERN, value) is not None
 
 
+def name_parts(name: str | None) -> tuple[str, str]:
+    """A user's first name and the rest, from a Zendesk name that may be empty or only spaces."""
+    words = (name or "").split()
+    return (words[0] if words else ""), " ".join(words[1:])
+
+
 def email_ok(column: str) -> str:
     """SQL condition: *column* holds an email valid_email() accepts."""
     return f"coalesce({column} ~ '{EMAIL_PATTERN}', false)"

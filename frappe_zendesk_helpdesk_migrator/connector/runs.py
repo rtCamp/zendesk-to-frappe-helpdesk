@@ -1,21 +1,21 @@
-"""Runs: a plan becomes a Zendesk Migration Run, is approved, and runs in a background job that records
-each step on the run as it goes."""
+"""Runs: a plan becomes a Zendesk Migration Run, is approved, and runs in background jobs that record each
+step on the run as it goes. A run interrupted anywhere resumes (connector/jobs.py): the steps it finished
+are skipped, and the step it was on starts again, the ticket step from its last checkpoint."""
 
 import time
 
 import frappe
 from frappe import _
 from frappe.utils import now, now_datetime, time_diff_in_seconds
-from frappe.utils.background_jobs import is_job_enqueued
 
-from frappe_zendesk_helpdesk_migrator.connector import mapping
+from frappe_zendesk_helpdesk_migrator.connector import jobs, mapping
 from frappe_zendesk_helpdesk_migrator.connector import settings as conf
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import use_profile
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.source import staging
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import SOURCE_ERRORS
 
-RUN = "Zendesk Migration Run"
-JOB = "zendesk-migration"  # one job at a time: a run or a reset
-LIVE = ("Queued", "Running")
+RUN = jobs.RUN
 SAMPLE_TICKET_SUBJECT = "Welcome to Helpdesk"
 # The steps of a plan: what each reads and the doctype whose count measures what it wrote.
 STEPS = {
@@ -38,11 +38,6 @@ def latest(run_type: str = "Migration"):
     return frappe.get_doc(RUN, name[0]) if name else None
 
 
-def busy() -> bool:
-    """A run or a reset is queued or running in a live job."""
-    return is_job_enqueued(JOB)
-
-
 # ---------------------------------------------------------------------------
 # Plan and approve
 # ---------------------------------------------------------------------------
@@ -50,8 +45,6 @@ def busy() -> bool:
 
 def make_plan() -> dict:
     """Plan from the locked mapping: a new run, Planned, holding the plan and the profile it was made with."""
-    import psycopg2
-
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.plan import PlanError, build_plan
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import ProfileError
 
@@ -63,10 +56,12 @@ def make_plan() -> dict:
     try:
         profile = mapping.build_profile()
         use_profile(profile)
+        if profile.get("attachments", "file_url"):  # the ticket step links the files: nothing to copy
+            steps.remove("attachments")
         plan = build_plan({"rules_active": bool(doc.rules_active)}, steps)
     except (PlanError, ProfileError) as e:
         raise conf.ConnectorError(str(e)) from e
-    except psycopg2.Error as e:
+    except SOURCE_ERRORS as e:
         raise conf.ConnectorError(_("Reading the export failed: {0}").format(str(e).strip().splitlines()[0])) from e
     mapping.drop_plans()
     run = frappe.get_doc(
@@ -110,8 +105,13 @@ def sample_tickets(run) -> list[str]:
 
 
 def delete_sample_tickets(name: str) -> dict:
+    from frappe.model.delete_doc import delete_dynamic_links
+
     for ticket in sample_tickets(frappe.get_doc(RUN, name)):
         frappe.delete_doc("HD Ticket", ticket, force=True, ignore_permissions=True)
+        # Frappe unlinks a deleted ticket's emails in a job after the commit; the plan must count them as
+        # they will be, or the run would find the site changed since the plan.
+        delete_dynamic_links("HD Ticket", ticket)
     return make_plan()
 
 
@@ -123,10 +123,11 @@ def delete_sample_tickets(name: str) -> dict:
 def start(name: str) -> dict:
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.plan import PlanError, check_applicable
 
+    jobs.claim()
     run = frappe.get_doc(RUN, name)
     if run.status != "Approved":
         raise conf.ConnectorError(_("Approve the plan first."))
-    if busy():
+    if jobs.busy():
         raise conf.ConnectorError(_("A run or a reset is already in progress."))
     plan = run.get_plan()
     use_profile(run.get_profile())
@@ -150,72 +151,65 @@ def start(name: str) -> dict:
             },
         )
     run.save()
-    enqueue("frappe_zendesk_helpdesk_migrator.connector.runs.run_job", name=run.name)
+    jobs.launch(run, _("Started by {0}.").format(frappe.session.user))
     return view(run)
 
 
-def enqueue(method: str, **kwargs):
-    # Commit first: the job reads the run this request wrote, and the reply can then see the job queued.
-    frappe.db.commit()
-    frappe.enqueue(method, queue="long", timeout=12 * 3600, job_id=JOB, deduplicate=True, **kwargs)
-
-
-def run_job(name: str) -> None:
-    """The background job: apply the approved plan step by step, recording each step, then reconcile."""
+def run_job(name: str, attempt: int) -> None:
+    """One attempt of a migration: the steps not finished yet, then the reconciliation."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.plan import apply
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.reconcile import reconcile
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import ERROR_COUNTER
 
+    lease = jobs.start_attempt(name, attempt)
+    if not lease:
+        return
     run = frappe.get_doc(RUN, name)
-    run.update({"status": "Running", "started_on": now()})
-    run.save(ignore_permissions=True)
-    frappe.db.commit()
+    plan = run.get_plan()
     rows = {row.step: row for row in run.steps}
+    finished = {row.step for row in run.steps if row.status in ("Succeeded", "Partial")}
+    resumed = any(row.status not in ("Pending", None, "") for row in run.steps)
     started = {}
 
     def on_step(step: str, event: str):
         row = rows[step]
         if event == "start":
-            started[step] = (time.monotonic(), frappe.db.count(row.target), ERROR_COUNTER.count)
-            row.update({"status": "Running", "started_on": now()})
+            lease.check()  # a pause or a newer attempt takes effect between steps
+            # A step an earlier attempt began counts from the site as planned, and its time from its start.
+            again = row.status in ("Running", "Failed")
+            count = (plan["site_counts"].get(row.target) or 0) if again else frappe.db.count(row.target)
+            started[step] = (count, ERROR_COUNTER.count)
+            row.update({"status": "Running", "started_on": row.started_on if again else now()})
         else:
-            began, count, errors = started[step]
+            count, errors = started[step]
             failed = ERROR_COUNTER.count - errors
             row.update(
                 {
                     "status": "Partial" if failed else "Succeeded",
                     "completed_on": now(),
-                    "seconds": round(time.monotonic() - began, 1),
+                    "seconds": round(time_diff_in_seconds(now_datetime(), row.started_on), 1),
                     "ok": frappe.db.count(row.target) - count,
                     "failed": failed,
                 }
             )
         row.db_update()
-        frappe.db.commit()
+        lease.beat(progress=event == "end")
 
     try:
         use_profile(run.get_profile())
-        result = apply(run.get_plan(), on_step=on_step)
+        result = apply(plan, on_step=on_step, resume=resumed, skip=finished, on_page=lambda: lease.beat(progress=True))
+        lease.check()
         run.reconciliation = reconcile(25)
         clean = not result["errors"] and not result["differences"] and run.reconciliation.get("ok")
-        run.update({"status": "Succeeded" if clean else "Partial", "errors": result["errors"]})
+        run.errors = result["errors"]
+        jobs.finish(run, "Succeeded" if clean else "Partial")
     except Exception as e:
-        frappe.db.rollback()
-        run.reload()
-        run.update({"status": "Failed", "error": f"{type(e).__name__}: {e}"})
-        for row in run.steps:
-            if row.status == "Running":
-                row.status = "Failed"
-        raise
-    finally:
-        run.update({"completed_on": now(), "seconds": round(time_diff_in_seconds(now_datetime(), run.started_on), 1)})
-        run.save(ignore_permissions=True)
-        frappe.db.commit()
+        jobs.settle(name, attempt, e)
 
 
 def view(run) -> dict:
-    """The run as the page shows it. A live run's running step gets its rows so far; a run whose job is gone
-    is shown as stopped (`stopped`), so the page can offer a new one."""
+    """The run as the page shows it: a live run's running step with its rows so far, the timeline, how long
+    ago the job last beat, and whether the run is stopped (nothing will restart it) or can be resumed."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.load_state import checkpoints
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.plan import site_count
 
@@ -233,7 +227,12 @@ def view(run) -> dict:
         "options": plan.get("options") or {},
         "created_at": plan.get("created_at"),
     }
-    out["stopped"] = run.status in LIVE and not busy()
+    out["stopped"] = jobs.stopped(run)
+    out["resumable"] = jobs.resumable(run)
+    out["timeline"] = jobs.timeline(run.name)
+    out["heartbeat_age"] = time_diff_in_seconds(now_datetime(), run.heartbeat) if run.heartbeat else None
+    if run.run_type == "Pull" and run.staging_file and not run.file_deleted_on:
+        out["file_size"] = staging.size_of(run.staging_file)  # read from disk: a file can pass 2 GB
     out["sample_tickets"] = sample_tickets(run) if run.status == "Planned" else []
     # A running migration step counts what it wrote so far; a reset's steps keep their own counts.
     for step in out["steps"] if run.run_type == "Migration" else []:

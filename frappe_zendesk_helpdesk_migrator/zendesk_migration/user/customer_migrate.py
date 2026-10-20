@@ -5,7 +5,7 @@ from rich.progress import Progress
 from .. import custom_fields
 from ..base import ZendeskMigrationBase
 from ..profile import active_profile
-from ..utils import email_ok
+from ..utils import email_ok, name_parts
 from .constant import CUSTOMER, DIRECT_FIELD_MAP
 
 
@@ -83,24 +83,41 @@ class CustomerMigration(ZendeskMigrationBase):
             }
 
     def _duplicate_customer_names(self) -> set[str]:
-        """Normalised names that more than one migrated customer, or an existing customer, carries.
+        """The names, as customers would carry them, that another migrated customer or an existing one
+        also carries, as HD Customer's unique index compares them.
 
-        HD Customer.customer_name has a unique index that compares case- and trailing-space-insensitively,
-        so names are compared lower-cased and stripped.
+        MariaDB compares them, in a temporary table whose column is HD Customer.customer_name's own: its
+        collation takes more names as one than lower-casing would (accents, trailing spaces, and every
+        emoji compare equal), so only the index's own comparison finds every name two people share. (A
+        UNION would compare the same way and keep one name of each such group: UNION ALL keeps them all.)
         """
         from psycopg2 import sql
 
         table = sql.Identifier(self.collection_name)
-        query = sql.SQL(
-            "SELECT lower(btrim(left(coalesce(u.name, ''), 140))) FROM {} u WHERE "
-            + latest_end_user()
-            + " GROUP BY 1 HAVING count(*) > 1"
-        ).format(table, table=table)
+        query = sql.SQL("SELECT left(coalesce(u.name, ''), 140) FROM {} u WHERE " + latest_end_user()).format(
+            table, table=table
+        )
         with self.postgres_conn.cursor() as cursor:
             cursor.execute(query)
-            duplicates = {row[0] for row in cursor.fetchall()}
-        existing = db.sql("SELECT customer_name FROM `tabHD Customer`")  # nosemgrep
-        return duplicates | {(row[0] or "").strip().lower() for row in existing}
+            names = [row[0] for row in cursor.fetchall()]
+        # The session's own table, emptied for each use and gone when the session ends (Frappe refuses a
+        # DROP, as a statement that may commit, once the transaction has written).
+        db.commit()  # nothing to keep: a CREATE is refused in a transaction with writes
+        db.sql(
+            "CREATE TEMPORARY TABLE IF NOT EXISTS zdm_names (INDEX (name)) "
+            "SELECT customer_name AS name FROM `tabHD Customer` LIMIT 0"
+        )
+        db.sql("DELETE FROM zdm_names")
+        for i in range(0, len(names), 1000):
+            chunk = names[i : i + 1000]
+            db.sql(f"INSERT INTO zdm_names (name) VALUES {', '.join(['(%s)'] * len(chunk))}", chunk)  # nosemgrep
+        shared = db.sql(
+            """SELECT z.name FROM zdm_names z
+            JOIN (SELECT name FROM zdm_names GROUP BY name HAVING count(*) > 1) d ON d.name = z.name
+            UNION ALL SELECT z.name FROM zdm_names z JOIN `tabHD Customer` c ON c.customer_name = z.name"""
+        )
+        db.commit()  # the table's rows are throwaway; left uncommitted they would block the step's index DDL
+        return {row[0] for row in shared}
 
     @staticmethod
     def user_fields(user: dict, targets: dict) -> dict:
@@ -113,7 +130,7 @@ class CustomerMigration(ZendeskMigrationBase):
         """Customer name, with the profile's customers.duplicate_name_suffix (" ({email})" by default)
         appended when the plain name is not unique."""
         name = (name or "")[:140]
-        if name.strip().lower() not in duplicates:
+        if name not in duplicates:
             return name
         suffix = active_profile().duplicate_name_suffix.replace("{email}", email)
         return f"{name[: 140 - len(suffix)]}{suffix}".strip()
@@ -199,8 +216,8 @@ class CustomerMigration(ZendeskMigrationBase):
                             "docstatus": 0,
                             "name": email,
                             "full_name": name,
-                            "first_name": name.split()[0] if name else "",
-                            "last_name": " ".join(name.split()[1:]) if name and len(name.split()) >= 2 else "",
+                            "first_name": name_parts(name)[0],
+                            "last_name": name_parts(name)[1],
                         }
                         frappe_doc = _dict(frappe_doc)
 

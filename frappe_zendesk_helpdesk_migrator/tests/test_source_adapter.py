@@ -73,7 +73,10 @@ class TestSourceAdapter(StepTestCase):
         self.assertEqual(self.cur.fetchone(), (0,))
 
     def test_ticket_values_the_profile_does_not_map_stop_the_tickets(self):
-        self.cur.execute(CLIENT_TICKETS + "; ALTER TABLE client_tickets ADD COLUMN severity text, ADD COLUMN kind text")
+        self.cur.execute(
+            CLIENT_TICKETS
+            + "; ALTER TABLE client_tickets ADD COLUMN severity text; ALTER TABLE client_tickets ADD COLUMN kind text"
+        )
         self.cur.execute(
             "INSERT INTO client_tickets (ticket_no, state, severity) VALUES (1, 'open', 'P1'), (2, 'Escalated', NULL)"
         )

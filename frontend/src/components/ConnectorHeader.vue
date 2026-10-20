@@ -18,11 +18,13 @@
 <script setup>
 import { Badge } from "frappe-ui";
 import { computed } from "vue";
-import { S, STEPS } from "../connector";
+import { S, STEPS, fromZendesk, pulled } from "../connector";
 
-const connected = computed(() => !!S.test?.ok || S.server.tables.length > 0);
+const connected = computed(() => (fromZendesk.value ? pulled.value : !!S.test?.ok || S.server.tables.length > 0));
+// The saved source: the account a pull reads, or the PostgreSQL export.
 const source = computed(() => {
   const s = S.server.settings;
+  if (fromZendesk.value) return s.zendesk_url || "Zendesk account";
   return s.host ? `${s.username || ""}@${s.host}:${s.port || ""}` : "Not connected";
 });
 </script>

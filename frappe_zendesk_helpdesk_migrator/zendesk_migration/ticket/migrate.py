@@ -121,6 +121,7 @@ class TicketMigration(ZendeskMigrationBase):
         kwargs.setdefault("ticket_score_collection_name", "zendesk_ticket_scores")
         kwargs.setdefault("ticket_notification_collection_name", "zendesk_email_notifications")
         kwargs.setdefault("status", None)
+        kwargs.setdefault("on_page", None)  # called after each committed page: a run's heartbeat
         kwargs.setdefault("updated_at_from", None)
         kwargs.setdefault("updated_at_to", None)
         kwargs.setdefault("only_tags", False)
@@ -670,6 +671,8 @@ class TicketMigration(ZendeskMigrationBase):
                 if self._page_rows:
                     done += self._page_rows
                     self.insert_page_with_retry(data, checkpoint, done)
+                    if self.on_page:
+                        self.on_page()
                 progress.update(task, completed=done)
                 # Rows fetched, not kept: tickets skipped as collisions do not end the run early.
                 if self._page_rows < page_size:
@@ -755,6 +758,8 @@ class TicketMigration(ZendeskMigrationBase):
             done = sum(c.rows_done for c in checkpoints("tickets|") if self._in_ranges(c.job, ranges))
             running = [r for r, s in states.items() if s in ("queued", "started", "deferred", "scheduled")]
             self._logger.info("Loaded %d of %d tickets; %d range job(s) running", done, total, len(running))
+            if self.on_page:
+                self.on_page()
             if not running:
                 break
         failed = [f"{low}..{high}" for (low, high), s in states.items() if s == "failed"]

@@ -102,6 +102,14 @@ class TestNames(UnitTestCase):
     def test_ticket_type_titles(self):
         self.assertEqual(ticket_type_title("payout_delay"), "Payout Delay")
 
+    def test_a_users_name_splits_even_when_it_is_only_spaces(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import name_parts
+
+        self.assertEqual(name_parts("Ada Lovelace King"), ("Ada", "Lovelace King"))
+        self.assertEqual(name_parts("Ada"), ("Ada", ""))
+        for empty in (None, "", "  ", "\t"):  # a random account had these
+            self.assertEqual(name_parts(empty), ("", ""))
+
 
 class TestAttachments(UnitTestCase):
     """Plan items 2, 11 and 16."""
@@ -491,8 +499,8 @@ class TestCustomerNames(UnitTestCase):
         self.assertEqual(CustomerMigration.customer_name("Jane Doe", "jane@example.test", set()), "Jane Doe")
 
     def test_shared_names_get_the_email(self):
-        # Compared lower-cased and stripped, as the unique index compares them.
-        duplicates = {"jane doe"}
+        # The names as they are: MariaDB, comparing as the unique index does, found they collide.
+        duplicates = {"Jane Doe", "JANE DOE"}
         self.assertEqual(
             CustomerMigration.customer_name("Jane Doe", "jane@example.test", duplicates), "Jane Doe (jane@example.test)"
         )
@@ -501,7 +509,7 @@ class TestCustomerNames(UnitTestCase):
         )
 
     def test_names_stay_within_140_characters(self):
-        name = CustomerMigration.customer_name("N" * 200, "long@example.test", {"n" * 140})
+        name = CustomerMigration.customer_name("N" * 200, "long@example.test", {"N" * 140})
         self.assertLessEqual(len(name), 140)
         self.assertTrue(name.endswith("(long@example.test)"))
 

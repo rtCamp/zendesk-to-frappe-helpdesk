@@ -269,3 +269,36 @@ class TestCustomerStep(StepTestCase):
         self.assertEqual(
             set(frappe.get_all("Notification Settings", {"name": ["in", list(emails)]}, pluck="name")), emails
         )
+
+
+class TestCustomerNamesAsTheIndexComparesThem(StepTestCase):
+    """Names two customers would share are found by MariaDB's own comparison, which takes more names as one
+    than lower-casing: accents and every emoji compare equal there (a random account merged 11 people)."""
+
+    def setUp(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import adapt, connect
+
+        self.conn = connect(readonly=False, adapted=False)
+        self.conn.cursor().execute(
+            """CREATE TEMP TABLE t_users AS SELECT * FROM (VALUES
+                (1, 'José Pérez', 'a@example.test'), (2, 'Jose Perez', 'b@example.test'),
+                (3, '🔥 Team', 'c@example.test'), (4, '🧾 Team', 'd@example.test'),
+                (5, 'Ann', 'e@example.test'), (6, 'Bob', 'f@example.test')
+            ) t(id, name, email)"""
+        )
+        self.conn.cursor().execute(
+            "ALTER TABLE t_users ADD COLUMN role text DEFAULT 'end-user'; "
+            "ALTER TABLE t_users ADD COLUMN updated_at timestamptz DEFAULT now()"
+        )
+        adapt(self.conn, {"tables": {"users": "t_users"}})
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_names_that_collide_in_mariadb_are_found(self):
+        migration = CustomerMigration()
+        migration.postgres_conn.close()  # its own, left open, would hold locks other tests wait on
+        migration.postgres_conn = self.conn
+        shared = migration._duplicate_customer_names()
+        self.assertTrue({"José Pérez", "Jose Perez", "🔥 Team", "🧾 Team"} <= shared)
+        self.assertFalse({"Ann", "Bob"} & shared)

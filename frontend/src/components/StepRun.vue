@@ -11,11 +11,7 @@
         <Progress class="flex-1" :value="pct" size="sm" />
         <span class="w-10 text-right tabular-nums text-ink-gray-5">{{ pct }}%</span>
       </div>
-      <div v-if="run.stopped" class="rounded-lg bg-surface-amber-1 p-3 text-p-sm text-ink-amber-3">
-        The background job stopped without finishing; see the worker log. Plan again from Review: finished work is
-        kept.
-      </div>
-      <div v-if="run.error" class="rounded-lg bg-surface-red-1 p-3 font-mono text-p-sm text-ink-red-4">{{ run.error }}</div>
+      <RunActivity :run="run" kind="run" />
 
       <div class="overflow-x-auto rounded-lg border border-outline-gray-2">
         <table class="w-full min-w-[720px] text-left">
@@ -29,7 +25,7 @@
               <td class="px-3.5 py-2 tabular-nums text-ink-gray-5">{{ s.idx }}</td>
               <td class="px-3.5 py-2 font-mono text-p-sm text-ink-gray-8">{{ s.source }}</td>
               <td class="px-3.5 py-2 text-ink-gray-8">{{ s.target }}</td>
-              <td class="px-3.5 py-2"><Badge :theme="THEMES[s.status]" :label="s.status" /></td>
+              <td class="px-3.5 py-2"><Badge :theme="THEMES[stepStatus(run, s)]" :label="stepStatus(run, s)" /></td>
               <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-8">{{ fmt(s.ok) }}</td>
               <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-6">{{ fmt(s.skipped) }}</td>
               <td class="px-3.5 py-2 text-right tabular-nums" :class="s.failed ? 'text-ink-red-4' : 'text-ink-gray-6'">
@@ -68,19 +64,10 @@
 <script setup>
 import { Badge, Button, Progress } from "frappe-ui";
 import { computed } from "vue";
-import { S, actions, clock, fmt, run, runLive, since } from "../connector";
+import { S, THEMES, actions, clock, fmt, run, runLive, since, statusLabel, stepStatus } from "../connector";
+import RunActivity from "./RunActivity.vue";
 import StatTile from "./StatTile.vue";
 
-const THEMES = {
-  Pending: "gray",
-  Queued: "gray",
-  Running: "blue",
-  Succeeded: "green",
-  Partial: "orange",
-  Failed: "red",
-  Skipped: "gray",
-  Stopped: "red",
-};
 const HEADERS = [
   ["#", "w-10"],
   ["Source", ""],
@@ -93,7 +80,7 @@ const HEADERS = [
 ];
 
 const live = runLive;
-const status = computed(() => (run.value.stopped ? "Stopped" : run.value.status));
+const status = computed(() => statusLabel(run.value));
 const elapsed = computed(() => (live.value ? since(run.value.started_on) : run.value.seconds));
 const pct = computed(() => {
   const steps = run.value.steps;

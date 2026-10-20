@@ -1,8 +1,12 @@
 """The connector page's API, for System Managers: each method one action of connector/."""
 
-import frappe
+import functools
+import os
 
-from frappe_zendesk_helpdesk_migrator.connector import mapping, reset, runs
+import frappe
+import frappe.utils.scheduler
+
+from frappe_zendesk_helpdesk_migrator.connector import jobs, mapping, pull, reset, runs
 from frappe_zendesk_helpdesk_migrator.connector import settings as conf
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
 
@@ -16,8 +20,25 @@ def _guard():
     frappe.only_for("System Manager")
 
 
+def surfaced(fn):
+    """Show a refusal (a ValidationError such as ConnectorError) on the page as its message: raised as it
+    is, the page would only see that the server failed."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except frappe.ValidationError as e:
+            if not frappe.local.message_log:
+                frappe.msgprint(str(e), title=frappe._("Not done"), indicator="red")
+            raise
+
+    return wrapper
+
+
 @frappe.whitelist(methods=["GET"])
 @frappe.read_only()
+@surfaced
 def get_state() -> dict:
     """Everything the page shows on load."""
     _guard()
@@ -38,10 +59,15 @@ def get_state() -> dict:
         "blockers": mapping.blockers(),
         "run": runs.view(runs.latest("Migration")),
         "reset": runs.view(runs.latest("Reset")),
+        "pull": runs.view(runs.latest("Pull")),
+        "pull_file": os.path.exists(pull.pull_path()),
+        "labels": conf.LABELS,
+        "scheduler_off": frappe.utils.scheduler.is_scheduler_inactive(),
     }
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def save_settings(values: dict | str) -> dict:
     """Save the connection, storage, API and run options; an empty secret keeps the stored one."""
     _guard()
@@ -49,6 +75,7 @@ def save_settings(values: dict | str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def test_connection() -> dict:
     """Connect to the export: its server, schema and number of tables, or the error."""
     _guard()
@@ -57,6 +84,7 @@ def test_connection() -> dict:
 
 @frappe.whitelist(methods=["GET"])
 @frappe.read_only()
+@surfaced
 def get_source_tables() -> list[str]:
     """The tables and views in the export's schema."""
     _guard()
@@ -64,6 +92,7 @@ def get_source_tables() -> list[str]:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def detect_tables() -> list[dict]:
     """Set each kind of data to its table under the standard name where the export has one."""
     _guard()
@@ -71,6 +100,7 @@ def detect_tables() -> list[dict]:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def save_tables(tables: dict | str) -> list[dict]:
     """Save entity -> table ("" for none), with row counts and statuses."""
     _guard()
@@ -78,6 +108,7 @@ def save_tables(tables: dict | str) -> list[dict]:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def refresh_mapping() -> list[dict]:
     """Suggest every mapping section again from the export; rows the user mapped are kept."""
     _guard()
@@ -86,6 +117,7 @@ def refresh_mapping() -> list[dict]:
 
 @frappe.whitelist(methods=["GET"])
 @frappe.read_only()
+@surfaced
 def get_section(name: str) -> dict:
     """A mapping section's rows and what they can map to."""
     _guard()
@@ -93,6 +125,7 @@ def get_section(name: str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def save_section(name: str, values: dict | str) -> dict:
     """Set rows of a section: source -> value ("" for none)."""
     _guard()
@@ -100,6 +133,7 @@ def save_section(name: str, values: dict | str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def lock_mapping() -> None:
     """Lock the mapping; refused while a table is missing or a row unresolved."""
     _guard()
@@ -107,6 +141,7 @@ def lock_mapping() -> None:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def unlock_mapping() -> None:
     """Unlock the mapping; plans that have not run are dropped."""
     _guard()
@@ -114,6 +149,7 @@ def unlock_mapping() -> None:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def make_plan() -> dict:
     """Plan from the locked mapping."""
     _guard()
@@ -121,6 +157,7 @@ def make_plan() -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def approve_plan(name: str) -> dict:
     """Approve a plan."""
     _guard()
@@ -128,6 +165,7 @@ def approve_plan(name: str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def delete_sample_tickets(name: str) -> dict:
     """Delete Helpdesk's sample tickets the plan collides with, and plan again."""
     _guard()
@@ -135,6 +173,7 @@ def delete_sample_tickets(name: str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def start_run(name: str) -> dict:
     """Run an approved plan in a background job."""
     _guard()
@@ -143,6 +182,7 @@ def start_run(name: str) -> dict:
 
 @frappe.whitelist(methods=["GET"])
 @frappe.read_only()
+@surfaced
 def get_run(name: str) -> dict:
     """A run or a reset as the page shows it."""
     _guard()
@@ -150,6 +190,7 @@ def get_run(name: str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def start_reset(confirm: str) -> dict:
     """Delete what the migration wrote; *confirm* is the site's name."""
     _guard()
@@ -157,6 +198,7 @@ def start_reset(confirm: str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def turn_on_rules() -> dict:
     """Activate the migrated triggers and automations."""
     _guard()
@@ -164,6 +206,7 @@ def turn_on_rules() -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
+@surfaced
 def set_auto_customer() -> None:
     """Have new tickets take the customer of their contact."""
     _guard()
@@ -171,9 +214,54 @@ def set_auto_customer() -> None:
 
 
 @frappe.whitelist(methods=["GET"])
+@surfaced
 def download_report(name: str) -> None:
     """A run's report as Markdown."""
     _guard()
     frappe.response.filename = f"{name}.md"
     frappe.response.filecontent = runs.report(name)
     frappe.response.type = "download"
+
+
+@frappe.whitelist(methods=["POST"])
+@surfaced
+def start_pull() -> dict:
+    """Pull the Zendesk account into the site, each stream from where the last pull left it."""
+    _guard()
+    return pull.start()
+
+
+@frappe.whitelist(methods=["POST"])
+@surfaced
+def pause_run(name: str) -> dict:
+    """Pause a run: a pull after its page, a migration after its step, a reset after its batch."""
+    _guard()
+    jobs.pause(name)
+    return runs.view(frappe.get_doc(runs.RUN, name))
+
+
+@frappe.whitelist(methods=["POST"])
+@surfaced
+def resume_run(name: str) -> dict:
+    """Resume a paused run, one that needs attention or failed, or one whose job stopped."""
+    _guard()
+    jobs.resume(name)
+    return runs.view(frappe.get_doc(runs.RUN, name))
+
+
+@frappe.whitelist(methods=["GET"])
+@frappe.read_only()
+@surfaced
+def get_files() -> list[dict]:
+    """The pulled files and the pull file on the site, with their sizes and which is active."""
+    _guard()
+    return pull.files()
+
+
+@frappe.whitelist(methods=["POST"])
+@surfaced
+def delete_files(names: list | str) -> list[dict]:
+    """Delete the files *names* (pulled files, or the pull file), all or none."""
+    _guard()
+    pull.delete_files(frappe.parse_json(names))
+    return pull.files()

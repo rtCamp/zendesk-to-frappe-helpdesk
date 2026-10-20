@@ -51,9 +51,9 @@ READ = (
 def enqueue(method, **kwargs):
     """frappe.enqueue for tests: the connector's jobs run in place; the post-load job is not run."""
     if method == "frappe_zendesk_helpdesk_migrator.connector.runs.run_job":
-        runs.run_job(kwargs["name"])
+        runs.run_job(kwargs["name"], kwargs["attempt"])
     elif method == "frappe_zendesk_helpdesk_migrator.connector.reset.reset_job":
-        reset.reset_job(kwargs["name"])
+        reset.reset_job(kwargs["name"], kwargs["attempt"])
 
 
 class TestConnector(StepTestCase):
@@ -69,6 +69,9 @@ class TestConnector(StepTestCase):
         cls.runs_before = set(frappe.get_all(runs.RUN, pluck="name"))
         if conf.settings().mapping_locked:  # the tests change tables; tearDownClass puts the lock back
             mapping.unlock()
+        # From an empty mapping: a row someone set on this site would be kept by every refresh.
+        frappe.db.delete(mapping.MAPPING)
+        frappe.db.delete("Zendesk Migration Mapping Row")
         with open(ANSWERS_FILE) as f:
             cls.answers = yaml.safe_load(f)
 
@@ -148,7 +151,10 @@ class TestConnector(StepTestCase):
                 "steps": [{"step": "delete", "target": "HD Ticket", "status": "Running", "ok": 5}],
             }
         ).insert()
-        self.assertEqual(runs.view(run)["steps"][0]["ok"], 5)
+        try:
+            self.assertEqual(runs.view(run)["steps"][0]["ok"], 5)
+        finally:
+            frappe.delete_doc(runs.RUN, run.name, force=True)
 
     def test_3_the_mapping_builds_the_profile_init_builds(self):
         self.map_as_the_dummy_profile()

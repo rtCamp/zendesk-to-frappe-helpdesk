@@ -1,8 +1,30 @@
 <template>
   <section class="flex flex-col gap-4">
-    <h2 class="text-lg font-semibold text-ink-gray-9">Zendesk export (PostgreSQL)</h2>
+    <div class="flex flex-col gap-2">
+      <h2 class="text-lg font-semibold text-ink-gray-9">Source</h2>
+      <div class="flex flex-wrap gap-2">
+        <Button
+          v-for="[value, text] in SOURCES"
+          :key="value"
+          :variant="(S.settings.source || POSTGRES) === value ? 'subtle' : 'ghost'"
+          :label="text"
+          :disabled="!!S.busy || anyLive"
+          @click="S.settings.source = value"
+        />
+      </div>
+    </div>
+    <h2 class="text-lg font-semibold text-ink-gray-9">{{ zendesk ? "Zendesk account" : "Zendesk export (PostgreSQL)" }}</h2>
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      <FieldInput v-for="f in SOURCE" :key="f[0]" :field="f" />
+      <FieldInput v-for="f in zendesk ? ACCOUNT : SOURCE" :key="f[0]" :field="f" />
+    </div>
+    <div v-if="zendesk" class="flex flex-col gap-2">
+      <Checkbox
+        v-for="[field, text] in OPTIONAL"
+        :key="field"
+        :label="text"
+        :model-value="!!S.settings[field]"
+        @update:model-value="(v) => (S.settings[field] = v ? 1 : 0)"
+      />
     </div>
     <div class="flex flex-wrap items-center gap-3">
       <Button
@@ -29,7 +51,9 @@
     </div>
   </section>
 
-  <section class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
+  <PullPanel v-if="zendesk && fromZendesk" />
+
+  <section v-if="!zendesk" class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
     <div>
       <h2 class="text-lg font-semibold text-ink-gray-9">Zendesk API</h2>
       <p class="text-p-sm text-ink-gray-5">
@@ -79,15 +103,21 @@
     </div>
   </section>
 
-  <StepNav label="Continue" :enabled="!!S.test?.ok || S.server.tables.length > 0" @next="go(1)" />
+  <StepNav label="Continue" :enabled="reachable(1)" :hint="zendesk && !pulled ? 'Pull the account first' : ''" @next="go(1)" />
 </template>
 
 <script setup>
-import { Badge, Button } from "frappe-ui";
+import { Badge, Button, Checkbox } from "frappe-ui";
 import { computed } from "vue";
-import { S, actions, go } from "../connector";
+import { POSTGRES, S, ZENDESK, actions, anyLive, fmt, fromZendesk, go, pulled, reachable } from "../connector";
 import FieldInput from "./FieldInput.vue";
+import PullPanel from "./PullPanel.vue";
 import StepNav from "./StepNav.vue";
+
+const SOURCES = [
+  [ZENDESK, "Zendesk account (API)"],
+  [POSTGRES, "PostgreSQL export"],
+];
 
 // [Settings field, label, input type]
 const SOURCE = [
@@ -102,6 +132,12 @@ const API = [
   ["zendesk_email", "Zendesk admin email", "text"],
   ["zendesk_token", "Zendesk API token", "password"],
 ];
+const ACCOUNT = [["zendesk_url", "Account URL, such as https://acme.zendesk.com", "text"], ...API];
+// Streams a pull leaves out unless asked: [Settings field, label]
+const OPTIONAL = [
+  ["pull_metric_events", "Also pull ticket metric events (response and resolution times; slow: 100 a request)"],
+  ["pull_email_notifications", "Also pull email notifications (email threading)"],
+];
 // [record type, needs helpdesk_extended]
 const CAPABILITIES = [
   ["Tickets, comments, attachments", false],
@@ -111,11 +147,20 @@ const CAPABILITIES = [
   ["View team restrictions", true],
 ];
 
+const zendesk = computed(() => (S.settings.source || POSTGRES) === ZENDESK);
 const extended = computed(() => S.server.site.extended);
-const facts = computed(() => [
-  ["Server", S.test.server],
-  ["Schema", S.test.schema],
-  ["Session", S.test.readonly ? "read only" : "read and write"],
-  ["Tables and views", S.test.tables],
-]);
+const facts = computed(() =>
+  fromZendesk.value
+    ? [
+        ["Account", S.test.server],
+        ["Tickets", fmt(S.test.tickets)],
+        ["Users", fmt(S.test.users)],
+      ]
+    : [
+        ["Server", S.test.server],
+        ["Schema", S.test.schema],
+        ["Session", S.test.readonly ? "read only" : "read and write"],
+        ["Tables and views", S.test.tables],
+      ]
+);
 </script>
