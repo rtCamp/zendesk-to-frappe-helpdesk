@@ -1,7 +1,7 @@
 <template>
   <Sidebar class="border-e border-outline-gray-1" :collapsed="narrow">
     <div class="flex h-full flex-col p-2">
-      <!-- Narrow, the logo is a 28px square like the items' icons, so the rail lines up. -->
+      <!-- On narrow screens the logo is a 28px square like the items' icons, so the icon rail lines up. -->
       <div class="flex items-center gap-2 py-1.5" :class="narrow ? '' : 'px-1'">
         <div
           class="grid shrink-0 place-items-center rounded-md bg-surface-gray-10 text-ink-base"
@@ -20,9 +20,9 @@
       </SidebarLabel>
       <nav class="flex flex-col gap-0.5">
         <SidebarItem
-          v-for="(step, i) in STEPS"
-          :key="step"
-          :label="`${i + 1}. ${step}`"
+          v-for="(i, position) in shownSteps"
+          :key="STEPS[i]"
+          :label="`${position + 1}. ${STEPS[i]}`"
           :icon="STEP_ICONS[i]"
           :active="S.step === i"
           :class="blocked(i) && 'pointer-events-none opacity-50'"
@@ -69,18 +69,31 @@
 <script setup>
 import { Button, LoadingIndicator, Sidebar, SidebarItem, SidebarLabel } from "frappe-ui";
 import { computed, onBeforeUnmount, ref } from "vue";
-import { S, STEPS, STEP_ICONS, done, fmt, go, pullLive, reachable, resetLive, resetRun, runLive } from "../connector";
+import {
+  S,
+  STEPS,
+  STEP_ICONS,
+  done,
+  fmt,
+  go,
+  pullLive,
+  reachable,
+  resetLive,
+  resetRun,
+  runLive,
+  shownSteps,
+} from "../connector";
 
 // Narrow screens get the icon rail, as Helpdesk's sidebar does.
 const query = window.matchMedia("(max-width: 639px)");
 const narrow = ref(query.matches);
-const onQuery = (e) => (narrow.value = e.matches);
+const onQuery = (event) => (narrow.value = event.matches);
 query.addEventListener("change", onQuery);
 onBeforeUnmount(() => query.removeEventListener("change", onQuery));
 
 const blocked = (i) => !!S.busy || !reachable(i);
 const resetBlocked = computed(() => !!S.busy || resetLive.value || runLive.value || pullLive.value);
-const removed = computed(() => (resetRun.value?.steps || []).reduce((a, s) => a + (s.ok || 0), 0));
+const removed = computed(() => (resetRun.value?.steps || []).reduce((total, step) => total + (step.ok || 0), 0));
 
 function openReset() {
   S.resetConfirm = "";

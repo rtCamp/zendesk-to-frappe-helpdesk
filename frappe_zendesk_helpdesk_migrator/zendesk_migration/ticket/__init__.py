@@ -134,7 +134,7 @@ def ticket(ctx):
     "--post-load/--no-post-load",
     default=True,
     show_default=True,
-    help="Queue the post-load job (attachment cache, agent workload) when the load ends",
+    help="Queue the post-load job (attachment cache) when the load ends",
 )
 @init_site_context
 def run(
@@ -330,7 +330,7 @@ def restore_indexes(ctx):
     get_logger().info("Restored the indexes of %s.", ", ".join(doctypes))
 
 
-@ticket.command("post-load", help="Refresh the caches a bulk ticket load leaves stale (attachments, agent workload).")
+@ticket.command("post-load", help="Refresh the cache a bulk ticket load leaves stale (attachments).")
 @click.option("--now", is_flag=True, help="Run in this process instead of as a background job")
 @init_site_context
 def post_load(ctx, now: bool):
@@ -356,7 +356,7 @@ def clean_ticket_data():
 
     frappe.db.truncate("HD Ticket")
     if targets.extended():
-        frappe.db.truncate(targets.TRIAGE)
+        frappe.db.truncate(targets.TRIAGE_LOG)
     frappe.db.truncate("Communication")
     frappe.db.truncate("HD Ticket Comment")
     frappe.db.delete(

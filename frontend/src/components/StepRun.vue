@@ -17,33 +17,39 @@
         <table class="w-full min-w-[720px] text-left">
           <thead class="bg-surface-gray-1 text-p-sm text-ink-gray-5">
             <tr>
-              <th v-for="h in HEADERS" :key="h[0]" class="px-3.5 py-2 font-normal" :class="h[1]">{{ h[0] }}</th>
+              <th v-for="[label, classes] in HEADERS" :key="label" class="px-3.5 py-2 font-normal" :class="classes">{{ label }}</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="s in run.steps" :key="s.step" class="border-t border-outline-gray-1 text-base">
-              <td class="px-3.5 py-2 tabular-nums text-ink-gray-5">{{ s.idx }}</td>
-              <td class="px-3.5 py-2 font-mono text-p-sm text-ink-gray-8">{{ s.source }}</td>
-              <td class="px-3.5 py-2 text-ink-gray-8">{{ s.target }}</td>
-              <td class="px-3.5 py-2"><Badge :theme="THEMES[stepStatus(run, s)]" :label="stepStatus(run, s)" /></td>
-              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-8">{{ fmt(s.ok) }}</td>
-              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-6">{{ fmt(s.skipped) }}</td>
-              <td class="px-3.5 py-2 text-right tabular-nums" :class="s.failed ? 'text-ink-red-4' : 'text-ink-gray-6'">
-                {{ fmt(s.failed) }}
+            <tr v-for="step in run.steps" :key="step.step" class="border-t border-outline-gray-1 text-base">
+              <td class="px-3.5 py-2 tabular-nums text-ink-gray-5">{{ step.idx }}</td>
+              <td class="px-3.5 py-2 font-mono text-p-sm text-ink-gray-8">{{ step.source }}</td>
+              <td class="px-3.5 py-2 text-ink-gray-8">{{ step.target }}</td>
+              <td class="px-3.5 py-2"><Badge :theme="THEMES[stepStatus(run, step)]" :label="stepStatus(run, step)" /></td>
+              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-8">{{ fmt(step.ok) }}</td>
+              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-6">{{ fmt(step.skipped) }}</td>
+              <td class="px-3.5 py-2 text-right tabular-nums" :class="step.failed ? 'text-ink-red-4' : 'text-ink-gray-6'">
+                {{ fmt(step.failed) }}
               </td>
-              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-5">{{ s.seconds ? `${s.seconds} s` : "" }}</td>
+              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-5">{{ step.seconds ? `${step.seconds} s` : "" }}</td>
             </tr>
           </tbody>
         </table>
       </div>
     </section>
 
-    <section v-if="!live && rec" class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
+    <section v-if="!live && reconciliation" class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
       <h2 class="text-lg font-semibold text-ink-gray-9">Reconciliation</h2>
       <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatTile label="Missing in Helpdesk" :value="fmt(missing)" />
-        <StatTile label="Sampled tickets differing" :value="`${fmt(differ('tickets'))} / ${fmt(rec.samples?.tickets?.checked)}`" />
-        <StatTile label="Sampled customers differing" :value="`${fmt(differ('customers'))} / ${fmt(rec.samples?.customers?.checked)}`" />
+        <StatTile
+          label="Sampled tickets differing"
+          :value="`${fmt(differ('tickets'))} / ${fmt(reconciliation.samples?.tickets?.checked)}`"
+        />
+        <StatTile
+          label="Sampled customers differing"
+          :value="`${fmt(differ('customers'))} / ${fmt(reconciliation.samples?.customers?.checked)}`"
+        />
         <StatTile label="Errors logged" :value="fmt(run.errors)" />
       </div>
       <div class="flex flex-wrap gap-2">
@@ -82,14 +88,21 @@ const HEADERS = [
 const live = runLive;
 const status = computed(() => statusLabel(run.value));
 const elapsed = computed(() => (live.value ? since(run.value.started_on) : run.value.seconds));
+// Each step weighs its planned records, at least 1. A running step counts the records it wrote so far.
 const pct = computed(() => {
   const steps = run.value.steps;
-  const weight = (s) => Math.max(1, s.planned || 0);
-  const total = steps.reduce((a, s) => a + weight(s), 0);
-  const got = steps.reduce((a, s) => a + (s.status === "Running" ? Math.min(weight(s), s.ok || 0) : s.status === "Pending" ? 0 : weight(s)), 0);
-  return total ? Math.round((got / total) * 100) : 0;
+  const weight = (step) => Math.max(1, step.planned || 0);
+  const progress = (step) =>
+    step.status === "Running" ? Math.min(weight(step), step.ok || 0) : step.status === "Pending" ? 0 : weight(step);
+  const total = steps.reduce((sum, step) => sum + weight(step), 0);
+  const completed = steps.reduce((sum, step) => sum + progress(step), 0);
+  return total ? Math.round((completed / total) * 100) : 0;
 });
-const rec = computed(() => (Object.keys(run.value.reconciliation || {}).length ? run.value.reconciliation : null));
-const missing = computed(() => Object.values(rec.value?.missing || {}).reduce((a, b) => a + b, 0));
-const differ = (kind) => (rec.value?.samples?.[kind]?.mismatches || []).length;
+const reconciliation = computed(() =>
+  Object.keys(run.value.reconciliation || {}).length ? run.value.reconciliation : null
+);
+const missing = computed(() =>
+  Object.values(reconciliation.value?.missing || {}).reduce((sum, count) => sum + count, 0)
+);
+const differ = (kind) => (reconciliation.value?.samples?.[kind]?.mismatches || []).length;
 </script>

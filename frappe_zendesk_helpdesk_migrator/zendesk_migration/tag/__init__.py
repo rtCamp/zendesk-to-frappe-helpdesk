@@ -9,7 +9,6 @@ from .migrate import TagMigration
 @init_site_context
 def tag(ctx):
     """Commands for tag migration."""
-    pass
 
 
 @tag.command("run")

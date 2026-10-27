@@ -28,12 +28,13 @@ import ConnectorSidebar from "./components/ConnectorSidebar.vue";
 import ResetDialog from "./components/ResetDialog.vue";
 import StepConnect from "./components/StepConnect.vue";
 import StepMapping from "./components/StepMapping.vue";
+import StepPull from "./components/StepPull.vue";
 import StepReview from "./components/StepReview.vue";
 import StepRun from "./components/StepRun.vue";
 import StepTables from "./components/StepTables.vue";
 import { S, STEPS, boot, pullLive, resetLive, runLive, syncPolling } from "./connector";
 
-const VIEWS = [StepConnect, StepTables, StepMapping, StepReview, StepRun];
+const VIEWS = [StepConnect, StepTables, StepMapping, StepPull, StepReview, StepRun];
 
 onMounted(boot);
 watch([runLive, resetLive, pullLive], syncPolling);

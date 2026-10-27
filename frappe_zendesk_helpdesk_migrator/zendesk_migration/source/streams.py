@@ -1,14 +1,14 @@
 """What a pull reads from Zendesk: one stream per kind of data the migration reads.
 
 Each stream writes the table and columns the source adapter reads (ENTITIES), so a pulled file reads like
-an Airbyte export. Zendesk pages in three ways, and a stream's `paging` names its way:
+an Airbyte export. Zendesk pages in three ways, and a stream's `paging` names which one it uses.
 
 - "cursor": the cursor-based incremental exports (tickets, users). The saved `after_cursor` continues them,
   on the next page or on the next pull.
 - "time": the time-based ticket events export, whose comment events become the comments. The saved
-  `end_time` continues it; records of the page's last second can come again, and the seal drops repeats.
+  `end_time` continues it. Records of the page's last second can come again, and the seal drops repeats.
 - "links": cursor pagination (`page[size]`, `links.next`). With a `since` field the stream asks only for
-  records from the newest one it has (`start_time`); without one it is read whole on every pull and its
+  records from the newest one it has (`start_time`). Without one it is read whole on every pull, and its
   table starts again.
 
 pages() yields each page's rows with the state that continues after it, so a pull saves the state with
@@ -27,15 +27,15 @@ TYPES = {"bigint": "BIGINT", "boolean": "BOOLEAN", "jsonb": "JSON", "text": "VAR
 
 @dataclass(frozen=True)
 class Stream:
-    entity: str  # an ENTITIES key: the table and columns
-    path: str  # under /api/v2/
-    paging: str  # "cursor", "time" or "links"
-    key: str  # the response's list of records
+    entity: str  # An ENTITIES key, which gives the table and columns.
+    path: str  # Relative to /api/v2/.
+    paging: str  # "cursor", "time" or "links".
+    key: str  # The response key that holds the list of records.
     per_page: int = 100
     params: dict = field(default_factory=dict)
-    since: str | None = None  # "links" streams: the record field start_time filters on
-    optional: bool = False  # left out unless asked for: costly, and only some steps read it
-    counted: bool = False  # Zendesk counts it (<entity>/count.json), for progress
+    since: str | None = None  # For "links" streams, the record field that start_time filters on.
+    optional: bool = False  # Left out unless asked for, because it is costly and only some steps read it.
+    counted: bool = False  # Zendesk counts it (<entity>/count.json), which progress reporting uses.
 
     @property
     def table(self) -> str:
@@ -43,7 +43,7 @@ class Stream:
 
     @property
     def whole(self) -> bool:
-        """Read whole on every pull: a list Zendesk cannot filter by time."""
+        """Whether the stream is read whole on every pull, because Zendesk cannot filter the list by time."""
         return self.paging == "links" and not self.since
 
     @property
@@ -55,11 +55,12 @@ class Stream:
         return comment_rows(records) if self.entity == "comments" else records
 
 
-# In the order a pull reads them: the small lists first, so the mapping can start early.
+# In the order a pull reads them. The small lists come first, so the mapping can start early.
 STREAMS = (
     Stream("groups", "groups", "links", "groups"),
     Stream("group_memberships", "group_memberships", "links", "group_memberships"),
     Stream("ticket_fields", "ticket_fields", "links", "ticket_fields"),
+    Stream("user_field_definitions", "user_fields", "links", "user_fields"),
     Stream("tags", "tags", "links", "tags"),
     Stream("brands", "brands", "links", "brands"),
     Stream("views", "views", "links", "views"),
@@ -83,12 +84,29 @@ STREAMS = (
 )
 
 
+# What a fields pull reads: the account's settings, fields and rules, all small. The mapping is decided from
+# them before the data, such as users, tickets and comments, is pulled.
+FIELDS = {
+    "groups",
+    "group_memberships",
+    "ticket_fields",
+    "user_field_definitions",
+    "tags",
+    "brands",
+    "views",
+    "trigger_categories",
+    "triggers",
+    "automations",
+    "macros",
+}
+
+
 def by_entity(entity: str) -> Stream:
-    return next(s for s in STREAMS if s.entity == entity)
+    return next(stream for stream in STREAMS if stream.entity == entity)
 
 
 def comment_rows(events: list[dict]) -> list[dict]:
-    """The comments among ticket events: each comment event, with its ticket and time."""
+    """Return the comment events among *events*, each with its ticket and time."""
     rows = []
     for event in events:
         for child in event.get("child_events") or []:
@@ -105,7 +123,7 @@ def comment_rows(events: list[dict]) -> list[dict]:
 
 
 def epoch(value) -> int | None:
-    """A Zendesk time (ISO 8601, or seconds) as Unix seconds."""
+    """Convert a Zendesk time, in ISO 8601 or seconds, to Unix seconds."""
     if value in (None, ""):
         return None
     if isinstance(value, int | float):
@@ -114,14 +132,16 @@ def epoch(value) -> int | None:
 
 
 def through(rows: list[dict]) -> str | None:
-    """How far a page reached, as the page shows it: the newest update or creation time among its rows."""
-    times = [r.get("updated_at") or r.get("created_at") or r.get("time") for r in rows]
-    times = [epoch(t) for t in times if t]
+    """Return how far a page reached: the newest update or creation time among its rows."""
+    times = [row.get("updated_at") or row.get("created_at") or row.get("time") for row in rows]
+    times = [epoch(value) for value in times if value]
     return datetime.datetime.fromtimestamp(max(times), datetime.UTC).isoformat() if times else None
 
 
 def pages(client, stream: Stream, state: dict) -> Iterator[tuple[list[dict], dict, bool]]:
-    """(rows, state after them, whether the stream is done) per page, from *state* ({} to start)."""
+    """Yield (rows, state after them, whether the stream is done) per page, starting from *state*.
+
+    An empty *state* starts from the beginning."""
     if stream.paging == "cursor":
         params = {"per_page": stream.per_page, **stream.params}
         if state.get("cursor"):
@@ -142,9 +162,9 @@ def pages(client, stream: Stream, state: dict) -> Iterator[tuple[list[dict], dic
         while True:
             data = client.get(stream.path, {"start_time": start, "per_page": stream.per_page, **stream.params})
             done = bool(data.get("end_of_stream", True))
-            # The next page starts at the page's last second (Zendesk returns all of a second's records
-            # together, so repeats are possible and the seal drops them); a page that did not get past
-            # its first second moves on by one, or it would come back for ever.
+            # The next page starts at the page's last second. Zendesk returns all of a second's records
+            # together, so repeats are possible, and the seal drops them. A page that did not get past its
+            # first second moves on by one, or the same page would come back forever.
             end = int(data.get("end_time") or start)
             following = end if end > start else start + 1
             yield stream.rows(data), {"start_time": end if done else following}, done
@@ -159,14 +179,14 @@ def pages(client, stream: Stream, state: dict) -> Iterator[tuple[list[dict], dic
         if not url:
             url = stream.path
             params = {"page[size]": stream.per_page, **stream.params}
-            if stream.since:  # Zendesk requires it on these: 0 asks for everything
+            if stream.since:  # Zendesk requires start_time on these streams. 0 asks for everything.
                 params["start_time"] = since or 0
         while True:
             data = client.get(url, params)
             rows = stream.rows(data)
             if stream.since:
-                seen = [epoch(r.get(stream.since)) for r in rows]
-                since = max([s for s in seen if s is not None] + ([since] if since else []), default=None)
+                seen = [epoch(row.get(stream.since)) for row in rows]
+                since = max([value for value in seen if value is not None] + ([since] if since else []), default=None)
             more = bool((data.get("meta") or {}).get("has_more"))
             url = (data.get("links") or {}).get("next") if more else None
             done = not url

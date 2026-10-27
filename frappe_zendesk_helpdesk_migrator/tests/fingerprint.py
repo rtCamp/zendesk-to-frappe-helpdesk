@@ -1,14 +1,16 @@
 """Fingerprint of everything a full migration of the dummy export writes: row counts and column hashes.
 
 A full migration with the `dummy` test profile (fixtures/dummy.yaml) must keep writing what it wrote
-when the baseline was recorded. There is one baseline per target: stock Helpdesk
-(fixtures/dummy_baseline_stock.json) and, once helpdesk_extended exists, Helpdesk with it
-(fixtures/dummy_baseline_extended.json). `record()` runs the whole migration twice on a clean site and
-stores the fingerprint; a column that differs between those two runs (a timestamp of the run, say) is
-listed as volatile there and left out of the comparison.
+when the baseline was recorded. There is one baseline per target. Stock Helpdesk uses
+fixtures/dummy_baseline_stock.json, and Helpdesk with helpdesk_extended uses
+fixtures/dummy_baseline_extended.json.
 
-Random document names are made deterministic while the migration runs, so link columns that hold
-them (a ticket's customer, a rule's parent) are compared too.
+`record()` runs the whole migration twice on a clean site and stores the fingerprint. A column that
+differs between those two runs, such as a timestamp of the run, is listed as volatile and left out of
+the comparison.
+
+Random document names are made deterministic while the migration runs. Link columns that hold them,
+such as a ticket's customer or a rule's parent, are therefore compared too.
 
     bench --site zdtest-stock.localhost execute frappe_zendesk_helpdesk_migrator.tests.fingerprint.record --kwargs "{'force': True}"
 """
@@ -23,22 +25,23 @@ from unittest.mock import patch
 import frappe
 
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import ERROR_COUNTER
 
-from .utils import DUMMY_PROFILE, ERROR_COUNTER, Source, clean_agents, clean_customers, clean_tickets, delete_in
+from .utils import DUMMY_PROFILE, Source, clean_agents, clean_customers, clean_tickets, delete_in
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 
-# Helpdesk creates these on a fresh site; the migration only adds to them.
+# Helpdesk creates these on a fresh site. The migration only adds to them.
 FRESH_STATUSES = {"Open", "Replied", "Resolved", "Closed", "Paused"}
 FRESH_TICKET_TYPES = {"Unspecified", "Question", "Bug", "Incident"}
 
 TICKET_SIDE = ("HD Ticket", "Communication", "HD Ticket Comment")
 
-# Columns Helpdesk changes at run time, not the migration: the round robin's last pick on a team rule
-# moves whenever any ticket is created on the site.
+# Columns that Helpdesk changes at run time, not the migration. The round robin's last pick on a team
+# rule moves whenever any ticket is created on the site.
 RUNTIME_COLUMNS = {"Assignment Rule": ("last_user", "modified")}
 
-# Doctypes whose rows came out in a different order in each process: only their columns are compared.
+# Doctypes whose rows come out in a different order in each process. Only their column hashes are compared.
 UNORDERED: dict[str, str] = {}
 
 # helpdesk_extended's doctypes the migration writes, each parent with its child tables.
@@ -50,7 +53,6 @@ EXTENDED_TABLES = (
     (targets.INTENT, ()),
     (targets.SUB_INTENT, ()),
     (targets.SENTIMENT, ()),
-    (targets.TRIAGE, ()),
 )
 
 
@@ -59,15 +61,18 @@ def baseline_path() -> str:
 
 
 def doctype_filters(src: Source) -> dict[str, str]:
-    """Doctype -> SQL condition selecting the rows the migration writes (empty: the whole table)."""
+    """Doctype -> SQL condition selecting the rows the migration writes.
+
+    An empty condition selects the whole table.
+    """
     emails = sorted({*src.agent_users, *src.customer_users})
-    in_emails = "({})".format(", ".join(frappe.db.escape(e) for e in emails))
-    ticket_side = "({})".format(", ".join(frappe.db.escape(d) for d in TICKET_SIDE))
+    in_emails = "({})".format(", ".join(frappe.db.escape(email) for email in emails))
+    ticket_side = "({})".format(", ".join(frappe.db.escape(doctype) for doctype in TICKET_SIDE))
     teams = sorted(set(src.groups.values()))
-    in_teams = "({})".format(", ".join(frappe.db.escape(t) for t in teams))
-    tags = [r["name"] for r in src.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")]
-    in_tags = "({})".format(", ".join(frappe.db.escape(t) for t in sorted(tags)) or "''")
-    in_rules = "({})".format(", ".join(frappe.db.escape(f"{t} - Support Rotation") for t in teams))
+    in_teams = "({})".format(", ".join(frappe.db.escape(team) for team in teams))
+    tags = [row["name"] for row in src.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")]
+    in_tags = "({})".format(", ".join(frappe.db.escape(tag) for tag in sorted(tags)) or "''")
+    in_rules = "({})".format(", ".join(frappe.db.escape(f"{team} - Support Rotation") for team in teams))
     filters = {
         "User": f"name IN {in_emails}",
         "Has Role": f"parent IN {in_emails}",
@@ -75,8 +80,8 @@ def doctype_filters(src: Source) -> dict[str, str]:
         "Contact": f"name IN {in_emails}",
         "Contact Email": f"parenttype = 'Contact' AND parent IN {in_emails}",
         "HD Customer Member": f"contact_name IN {in_emails}",
-        # The export's agents and teams; a site may have others (Helpdesk's own "Support Rotation" rule
-        # changes with whatever else runs on the site).
+        # Only the export's agents and teams. A site may have others, and Helpdesk's own
+        # "Support Rotation" rule changes with whatever else runs on the site.
         "HD Agent": f"name IN {in_emails}",
         "HD Team": f"name IN {in_teams}",
         "HD Team Member": f"parent IN {in_teams} AND user IN {in_emails}",
@@ -104,11 +109,12 @@ def doctype_filters(src: Source) -> dict[str, str]:
 
 
 def clean_all(src: Source):
-    """Remove everything the migration writes, keeping what a fresh Helpdesk site has (scratch sites only)."""
+    """Remove everything the migration writes, keeping what a fresh Helpdesk site has. Only for scratch sites."""
     clean_tickets()
     clean_agents(src)
     clean_customers(src)
-    delete_in("Tag", "name", [r["name"] for r in src.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")])
+    tags = [row["name"] for row in src.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")]
+    delete_in("Tag", "name", tags)
     frappe.db.delete("HD View", {"dt": "HD Ticket"})
     if targets.extended():
         frappe.db.sql(f"DELETE FROM `tab{targets.VIEW_TEAM}`")  # nosemgrep
@@ -117,7 +123,7 @@ def clean_all(src: Source):
                 frappe.db.sql(f"DELETE FROM `tab{doctype}`")  # nosemgrep
     frappe.db.delete("HD Ticket Status", {"name": ["not in", list(FRESH_STATUSES)]})
     frappe.db.delete("HD Ticket Type", {"name": ["not in", list(FRESH_TICKET_TYPES)]})
-    # HD Team Member takes names from a sequence: restart it after the rows that are left.
+    # HD Team Member takes its names from a sequence. Restart it after the rows that are left.
     (last,) = frappe.db.sql("SELECT coalesce(max(name), 0) FROM `tabHD Team Member`")[0]
     frappe.db.sql_ddl(f"ALTER SEQUENCE `hd_team_member_id_seq` RESTART WITH {int(last) + 1}")
     frappe.db.commit()
@@ -136,7 +142,7 @@ def deterministic_names():
 
 
 def run_full_migration(**ticket_kwargs) -> int:
-    """Every step, in the order the README gives; returns the number of errors logged."""
+    """Run every step in the order the README gives and return the number of errors logged."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.automation.migrate import AutomationMigration
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros.migrate import MacrosMigration
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.tag.migrate import TagMigration
@@ -168,6 +174,7 @@ def run_full_migration(**ticket_kwargs) -> int:
 
 
 def _canonical(value) -> str:
+    """A column value as text for hashing. NULL gets a marker so it differs from an empty string."""
     if value is None:
         return "\x00"
     if isinstance(value, bytes):
@@ -178,29 +185,34 @@ def _canonical(value) -> str:
 def fingerprint(src: Source, exclude: dict[str, list[str]] | None = None) -> dict:
     """{doctype: {"rows": n, "row_hash": h, "columns": {column: h}}} over the rows the migration writes.
 
-    The row hash covers every column not excluded, so it notices a value moving between rows; the
+    The row hash covers every column not excluded, so it notices a value moving between rows. The
     column hashes say which column changed.
     """
     exclude = exclude or {}
-    exclude = {d: (*exclude.get(d, ()), *RUNTIME_COLUMNS.get(d, ())) for d in {*exclude, *RUNTIME_COLUMNS}}
-    out = {}
+    exclude = {
+        doctype: (*exclude.get(doctype, ()), *RUNTIME_COLUMNS.get(doctype, ()))
+        for doctype in {*exclude, *RUNTIME_COLUMNS}
+    }
+    result = {}
     for doctype, condition in doctype_filters(src).items():
         where = f" WHERE {condition}" if condition else ""
         rows = frappe.db.sql(f"SELECT * FROM `tab{doctype}`{where}", as_dict=True)  # nosemgrep
-        columns = sorted(c for c in (rows[0] if rows else {}) if c not in exclude.get(doctype, ()))
+        columns = sorted(column for column in (rows[0] if rows else {}) if column not in exclude.get(doctype, ()))
         column_hashes = {
-            c: hashlib.sha1("\n".join(sorted(_canonical(r[c]) for r in rows)).encode()).hexdigest() for c in columns
+            column: hashlib.sha1("\n".join(sorted(_canonical(row[column]) for row in rows)).encode()).hexdigest()
+            for column in columns
         }
-        row_lines = sorted("\x1f".join(_canonical(r[c]) for c in columns) for r in rows)
-        out[doctype] = {
+        row_lines = sorted("\x1f".join(_canonical(row[column]) for column in columns) for row in rows)
+        result[doctype] = {
             "rows": len(rows),
             "row_hash": hashlib.sha1("\n".join(row_lines).encode()).hexdigest(),
             "columns": column_hashes,
         }
-    return out
+    return result
 
 
 def migrate_and_fingerprint(src: Source, exclude=None, **ticket_kwargs) -> tuple[int, dict]:
+    """Clean the site, run the full migration and return its error count and fingerprint."""
     clean_all(src)
     from .test_step_tickets import reset_ticket_sequence
 
@@ -210,16 +222,16 @@ def migrate_and_fingerprint(src: Source, exclude=None, **ticket_kwargs) -> tuple
 
 
 def differences(expected: dict, actual: dict, unordered=()) -> dict:
-    """Doctype -> what differs: row counts, and the columns whose hashes differ (or the row hash alone).
+    """Doctype -> what differs: the row count, the columns whose hashes differ, or else the row hash.
 
-    For an *unordered* doctype a row hash alone is no difference: its rows come out in a different
-    order in each process, so only each column's values (compared as a multiset) must match.
+    For an *unordered* doctype, a differing row hash alone is not a difference. Its rows come out in a
+    different order in each process, so only each column's values, compared as a multiset, must match.
     """
-    out = {}
+    result = {}
     for doctype in sorted(set(expected) | set(actual)):
         want, got = expected.get(doctype), actual.get(doctype)
         if want is None or got is None:
-            out[doctype] = "missing from " + ("the baseline" if want is None else "this run")
+            result[doctype] = "missing from " + ("the baseline" if want is None else "this run")
             continue
         if want == got:
             continue
@@ -227,7 +239,9 @@ def differences(expected: dict, actual: dict, unordered=()) -> dict:
         if want["rows"] != got["rows"]:
             diff["rows"] = (want["rows"], got["rows"])
         columns = sorted(
-            c for c in set(want["columns"]) | set(got["columns"]) if want["columns"].get(c) != got["columns"].get(c)
+            column
+            for column in set(want["columns"]) | set(got["columns"])
+            if want["columns"].get(column) != got["columns"].get(column)
         )
         if columns:
             diff["columns"] = columns
@@ -235,14 +249,17 @@ def differences(expected: dict, actual: dict, unordered=()) -> dict:
             if doctype in unordered:
                 continue
             diff["row_hash"] = "values moved between rows"
-        out[doctype] = diff
-    return out
+        result[doctype] = diff
+    return result
 
 
 def record(force=False):
-    """Run the full migration twice with the dummy profile and store this target's fingerprint, minus
-    columns that differ between the runs. The stored baseline is the reference the code is held to:
-    replace it (force=True) only for a change meant to alter what the migration writes."""
+    """Run the full migration twice with the dummy profile and store this target's fingerprint.
+
+    Columns that differ between the two runs are stored as volatile and left out. The stored baseline is
+    the reference the code is held to, so replace it (force=True) only for a change meant to alter what
+    the migration writes.
+    """
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import use_profile
 
     path = baseline_path()
@@ -254,16 +271,18 @@ def record(force=False):
     errors_2, second = migrate_and_fingerprint(src)
     volatile = {
         doctype: sorted(
-            c for c in second[doctype]["columns"] if first[doctype]["columns"].get(c) != second[doctype]["columns"][c]
+            column
+            for column in second[doctype]["columns"]
+            if first[doctype]["columns"].get(column) != second[doctype]["columns"][column]
         )
         for doctype in second
     }
     volatile = {doctype: columns for doctype, columns in volatile.items() if columns}
     stable = fingerprint(src, volatile)
-    with open(path, "w") as f:
-        record = {"errors": errors_2, "volatile": volatile, "unordered": UNORDERED, "doctypes": stable}
-        json.dump(record, f, indent=1, sort_keys=True)
-        f.write("\n")
+    with open(path, "w") as baseline_file:
+        baseline = {"errors": errors_2, "volatile": volatile, "unordered": UNORDERED, "doctypes": stable}
+        json.dump(baseline, baseline_file, indent=1, sort_keys=True)
+        baseline_file.write("\n")
     print(f"errors: {errors_1}, {errors_2}")
     print("volatile columns:", json.dumps(volatile, indent=1))
-    print({doctype: v["rows"] for doctype, v in stable.items()})
+    print({doctype: entry["rows"] for doctype, entry in stable.items()})

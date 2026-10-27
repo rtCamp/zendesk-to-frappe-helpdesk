@@ -4,9 +4,10 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import ERROR_COUNT
 
 
 def run_range(profile=None, **kwargs):
-    """Load one id range, resuming from its own checkpoint. Raises if it logged errors, so the job fails.
+    """Load one id range, resuming from its own checkpoint.
 
-    *profile* is the path of the coordinating run's profile: a worker process has no --profile option.
+    Raises if the load logged errors, so that the job fails. *profile* is the path of the coordinating
+    run's profile, because a worker process has no --profile option.
     """
     from ..profile import use_profile
     from .migrate import TicketMigration

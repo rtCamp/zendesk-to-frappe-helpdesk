@@ -21,7 +21,7 @@ class TestValues(UnitTestCase):
     def test_values_are_written_as_helpdesk_fields_hold_them(self):
         tagger = custom_fields.definition("tagger", [{"value": "eu", "name": "Europe"}])
         self.assertEqual(custom_fields.ticket_value(tagger, "eu"), "Europe")
-        self.assertEqual(custom_fields.ticket_value(tagger, "gone"), "gone")  # a removed option keeps its value
+        self.assertEqual(custom_fields.ticket_value(tagger, "gone"), "gone")  # A removed option keeps its value.
         self.assertEqual(custom_fields.ticket_value(tagger, ["eu", "gone"]), "Europe, gone")
         self.assertEqual(custom_fields.ticket_value(custom_fields.definition("checkbox", None), False), 0)
         self.assertIsNone(custom_fields.ticket_value(tagger, ""))
@@ -31,7 +31,7 @@ class TestValues(UnitTestCase):
 
     def test_a_value_goes_only_where_it_fits(self):
         self.assertEqual(custom_fields.compatible("checkbox"), ("Check",))
-        self.assertNotIn("Data", custom_fields.compatible("textarea"))  # Data holds 140 characters
+        self.assertNotIn("Data", custom_fields.compatible("textarea"))  # Data holds 140 characters.
         self.assertEqual(custom_fields.created_fieldtype("tagger"), "Select")
         self.assertEqual(custom_fields.created_fieldtype("text"), "Small Text")
         self.assertFalse(custom_fields.is_custom({"type": "subject"}))
@@ -44,21 +44,21 @@ class TestFieldsToCreate(UnitTestCase):
         frappe.db.commit()
 
     def test_a_field_is_created_once(self):
-        profile = SimpleNamespace(get=lambda *keys, default=None: [NOTE_FIELD])  # Note is no profile doctype
+        profile = SimpleNamespace(get=lambda *keys, default=None: [NOTE_FIELD])  # Note is not a profile doctype.
         self.assertEqual(custom_fields.create_fields(profile), 1)
         self.assertEqual(frappe.get_meta("Note").get_field("zendesk_test_order").fieldtype, "Int")
-        self.assertEqual(custom_fields.create_fields(profile), 0)  # a second run finds it
+        self.assertEqual(custom_fields.create_fields(profile), 0)  # A second run finds it.
 
     def test_a_field_the_site_neither_has_nor_creates_is_refused(self):
-        writes = {"name": "t", "ticket_fields": {"fields": {"20": "zendesk_order"}}}
+        profile_data = {"name": "t", "ticket_fields": {"fields": {"20": "zendesk_order"}}}
         self.assertEqual(
-            custom_fields.missing_fields(profile_from_data(writes, "test")),
+            custom_fields.missing_fields(profile_from_data(profile_data, "test")),
             "The profile writes to fields the site does not have: HD Ticket.zendesk_order. "
             "Add them, or list them in create_fields.",
         )
         created = {"doctype": "HD Ticket", "fieldname": "zendesk_order", "label": "Order", "fieldtype": "Data"}
         self.assertEqual(
-            custom_fields.missing_fields(profile_from_data({**writes, "create_fields": [created]}, "t")), ""
+            custom_fields.missing_fields(profile_from_data({**profile_data, "create_fields": [created]}, "t")), ""
         )
 
 
@@ -67,20 +67,20 @@ class TestPlanFields(StepTestCase):
 
     def setUp(self):
         self.conn = connect(readonly=False, adapted=False)
-        cur = self.conn.cursor()
-        cur.execute(
+        cursor = self.conn.cursor()
+        cursor.execute(
             """CREATE TEMP TABLE t_fields AS SELECT * FROM (VALUES
                 (1, 'subject', NULL, 'Subject'), (20, 'text', NULL, 'Order number'),
                 (21, 'tagger', NULL, 'Region'), (22, 'checkbox', NULL, 'Unused')
             ) t(id, type, key, title)"""
         )
-        cur.execute(
+        cursor.execute(
             """CREATE TEMP TABLE t_tickets AS SELECT * FROM (VALUES
                 (1, '[{"id": 20, "value": "A-1"}, {"id": 21, "value": "eu"}, {"id": 22, "value": null}]'::jsonb),
                 (2, '[{"id": 20, "value": "A-2"}]'::jsonb)
             ) t(id, custom_fields)"""
         )
-        cur.execute(
+        cursor.execute(
             """CREATE TEMP TABLE t_users AS SELECT * FROM (VALUES
                 (1, '{"plan": "gold", "empty": null}'::jsonb), (2, '{"plan": "basic"}'::jsonb)
             ) t(id, user_fields)"""

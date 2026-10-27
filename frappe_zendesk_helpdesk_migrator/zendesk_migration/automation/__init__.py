@@ -10,7 +10,6 @@ from .migrate import AutomationMigration
 @init_site_context
 def automation(ctx):
     """Commands for automation migration."""
-    pass
 
 
 @automation.command("run")

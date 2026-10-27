@@ -209,15 +209,21 @@ place for; the migrator checks for it once at start-up:
 | Users, agents, teams, customers, tickets, comments, emails, attachments, tags, ticket types, statuses, priorities, plain views | imported | imported |
 | Trigger categories, triggers, automations, macros | imported (rules disabled) | skipped and listed |
 | View team restrictions and disabling | imported | view imported without them; each one listed |
-| Intents, sub-intents, sentiments and ticket triage rows | imported (even with AI triage switched off in its settings) | skipped and listed |
+| Intents, sub-intents, sentiments and each ticket's AI triage (its `hdx_*` triage fields, seen by agents only) | imported (even with AI triage switched off in its settings) | skipped and listed |
 | Extended ticket timestamps (status changed, solved, closed directly, satisfaction offered) | set | not set |
 
 `plan` and `reconcile` list every skipped feature with the reason "helpdesk_extended not installed";
 skipping is not an error. The migrator never creates the app's doctypes or fields and never writes its
-settings; their names live in `zendesk_migration/targets.py`. Each Zendesk end user becomes a User with
+settings; their names live in `zendesk_migration/targets.py`. While its settings have AI triage and
+"auto triage on create" both on, `plan` and the ticket step refuse: the app would send every migrated
+ticket to its AI provider and overwrite the triage imported from Zendesk. Switch auto triage off for the
+migration. Each Zendesk end user becomes a User with
 Helpdesk's portal role (HD Customer), an HD Customer and a Contact that is a member of it, as Helpdesk
-links them; an address a user no longer has in the export is not imported. A suspended or deactivated
-agent becomes a disabled user and an inactive agent. Assignees become Helpdesk's own assignment (`_assign`
+links them; an address a user no longer has in the export is not imported, nor one no User can have (not
+an email, or over 140 characters), which `plan` lists. A suspended or deactivated agent becomes a disabled
+user and an inactive agent. Each group becomes a team named after it (one line, 140 characters at most);
+groups whose names MariaDB takes as one (it ignores case, accents and which emoji) get " (2)", " (3)"...
+in id order, so two groups never become one team. Assignees become Helpdesk's own assignment (`_assign`
 and an open `ToDo`, also on resolved tickets, as Helpdesk leaves them), written in bulk.
 
 **Custom fields.** The value of the category drop-down (`ticket_fields.category`) becomes each ticket's
@@ -340,13 +346,6 @@ bench --site $SITE zendesk-helpdesk-migrator ticket run --limit 10 --dry-run
 This connects, reads, transforms and logs everything it *would* insert. Use it to confirm your
 config and collection names are right before touching data.
 
-> [!CAUTION]
-> **`--dry-run` on `ticket run` is not completely side-effect free.** It still creates:
-> - `HD Ticket Status` and `HD Ticket Type` records (seeded from the built-in status/type maps)
-> - with `helpdesk_extended`, the triage intent, sentiment and sub-intent records
->
-> Tickets, comments, attachments and followers are correctly skipped. Do your first dry run on a
-> scratch site.
 
 ---
 
@@ -434,7 +433,7 @@ graph LR
 | 5 | `trigger run` | triggers and their actions (with `helpdesk_extended`), plus the `HD Ticket Type` of each category value a condition uses; a condition on another custom field needs that field in `ticket_fields.fields` and is reported otherwise | steps 2, 4 |
 | 6 | `automation run` | automations and their actions (with `helpdesk_extended`) | step 2 |
 | 7 | `macros run` | macros, their actions and teams (with `helpdesk_extended`) | step 2 |
-| 8 | `ticket run` | `HD Ticket`, `Communication`, `HD Ticket Comment`, `File` (linked, when `attachments.file_url` is set), `Tag Link`, `Document Follow`, `ToDo`, plus **`HD Ticket Status`**, `HD Ticket Type` and the AI intent / sub-intent / sentiment records and triage rows (with `helpdesk_extended`) | steps 1, 2, 3 |
+| 8 | `ticket run` | `HD Ticket`, `Communication`, `HD Ticket Comment`, `File` (linked, when `attachments.file_url` is set), `Tag Link`, `Document Follow`, `ToDo`, plus **`HD Ticket Status`**, `HD Ticket Type` and the AI intent / sub-intent / sentiment records and the tickets' triage fields (with `helpdesk_extended`) | steps 1, 2, 3 |
 | 9 | `ticket attachments` | `File`: each attachment downloaded from Zendesk and saved into the site's storage, on its message (and its ticket with `--ticket-file-copies`). Nothing to do when `attachments.file_url` is set: `ticket run` linked them. A failed download is logged with the attachment and its ticket; a re-run fetches only what is missing | step 8 |
 | 10 | `views run` | `HD View`, and their team restrictions with `helpdesk_extended` | steps 2, 8 |
 
@@ -461,9 +460,10 @@ a run from the command line writes (a test checks this against the baseline):
 
 | Step | What it does | Command line |
 |---|---|---|
-| Connect | Chooses the source. **Zendesk account**: the account URL, admin email and API token, a sign-in test that counts tickets and users, and the pull ([below](#pulling-from-zendesk)). **PostgreSQL export**: the export's settings and a read-only connection test. The form shows the settings in effect; secrets are never sent to the page, and an empty secret keeps the saved one. | edit `config.toml` |
-| Tables | Which table of the export holds each kind of Zendesk data. **Detect tables** picks the standard Airbyte names; any table can be chosen instead. Tickets, comments, users, groups, memberships and ticket fields are required. | `source.tables` in the profile |
-| Mapping | Per table, which column holds each field the migration reads, with a sample value; then every ticket and user custom field (each to an existing field of a fitting type, to a new field created on the doctype you choose, or not migrated; one that has values must be decided), rule placeholders, and role, status, priority and ticket type values. A role, status or priority the export uses that is not Zendesk's own starts empty and must be chosen (a role is never Agent by default). **Refresh suggestions** fills what the export decides (same names, the fields' own options) and keeps every row you set. Lock it to plan. | `source.columns`, `values` and the rest of the profile |
+| Connect | Chooses the source. **Zendesk account**: the account URL, admin email and API token, a sign-in test that counts tickets and users, and the pull of the account's fields ([below](#pulling-from-zendesk)). **PostgreSQL export**: the export's settings and a read-only connection test. The form shows the settings in effect; secrets are never sent to the page, and an empty secret keeps the saved one. | edit `config.toml` |
+| Tables | Which table of the export holds each kind of Zendesk data. **Detect tables** picks the standard Airbyte names; any table can be chosen instead. Tickets, comments, users, groups, memberships and ticket fields are required. From a Zendesk account, the tables the data pull writes read **To be pulled** until it has run. | `source.tables` in the profile |
+| Mapping | Per table, which column holds each field the migration reads, with a sample value; then every ticket and user custom field (each to an existing field of a fitting type, to a new field created on the doctype you choose, or not migrated; one that has values must be decided), rule placeholders, and role, status, priority and ticket type values. A role, status or priority the export uses that is not Zendesk's own starts empty and must be chosen (a role is never Agent by default). **Refresh suggestions** fills what the export decides (same names, the fields' own options) and keeps every row you set. Lock it to plan. From a Zendesk account it is decided before the data is pulled, from the fields alone: Zendesk's own statuses, priorities, types and roles are offered, and every active ticket and user field must be decided. | `source.columns`, `values` and the rest of the profile |
+| Pull | Zendesk account only. A rough estimate of the disk the data takes (from Zendesk's counts of tickets and users) and the disk free; once you confirm it, the data pull ([below](#pulling-from-zendesk)). If the data holds values the fields did not show, the mapping is unlocked for them; otherwise it stays locked. | the page only |
 | Review | The plan: what will be created and skipped, what is left out and why, and ticket numbers already taken (Helpdesk's sample ticket can be deleted from here). Approve it. | `plan`, `approve` |
 | Run | Applies the approved plan in the background, with live progress per step, and resumes it after any interruption ([below](#runs-that-outlive-the-page)); then reconciles and offers a Markdown report. "Enable rules" and "Set customer from contact" are here for going live | `apply`, `trigger activate`, `automation activate` |
 
@@ -482,10 +482,12 @@ migration code reads one shape of export; a field with no column reads as empty.
 ### Pulling from Zendesk
 
 **Pull** copies the account into the site through the Zendesk API, in the background: the page can be
-closed and opened again at any time. It reads 16 streams, each into the table and columns Airbyte writes:
-the lists (groups, memberships, ticket fields, tags, brands, views, trigger categories, triggers,
-automations, macros) whole on every pull, then users, tickets and comments (from the ticket events
-export) by Zendesk's incremental exports, satisfaction ratings, and two optional streams chosen on Connect:
+closed and opened again at any time. It runs in two parts, each into the tables and columns Airbyte writes.
+On Connect, the fields: the lists (groups, memberships, ticket fields, user field definitions, tags,
+brands, views, trigger categories, triggers, automations, macros), read whole on every pull, from which the
+mapping is decided. On Pull, once the mapping is locked and the disk confirmed, the data: users, tickets and
+comments (from the ticket events export) by Zendesk's incremental exports, satisfaction ratings, and two
+optional streams chosen on Connect:
 ticket metric events (100 a request, so slow on large accounts; only response and resolution times read
 them) and email notifications (email threading).
 
@@ -581,7 +583,7 @@ clean_sites = ["scratch.localhost"]
 |---|---|---|
 | `--start` | `0` | Records to skip (offset) |
 | `--limit` | `1000` | Page size: records read and inserted per batch |
-| `--dry-run` | off | Read and transform, do not insert (see the caveat in [step 5](#5-do-a-dry-run)) |
+| `--dry-run` | off | Read and transform, do not insert |
 | `--collection-name` | per group | Source collection/table override |
 
 ### `tag`
@@ -595,14 +597,10 @@ clean_sites = ["scratch.localhost"]
 
 | Command | Options |
 |---|---|
-| `user migrate-customers` | shared, `--migrate-unsubscribe <value>` (also import `Email Unsubscribe`) |
+| `user migrate-customers` | shared, `--migrate-unsubscribe` (also import `Email Unsubscribe`) |
 | `user migrate-agents` | shared, `--group-name` (`zendesk_groups`), `--group-membership-name` (`zendesk_group_memberships`) |
 | `user clean-customers` | truncates `HD Customer`, `Contact`; **deletes all non-System Users** |
 | `user clean-agents` | truncates `HD Agent`, `HD Team`, `HD Team Member`; **deletes all Users except Administrator/Guest** |
-
-> [!NOTE]
-> Despite the name, `--migrate-unsubscribe` is **not a flag** — it takes a value, so write
-> `--migrate-unsubscribe 1`. Passing it bare will swallow the next argument on the command line.
 
 End users become Website Users with one `HD Customer` each. `HD Customer.customer_name` is unique
 (compared case- and trailing-space-insensitively), so a name that several customers share, or that a
@@ -713,7 +711,7 @@ Comment authors without an email get the sender `zendesk-user-<id>@invalid`.
 | `ticket run-missing` | Same import but with **Frappe-assigned IDs**, for backfilling into a site where the Zendesk IDs are already taken. Writes a mapping log — `--id-map-filename`, default `zendesk_ticket_id_map.jsonl` under the site directory. |
 | `ticket post-load` | Refresh what a bulk load leaves stale: Helpdesk's per-document attachment cache. Queued automatically at the end of `ticket run`; `--now` runs it in place |
 | `ticket restore-indexes` | Rebuild indexes that a killed `ticket run --drop-indexes` left dropped (the definitions are kept in the site database before any index is dropped) |
-| `ticket clean` | Truncates `HD Ticket`, the triage rows (with `helpdesk_extended`), `Communication`, `HD Ticket Comment`; deletes their `File` attachments and the `Tag Link`, `Document Follow` and `ToDo` rows of tickets. `--yes` skips the prompt. |
+| `ticket clean` | Truncates `HD Ticket`, the triage log (with `helpdesk_extended`), `Communication`, `HD Ticket Comment`; deletes their `File` attachments and the `Tag Link`, `Document Follow` and `ToDo` rows of tickets. `--yes` skips the prompt. |
 
 ### `source`
 

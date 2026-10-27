@@ -1,12 +1,12 @@
+import json
+
 import frappe
-from frappe import db, json, session
+from frappe import db, session
 from frappe.utils import convert_utc_to_system_timezone, get_datetime
 from frappe.utils.caching import redis_cache
 from rich.progress import Progress
 
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import (
-    sanitize_group_name,
-)
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import team_names
 
 from .. import targets
 from ..base import ZendeskMigrationBase
@@ -14,7 +14,6 @@ from ..intent import IntentMigration
 from ..rule_translation import AUTOMATION, RuleMigrationMixin
 
 RULE = targets.RULE_FIELDS
-ACTION = targets.ACTION_FIELDS
 
 
 class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
@@ -22,31 +21,25 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
     action_doctype = targets.AUTOMATION_ACTION
 
     def __init__(self, **kwargs):
-        self._hash_pool_size = 50000
         kwargs.setdefault("collection_name", "zendesk_automations")
         kwargs.setdefault("group_collection_name", "zendesk_groups")
         kwargs.setdefault("user_collection_name", "zendesk_incremental_users")
         kwargs.setdefault("ticket_fields_collection_name", "zendesk_ticket_fields")
         kwargs.setdefault("with_intent", False)
-        # Migrated rules start disabled, so none fires on live tickets until someone turns it on
-        # (`automation activate` turns on the ones active in Zendesk); keep_active keeps Zendesk's state.
+        # Migrated rules start disabled, so none fires on live tickets until someone turns it on.
+        # `automation activate` turns on the ones active in Zendesk. keep_active keeps Zendesk's state instead.
         kwargs.setdefault("keep_active", False)
         kwargs.setdefault("left_out_items", [])
-        kwargs.setdefault("group_id_map", {})
-        kwargs.setdefault("ticket_field_id_map", {})
         super().__init__(targets.AUTOMATION, **kwargs)
         self._prefetch_group_ids()
         self._prefetch_ticket_field_ids()
 
     def get_data(self, start: int | None = None, limit: int | None = None):
-        _start = start if start is not None else self.start
-        _limit = limit if limit is not None else self.limit
-
-        yield from self._get_data_postgres(_start, _limit)
+        yield from self._get_data_postgres(
+            self.start if start is None else start, self.limit if limit is None else limit
+        )
 
     def _get_data_postgres(self, start: int, limit: int | None):
-        import json as _json
-
         from psycopg2 import sql
         from psycopg2.extras import RealDictCursor
 
@@ -56,7 +49,7 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
         for automation in rows:
             for field in ("conditions", "actions"):
                 if isinstance(automation.get(field), str):
-                    automation[field] = _json.loads(automation[field])
+                    automation[field] = json.loads(automation[field])
             yield {
                 **automation,
                 "id": automation.get("id"),
@@ -69,18 +62,16 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
             self._logger.info("Automations skipped: %s.", targets.SKIP_REASON)
             return
         if self.with_intent:
-            intent = IntentMigration()
-            intent.run()
+            IntentMigration(dry_run=self.dry_run).run()
 
-        # Get count for progress bar
-        from psycopg2 import sql as _sql
+        from psycopg2 import sql
 
-        with self.postgres_conn.cursor() as _cur:
-            _cur.execute(_sql.SQL("SELECT COUNT(*) FROM {}").format(_sql.Identifier(self.collection_name)))
-            total_automations = _cur.fetchone()[0]
+        with self.postgres_conn.cursor() as cursor:
+            cursor.execute(sql.SQL("SELECT COUNT(*) FROM {}").format(sql.Identifier(self.collection_name)))
+            total_automations = cursor.fetchone()[0]
         page_size = self.limit or 1000
         current_start = self.start
-        # Adjust total count for progress bar based on start and limit
+        # The progress bar total counts the rows from start, capped at limit.
         if self.start:
             total_automations = max(0, total_automations - self.start)
         if self.limit and self.limit < total_automations:
@@ -97,11 +88,9 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
             while True:
                 batch = []
                 action_batch = []
-                data = self.get_data(start=current_start, limit=page_size)
-
-                seen = 0
-                for doc in data:
-                    seen += 1
+                fetched = 0
+                for doc in self.get_data(start=current_start, limit=page_size):
+                    fetched += 1
                     translated = self.translate_rule(doc)
                     if translated is None:
                         continue
@@ -110,11 +99,11 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
                         "doctype": self.doctype,
                         RULE["automation_name"]: doc.get("title"),
                         "name": doc.get("id"),
-                        "creation": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("creation"))
+                        "creation": convert_utc_to_system_timezone(get_datetime(created))
+                        if (created := doc.get("creation"))
                         else None,
-                        "modified": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("modified"))
+                        "modified": convert_utc_to_system_timezone(get_datetime(modified))
+                        if (modified := doc.get("modified"))
                         else None,
                         "modified_by": session.user,
                         "owner": session.user,
@@ -126,7 +115,7 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
                     batch.append(frappe_doc)
                     action_batch.extend(self.action_rows(doc.get("id"), actions))
 
-                if not seen:
+                if not fetched:
                     break
 
                 self.bulk_insert(batch)
@@ -140,7 +129,7 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
 
         with self.postgres_conn.cursor() as cursor:
             cursor.execute(sql.SQL("SELECT id, name FROM {}").format(sql.Identifier(self.group_collection_name)))
-            self.group_id_map = {str(row[0]): sanitize_group_name(row[1]) for row in cursor.fetchall()}
+            self.group_id_map = team_names(cursor.fetchall())
 
     def _prefetch_ticket_field_ids(self):
         from psycopg2 import sql
@@ -169,7 +158,7 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
 
 
 def activate_automations(conn_owner: "ZendeskMigrationBase") -> list[str]:
-    """Turn on the migrated automations that are active in Zendesk; return their names."""
+    """Turn on the migrated automations that are active in Zendesk and return their names."""
     from psycopg2 import sql
 
     with conn_owner.postgres_conn.cursor() as cursor:

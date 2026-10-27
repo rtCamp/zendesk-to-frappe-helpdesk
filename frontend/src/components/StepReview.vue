@@ -15,29 +15,29 @@
       <h2 class="text-lg font-semibold text-ink-gray-9">Checks</h2>
       <div class="overflow-hidden rounded-lg border border-outline-gray-2">
         <div
-          v-for="c in checks"
-          :key="c.label"
+          v-for="check in checks"
+          :key="check.label"
           class="flex flex-wrap items-center gap-3 border-t border-outline-gray-1 px-3.5 py-2 first:border-t-0"
         >
-          <span class="flex-1 text-base text-ink-gray-8">{{ c.label }}</span>
-          <span class="text-p-sm tabular-nums text-ink-gray-6">{{ c.value }}</span>
-          <Badge :theme="c.theme" :label="c.badge" />
-          <Button v-if="c.fix" :label="c.fix" :disabled="!!S.busy" @click="c.action" />
+          <span class="flex-1 text-base text-ink-gray-8">{{ check.label }}</span>
+          <span class="text-p-sm tabular-nums text-ink-gray-6">{{ check.value }}</span>
+          <Badge :theme="check.theme" :label="check.badge" />
+          <Button v-if="check.fix" :label="check.fix" :disabled="!!S.busy" @click="check.action" />
         </div>
       </div>
 
       <h2 class="text-lg font-semibold text-ink-gray-9">Left out</h2>
       <div class="overflow-hidden rounded-lg border border-outline-gray-2">
         <div
-          v-for="[reason, n] in leftOut"
+          v-for="[reason, count] in leftOut"
           :key="reason"
           class="flex gap-3 border-t border-outline-gray-1 px-3.5 py-2 first:border-t-0"
         >
-          <Badge theme="orange" :label="fmt(n)" />
+          <Badge theme="orange" :label="fmt(count)" />
           <div class="min-w-0 flex-1">
             <div class="text-base text-ink-gray-8">{{ reason }}</div>
             <div class="break-words font-mono text-p-xs text-ink-gray-5">
-              {{ (plan.left_out[reason] || []).slice(0, 4).join("; ") }}{{ n > 4 ? "; ..." : "" }}
+              {{ (plan.left_out[reason] || []).slice(0, 4).join("; ") }}{{ count > 4 ? "; ..." : "" }}
             </div>
           </div>
         </div>
@@ -54,13 +54,13 @@
           <div class="w-20 text-right">Exists</div>
         </div>
         <div
-          v-for="(c, doctype) in plan.doctypes"
+          v-for="(counts, doctype) in plan.doctypes"
           :key="doctype"
           class="flex items-baseline gap-4 border-t border-outline-gray-1 px-3.5 py-2 text-base"
         >
           <div class="min-w-0 flex-1 text-ink-gray-8">{{ doctype }}</div>
-          <div class="w-20 text-right tabular-nums text-ink-gray-8">{{ fmt(c.create) }}</div>
-          <div class="w-20 text-right tabular-nums text-ink-gray-5">{{ c.skip ? fmt(c.skip) : "–" }}</div>
+          <div class="w-20 text-right tabular-nums text-ink-gray-8">{{ fmt(counts.create) }}</div>
+          <div class="w-20 text-right tabular-nums text-ink-gray-5">{{ counts.skip ? fmt(counts.skip) : "–" }}</div>
         </div>
       </div>
       <div class="text-p-sm text-ink-gray-5">{{ run.name }} · planned {{ when(run.planned_on) }}</div>
@@ -68,7 +68,7 @@
         :label="approved ? `Approved by ${run.approved_by} · ${when(run.approved_on)}` : 'Approve plan'"
         :model-value="approved"
         :disabled="approved || blocked || !!S.busy"
-        @update:model-value="(v) => v && actions.approve()"
+        @update:model-value="(checked) => checked && actions.approve()"
       />
       <div class="flex flex-wrap gap-2">
         <Button variant="outline" label="Plan again" :disabled="!!S.busy" @click="actions.plan" />
@@ -109,7 +109,7 @@ const checks = computed(() => [
   },
   {
     label: "Left out",
-    value: `${fmt(leftOut.value.reduce((a, [, n]) => a + n, 0))} records`,
+    value: `${fmt(leftOut.value.reduce((total, [, count]) => total + count, 0))} records`,
     badge: "Listed",
     theme: "gray",
   },

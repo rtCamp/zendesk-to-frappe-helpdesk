@@ -1,15 +1,15 @@
 """The client's tables and columns, under the names the migrator reads.
 
 The migrator's queries use Zendesk's own names: the tables Airbyte's Zendesk connector writes and
-Zendesk's API field names. An export with other names is mapped in the profile's `source`:
+Zendesk's API field names. An export with other names is mapped in the profile's `source` section.
 
     source:
       tables: {tickets: zd_tickets}          # entity -> the client's table; "" when the export has none
       columns: {tickets: {subject: title}}   # entity -> {Zendesk field: the client's column, or null}
 
 On each connection, every entity whose table or columns differ gets a temporary view under the
-standard name, which the session finds before any table of that name. So the steps' queries stay as
-they are, and an export that already uses the standard names gets no view at all. A field the table
+standard name, which the session finds before any table of that name. The steps' queries therefore stay
+as they are, and an export that already uses the standard names gets no view at all. A field the table
 lacks reads as NULL, and an entity with no table reads as empty.
 """
 
@@ -29,10 +29,10 @@ SOURCE_ERRORS = (psycopg2.Error, duckdb.Error, StagingError)
 
 @dataclass(frozen=True)
 class Entity:
-    table: str  # the standard table name
-    fields: dict  # Zendesk field -> Postgres type, for every field a step reads
-    required: tuple = ()  # fields the migration cannot do without
-    needed: bool = False  # the migration cannot run without the table
+    table: str  # The standard table name.
+    fields: dict  # Zendesk field -> Postgres type, for every field a step reads.
+    required: tuple = ()  # Fields the migration cannot do without.
+    needed: bool = False  # Whether the migration cannot run without the table.
 
 
 ENTITIES = {
@@ -109,7 +109,7 @@ ENTITIES = {
             "updated_at": "timestamptz",
             "url": "text",
         },
-        required=("id", "email", "role", "updated_at"),  # a user without an email is left out
+        required=("id", "email", "role", "updated_at"),  # A user without an email is left out.
         needed=True,
     ),
     "groups": Entity(
@@ -163,6 +163,23 @@ ENTITIES = {
         },
         required=("id", "type"),
         needed=True,
+    ),
+    # User field definitions. A pull reads them first, so the mapping can offer every user field before any
+    # user is pulled. The values are in each user's own user_fields.
+    "user_field_definitions": Entity(
+        "zendesk_user_fields",
+        {
+            "id": "bigint",
+            "key": "text",
+            "type": "text",
+            "title": "text",
+            "active": "boolean",
+            "position": "bigint",
+            "custom_field_options": "jsonb",
+            "created_at": "timestamptz",
+            "updated_at": "timestamptz",
+        },
+        required=("key",),
     ),
     "tags": Entity("zendesk_tags", {"name": "text", "count": "bigint"}, required=("name",)),
     "views": Entity(
@@ -308,18 +325,20 @@ STANDARD_TABLES = {key: entity.table for key, entity in ENTITIES.items()}
 
 
 def table_of(entity: str, mapping: dict) -> str:
-    """The client's table for *entity*: the mapped one, else the standard name."""
+    """Return the client's table for *entity*: the mapped one, else the standard name."""
     return (mapping.get("tables") or {}).get(entity, ENTITIES[entity].table)
 
 
 def column_of(entity: str, field: str, mapping: dict) -> str | None:
-    """The client's column for *field*: the mapped one (None when mapped to nothing), else the field."""
+    """Return the client's column for *field*: the mapped one, else the field itself.
+
+    A field mapped to nothing returns None."""
     columns = (mapping.get("columns") or {}).get(entity) or {}
     return columns[field] if field in columns else field
 
 
 def table_columns(cur, table: str) -> list[str]:
-    """The columns of *table* as this session sees it, in order; [] when there is no such table."""
+    """Return the columns of *table* as this session sees it, in order, or [] when there is no such table."""
     if duck.is_duck(cur):
         return duck.table_columns(cur, table)
     cur.execute(
@@ -327,40 +346,46 @@ def table_columns(cur, table: str) -> list[str]:
         "ORDER BY attnum",
         [sql.Identifier(table).as_string(cur)],
     )
-    return [r[0] for r in cur.fetchall()]
+    return [row[0] for row in cur.fetchall()]
 
 
 def view_query(entity: str, mapping: dict, present: list[str], source=None, staged=False) -> sql.Composed | None:
-    """The view that shows the client's table under *entity*'s standard name, or None when the client's
-    table already is it. *present* is the client's table's columns; *source* names that table in the
-    view's query, when its bare name would not do; *staged* says it is in a DuckDB file ([staging])."""
+    """Return the view that shows the client's table under *entity*'s standard name.
+
+    Returns None when the client's table already is that table. *present* is the client's table's columns.
+    *source* names that table in the view's query when its bare name would not do. *staged* says the table
+    is in a DuckDB file ([staging])."""
     spec = ENTITIES[entity]
     table = table_of(entity, mapping)
-    renamed = {f: column_of(entity, f, mapping) for f in spec.fields if column_of(entity, f, mapping) != f}
+    renamed = {
+        field: column_of(entity, field, mapping) for field in spec.fields if column_of(entity, field, mapping) != field
+    }
     if table == spec.table and not renamed and set(spec.fields) <= set(present):
         return None
-    if not present:  # no table, or none by that name: the entity reads as empty
+    if not present:  # Without a table of that name, the entity reads as empty.
         nothing = sql.SQL(", ").join(
-            sql.SQL("NULL::{} AS {}").format(sql.SQL(t), sql.Identifier(f))
-            for f, t in {**spec.fields, "ctid": "tid"}.items()
+            sql.SQL("NULL::{} AS {}").format(sql.SQL(kind), sql.Identifier(field))
+            for field, kind in {**spec.fields, "ctid": "tid"}.items()
         )
         return sql.SQL("CREATE TEMP VIEW {} AS SELECT {} WHERE false").format(sql.Identifier(spec.table), nothing)
-    # The client's columns pass through unless a field takes their name; mapped fields come from their
-    # column, and fields the table lacks read as NULL of their type. The row's ctid passes through too:
-    # steps order duplicate rows by it, and a view has none of its own.
-    taken = set(renamed) | {f for f in spec.fields if f not in present}
-    kept = [sql.Identifier(c) for c in present if c not in taken]
-    if "ctid" not in present:  # a pulled file's tables carry it as a column; other DuckDB tables have rowid
+    # The client's columns pass through unless a field takes their name. Mapped fields come from their
+    # column, and fields the table lacks read as NULL of their type. The row's ctid passes through too,
+    # because steps order duplicate rows by it and a view has none of its own.
+    taken = set(renamed) | {field for field in spec.fields if field not in present}
+    kept = [sql.Identifier(column) for column in present if column not in taken]
+    if "ctid" not in present:
+        # PostgreSQL has ctid as a system column. A pulled file's tables carry it as a regular column, and
+        # other DuckDB tables have rowid instead.
         kept.append(sql.SQL("rowid AS ctid") if staged else sql.Identifier("ctid"))
     added = [
-        sql.SQL("{} AS {}").format(sql.Identifier(col), sql.Identifier(f))
-        if col
-        else sql.SQL("NULL::{} AS {}").format(sql.SQL(spec.fields[f]), sql.Identifier(f))
-        for f, col in renamed.items()
+        sql.SQL("{} AS {}").format(sql.Identifier(column), sql.Identifier(field))
+        if column
+        else sql.SQL("NULL::{} AS {}").format(sql.SQL(spec.fields[field]), sql.Identifier(field))
+        for field, column in renamed.items()
     ] + [
-        sql.SQL("NULL::{} AS {}").format(sql.SQL(t), sql.Identifier(f))
-        for f, t in spec.fields.items()
-        if f not in present and f not in renamed
+        sql.SQL("NULL::{} AS {}").format(sql.SQL(kind), sql.Identifier(field))
+        for field, kind in spec.fields.items()
+        if field not in present and field not in renamed
     ]
     return sql.SQL("CREATE TEMP VIEW {} AS SELECT {} FROM {}").format(
         sql.Identifier(spec.table), sql.SQL(", ").join(kept + added), source or sql.Identifier(table)
@@ -368,10 +393,12 @@ def view_query(entity: str, mapping: dict, present: list[str], source=None, stag
 
 
 def connect(readonly: bool = True, adapted: bool = True):
-    """A connection to the export: the pulled file a pull from Zendesk sealed when the config names one
-    ([staging] file), else PostgreSQL from [postgres], in its `schema` when one is set. *adapted* adds the
-    views for the active profile's `source`; *readonly* makes a PostgreSQL session read only and
-    autocommitting (the steps' connections stay transactional). A pulled file is always read only."""
+    """Open a connection to the export.
+
+    The export is the sealed pulled file when the config names one ([staging] file), else PostgreSQL from
+    [postgres], in its `schema` when one is set. *adapted* adds the views for the active profile's `source`.
+    *readonly* makes a PostgreSQL session read only and autocommitting, while the steps' connections stay
+    transactional. A pulled file is always read only."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import active_profile
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import read_config
 
@@ -382,7 +409,7 @@ def connect(readonly: bool = True, adapted: bool = True):
         conn = connect_postgres(config.get("postgres") or {})
     if adapted:
         adapt(conn, active_profile().source)
-        conn.commit()  # temporary views outlive the transaction, for the whole session
+        conn.commit()  # Temporary views last for the whole session, beyond this transaction.
     if readonly:
         conn.set_session(readonly=True, autocommit=True)
     return conn
@@ -400,8 +427,6 @@ def connect_staged(name: str | None):
 
 
 def connect_postgres(pg: dict):
-    import psycopg2
-
     return psycopg2.connect(
         host=pg.get("host"),
         port=pg.get("port", 5432),
@@ -414,7 +439,7 @@ def connect_postgres(pg: dict):
 
 
 def adapt(conn, mapping: dict) -> int:
-    """Create this session's views for *mapping* (the profile's `source`); returns how many."""
+    """Create this session's views for *mapping*, the profile's `source`, and return how many were made."""
     made = 0
     staged = duck.is_duck(conn)
     with conn.cursor() as cur:

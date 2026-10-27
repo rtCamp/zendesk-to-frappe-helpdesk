@@ -30,7 +30,6 @@ EXTENSIONS = {
     "text/plain": ".txt",
     "text/csv": ".csv",
 }
-# Download URL of the frappe_azure_blob_storage app, for files uploaded under "<attachment id>/<file name>".
 SECTION_ORDER = (
     "name",
     "zendesk",
@@ -114,8 +113,8 @@ def suggest_hosts(inv: dict, out: Suggestions):
 
 def suggest_statuses(inv: dict, out: Suggestions):
     custom = {}
-    for f in inv["ticket_fields"]:
-        for status in f["custom_statuses"]:
+    for ticket_field in inv["ticket_fields"]:
+        for status in ticket_field["custom_statuses"]:
             if status["category"] in STATUS_CATEGORIES:
                 custom[status["id"]] = status["category"]
     if custom:
@@ -130,38 +129,46 @@ def suggest_statuses(inv: dict, out: Suggestions):
 
 
 def suggest_category_fields(inv: dict, out: Suggestions):
-    """A drop-down titled "<value> Subcategory" refines the category field that has <value> as an option."""
+    """Suggest the category field: the drop-down whose values other drop-downs refine.
+
+    A drop-down titled "<value> Subcategory" refines the category field that has <value> as an option."""
     usage = inv.get("field_usage") or {}
     rule_fields = inv["rules"]["condition_fields"]
-    dropdowns = [f for f in inv["ticket_fields"] if f["type"] in DROPDOWN_TYPES and not f["key"] and f["active"]]
+    dropdowns = [
+        dropdown
+        for dropdown in inv["ticket_fields"]
+        if dropdown["type"] in DROPDOWN_TYPES and not dropdown["key"] and dropdown["active"]
+    ]
     subcategories = {}
-    for f in dropdowns:
-        match = SUBCATEGORY_TITLE.match(f["title"] or "")
+    for dropdown in dropdowns:
+        match = SUBCATEGORY_TITLE.match(dropdown["title"] or "")
         if match:
-            subcategories[f["id"]] = normalise(match.group("parent"))
+            subcategories[dropdown["id"]] = normalise(match.group("parent"))
     if not subcategories:
         if dropdowns:
             out.ask(
                 ("ticket_fields", "category"),
                 "Which drop-down field, if any, holds the ticket's type (its values become HD Ticket Types)?",
-                details={f["id"]: f["title"] for f in dropdowns},
+                details={dropdown["id"]: dropdown["title"] for dropdown in dropdowns},
             )
         return
     candidates = []
-    for f in dropdowns:
-        if f["id"] in subcategories:
+    for dropdown in dropdowns:
+        if dropdown["id"] in subcategories:
             continue
-        options = {normalise(o) for o in f["options"]}
+        options = {normalise(option) for option in dropdown["options"]}
         parents = sum(1 for value in subcategories.values() if value in options)
         if parents:
-            used = (usage.get(f["id"]) or {}).get("tickets", 0) + rule_fields.get(f"custom_fields_{f['id']}", 0)
-            candidates.append((parents, used, f))
-    candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+            used = (usage.get(dropdown["id"]) or {}).get("tickets", 0) + rule_fields.get(
+                f"custom_fields_{dropdown['id']}", 0
+            )
+            candidates.append((parents, used, dropdown))
+    candidates.sort(key=lambda candidate: (candidate[0], candidate[1]), reverse=True)
     if not candidates or (len(candidates) > 1 and candidates[0][:2] == candidates[1][:2]):
         out.ask(
             ("ticket_fields", "category"),
             "Which drop-down field holds the ticket's type? Several fields could be the parent of the subcategory fields.",
-            details={c[2]["id"]: c[2]["title"] for c in candidates},
+            details={candidate[2]["id"]: candidate[2]["title"] for candidate in candidates},
         )
         return
     category = candidates[0][2]
@@ -172,13 +179,15 @@ def suggest_category_fields(inv: dict, out: Suggestions):
 
 
 def suggest_ticket_fields(inv: dict, out: Suggestions):
-    """Every other field tickets use: where it goes is asked, never guessed."""
+    """Ask where each other field that tickets use should go. The target is never guessed."""
     usage = inv.get("field_usage") or {}
     category = (out.profile.get("ticket_fields") or {}).get("category")
     used = {
-        f["id"]: f["title"]
-        for f in inv["ticket_fields"]
-        if custom_fields.is_custom(f) and f["id"] != category and (usage.get(f["id"]) or {}).get("tickets")
+        ticket_field["id"]: ticket_field["title"]
+        for ticket_field in inv["ticket_fields"]
+        if custom_fields.is_custom(ticket_field)
+        and ticket_field["id"] != category
+        and (usage.get(ticket_field["id"]) or {}).get("tickets")
     }
     if used:
         out.ask(
@@ -190,14 +199,16 @@ def suggest_ticket_fields(inv: dict, out: Suggestions):
 
 
 def suggest_view_columns(inv: dict, out: Suggestions):
-    fields = {f["id"]: f for f in inv["ticket_fields"]}
-    columns = {fid: fields[fid]["title"] for fid in inv["rules"]["view_columns"] if fid in fields}
+    fields = {ticket_field["id"]: ticket_field for ticket_field in inv["ticket_fields"]}
+    columns = {field_id: fields[field_id]["title"] for field_id in inv["rules"]["view_columns"] if field_id in fields}
     if not columns:
         return
     category = out.profile.get("ticket_fields", {}).get("category")
     category_options = set(fields[category]["options"]) if category in fields else None
     suggestion = {
-        fid: "ticket_type" for fid in columns if category_options and set(fields[fid]["options"]) == category_options
+        field_id: "ticket_type"
+        for field_id in columns
+        if category_options and set(fields[field_id]["options"]) == category_options
     }
     out.ask(
         ("views", "custom_columns"),
@@ -208,7 +219,7 @@ def suggest_view_columns(inv: dict, out: Suggestions):
 
 
 def suggest_requester_fields(inv: dict, site: dict, out: Suggestions):
-    """User fields matched to HD Customer columns by name; rule conditions on the others are left out."""
+    """Match user fields to HD Customer columns by name. Rule conditions on unmatched fields are skipped."""
     referenced = {
         name.removeprefix("requester.custom_fields.")
         for name in inv["rules"]["condition_fields"]
@@ -217,7 +228,7 @@ def suggest_requester_fields(inv: dict, site: dict, out: Suggestions):
     keys = sorted(set(inv["users"]["user_fields"]) | referenced)
     matched, unmatched = {}, []
     for key in keys:
-        columns = [c for c in site["customer_columns"] if c == key or c.endswith(f"_{key}")]
+        columns = [column for column in site["customer_columns"] if column == key or column.endswith(f"_{key}")]
         if len(columns) == 1:
             matched[key] = columns[0]
         else:
@@ -241,7 +252,7 @@ def suggest_placeholders(inv: dict, out: Suggestions):
 
     known = set(PLACEHOLDERS)
     used = {**inv["rules"]["placeholders"].get("automations", {}), **inv["rules"]["placeholders"].get("triggers", {})}
-    unknown = sorted(p for p in used if p not in known)
+    unknown = sorted(placeholder for placeholder in used if placeholder not in known)
     if unknown:
         out.ask(
             ("rules", "placeholders"),
@@ -254,10 +265,13 @@ def suggest_placeholders(inv: dict, out: Suggestions):
 def suggest_intents(inv: dict, out: Suggestions):
     usage = inv.get("field_usage") or {}
     intents = []
-    for f in inv["ticket_fields"]:
-        if f["key"] == "ml_triage_intent":
-            used = (usage.get(f["id"]) or {}).get("values", {})
-            intents = [*f["options"], *sorted(v for v in used if v not in f["options"])]
+    for ticket_field in inv["ticket_fields"]:
+        if ticket_field["key"] == "ml_triage_intent":
+            used = (usage.get(ticket_field["id"]) or {}).get("values", {})
+            intents = [
+                *ticket_field["options"],
+                *sorted(value for value in used if value not in ticket_field["options"]),
+            ]
     if intents:
         out.set(("ai", "intents"), intents)
     out.ask(
@@ -266,7 +280,7 @@ def suggest_intents(inv: dict, out: Suggestions):
     )
 
 
-def suggest_attachments(inv: dict, site: dict, out: Suggestions):
+def suggest_attachments(inv: dict, out: Suggestions):
     names, unknown = {}, []
     for attachment in inv["attachments"]["without_extension"]:
         content_type = (attachment["content_type"] or "").split(";")[0].strip().lower()
@@ -298,7 +312,7 @@ def build_suggestions(inventory: dict, site: dict, name: str) -> Suggestions:
     suggest_requester_fields(inventory, site, out)
     suggest_placeholders(inventory, out)
     suggest_intents(inventory, out)
-    suggest_attachments(inventory, site, out)
+    suggest_attachments(inventory, out)
     return out
 
 
@@ -308,7 +322,7 @@ def build_suggestions(inventory: dict, site: dict, name: str) -> Suggestions:
 
 
 def apply_answers(out: Suggestions, answers: dict) -> list[Question]:
-    """Set each answered question's value; return the questions still open."""
+    """Set each answered question's value, and return the questions still open."""
     open_questions = []
     for question in out.questions:
         if question.key in answers:
@@ -343,7 +357,7 @@ def render(out: Suggestions, open_questions: list[Question]) -> str:
 
 
 def write_profile(found: Suggestions, answers: dict, policies: dict | None, path: str) -> list:
-    """Answer the questions, set the policies, write the profile and check it; return the open questions."""
+    """Answer the questions, set the policies, write the profile and check it. Returns the open questions."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import load_profile
 
     open_questions = apply_answers(found, answers)
@@ -351,5 +365,5 @@ def write_profile(found: Suggestions, answers: dict, policies: dict | None, path
         found.set(tuple(key.split(".")), value)
     with open(path, "w") as f:  # nosemgrep
         f.write(render(found, open_questions))
-    load_profile(path)  # checks it against the schema
+    load_profile(path)  # Raises ProfileError when the file does not match the schema.
     return open_questions

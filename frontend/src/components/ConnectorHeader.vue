@@ -8,7 +8,7 @@
       <span class="font-medium text-ink-gray-9">{{ STEPS[S.step] }}</span>
     </div>
     <div class="flex flex-wrap items-center gap-2">
-      <Badge :theme="connected ? 'green' : 'gray'" :label="source" />
+      <Badge :theme="connected() ? 'green' : 'gray'" :label="source" />
       <span class="lucide-arrow-right size-4 text-ink-gray-4" />
       <Badge theme="green" :label="S.server.site.name" />
     </div>
@@ -18,13 +18,12 @@
 <script setup>
 import { Badge } from "frappe-ui";
 import { computed } from "vue";
-import { S, STEPS, fromZendesk, pulled } from "../connector";
+import { S, STEPS, connected, fromZendesk } from "../connector";
 
-const connected = computed(() => (fromZendesk.value ? pulled.value : !!S.test?.ok || S.server.tables.length > 0));
-// The saved source: the account a pull reads, or the PostgreSQL export.
+// The saved source, which is the account a pull reads or the PostgreSQL export.
 const source = computed(() => {
-  const s = S.server.settings;
-  if (fromZendesk.value) return s.zendesk_url || "Zendesk account";
-  return s.host ? `${s.username || ""}@${s.host}:${s.port || ""}` : "Not connected";
+  const settings = S.server.settings;
+  if (fromZendesk.value) return settings.zendesk_url || "Zendesk account";
+  return settings.host ? `${settings.username || ""}@${settings.host}:${settings.port || ""}` : "Not connected";
 });
 </script>

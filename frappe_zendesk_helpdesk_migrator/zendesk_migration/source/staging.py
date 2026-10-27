@@ -3,12 +3,16 @@ migrations read.
 
 A pull appends each page of records to the pull file as one bulk insert, with a running `_seq` per table.
 The pull file records the account it holds and an id (identify()), so a cursor saved with one file is never
-used with another. Sealing writes a pulled file from it: every table sorted by the column the steps look rows
-up by (ticket_id, else id), `_seq` kept as `ctid`, the order the steps break ties by, and with `dedupe` only
-the latest copy of each record (by id, by name for tags, else by all its values; the newest updated_at, then
-the last pulled). Nothing here deletes a file on its own; files go only when someone deletes them (delete()).
+used with another.
 
-DuckDB takes up to 80% of the machine's memory unless told otherwise; here a writer and a seal each get a
+Sealing writes a pulled file from the pull file. Every table is sorted by the column the steps look rows up
+by (ticket_id, else id). `_seq` is kept as `ctid`, the order the steps break ties by. With `dedupe`, only the
+latest copy of each record is kept. A record is identified by its id, by its name for tags, else by all its
+values. The latest copy has the newest updated_at, then the highest `_seq`.
+
+Nothing here deletes a file on its own. Files go only when someone deletes them (delete()).
+
+DuckDB takes up to 80% of the machine's memory unless told otherwise. Here a writer and a seal each get a
 share (SETTINGS), and spill to a folder beside their file.
 
 The tables keep the names and columns of Airbyte's Zendesk export, so the source adapter reads a pulled
@@ -30,8 +34,8 @@ import frappe
 FOLDER = "zendesk_migration"
 PULL_FILE = "pull.duckdb"
 
-# Each connection's share of the bench. The checkpoint threshold keeps a writer from stopping to checkpoint
-# every few pages (measured: 2.6 times the pages per second, and half the file).
+# Each connection's share of the machine. The checkpoint threshold keeps a writer from stopping to checkpoint
+# every few pages. Measured, that gives 2.6 times the pages per second and half the file size.
 SETTINGS = {
     "writer": {"memory_limit": "1GB", "threads": 2, "checkpoint_threshold": "1GB"},
     "seal": {"memory_limit": "2GB", "threads": 2},
@@ -66,14 +70,14 @@ def folder() -> str:
 
 
 def path_of(name: str) -> str:
-    """A file by its name in the folder; an absolute path is taken as it is."""
+    """Return the path of a file by its name in the folder. An absolute path is returned as it is."""
     return name if os.path.isabs(name) else os.path.join(folder(), name)
 
 
 def open_file(path: str, kind: str) -> duckdb.DuckDBPyConnection:
-    """A connection that writes *path*, within its share of memory and threads, spilling beside it."""
+    """Open a connection that writes *path* within its share of memory and threads, spilling beside it."""
     config = {**SETTINGS[kind], "temp_directory": f"{path}.tmp"}
-    db = duckdb.connect(path, config={k: str(v) for k, v in config.items()})
+    db = duckdb.connect(path, config={key: str(value) for key, value in config.items()})
     db.execute("SET TimeZone = 'UTC'")
     return db
 
@@ -87,7 +91,7 @@ def quote(name: str) -> str:
 
 
 def plain(value):
-    """A value as JSON can carry it to read_json."""
+    """Convert a value to one JSON can carry to read_json."""
     if isinstance(value, datetime.datetime | datetime.date):
         return value.isoformat()
     if isinstance(value, decimal.Decimal):
@@ -101,8 +105,9 @@ class Writer:
     def __init__(self, path: str):
         self.path = path
         self.db = open_file(path, "writer")
-        for stale in glob.glob(f"{glob.escape(path)}.page-*.ndjson"):  # left by a writer that was killed
-            with contextlib.suppress(OSError):  # harmless if it cannot go
+        # Page files left by a writer that was killed. One that cannot be removed does no harm.
+        for stale in glob.glob(f"{glob.escape(path)}.page-*.ndjson"):
+            with contextlib.suppress(OSError):
                 os.remove(stale)
         self.page_file = f"{path}.page-{os.getpid()}.ndjson"
 
@@ -119,8 +124,9 @@ class Writer:
         return False
 
     def identify(self, account: str) -> str:
-        """The pull file's id, given to it on first use for *account*; raises StagingError when it holds
-        another account."""
+        """Return the pull file's id, given to it on first use for *account*.
+
+        Raises StagingError when the file holds another account."""
         self.db.execute("CREATE TABLE IF NOT EXISTS _pull (account VARCHAR, id VARCHAR)")
         row = self.db.execute("SELECT account, id FROM _pull").fetchone()
         if not row:
@@ -135,8 +141,8 @@ class Writer:
 
     def columns(self, table: str) -> list[str]:
         return [
-            r[0]
-            for r in self.db.execute(
+            row[0]
+            for row in self.db.execute(
                 "SELECT column_name FROM duckdb_columns() WHERE table_name = ? ORDER BY column_index", [table]
             ).fetchall()
         ]
@@ -145,7 +151,7 @@ class Writer:
         """Create *table* with *columns* (name -> DuckDB type), or add the columns it lacks."""
         present = self.columns(table)
         if not present:
-            spec = ", ".join(f"{quote(c)} {t}" for c, t in {"_seq": "BIGINT", **columns}.items())
+            spec = ", ".join(f"{quote(column)} {kind}" for column, kind in {"_seq": "BIGINT", **columns}.items())
             self.db.execute(f"CREATE TABLE {quote(table)} ({spec})")
             return
         for column, kind in columns.items():
@@ -153,7 +159,7 @@ class Writer:
                 self.db.execute(f"ALTER TABLE {quote(table)} ADD COLUMN {quote(column)} {kind}")
 
     def clear(self, table: str):
-        """Empty *table*: a stream read whole on every pull starts again."""
+        """Empty *table*, so a stream read whole on every pull starts again."""
         if self.columns(table):
             self.db.execute(f"DELETE FROM {quote(table)}")
 
@@ -163,11 +169,11 @@ class Writer:
             return
         self.ensure(table, columns)
         start = self.db.execute(f"SELECT coalesce(max(_seq), 0) FROM {quote(table)}").fetchone()[0]
-        with open(self.page_file, "w") as f:
+        with open(self.page_file, "w") as page:
             for seq, row in enumerate(rows, start + 1):
-                record = {"_seq": seq, **{c: row.get(c) for c in columns}}
-                f.write(json.dumps(record, default=plain) + "\n")
-        spec = ", ".join(f"{quote(c)}: '{t}'" for c, t in {"_seq": "BIGINT", **columns}.items())
+                record = {"_seq": seq, **{column: row.get(column) for column in columns}}
+                page.write(json.dumps(record, default=plain) + "\n")
+        spec = ", ".join(f"{quote(column)}: '{kind}'" for column, kind in {"_seq": "BIGINT", **columns}.items())
         self.db.execute(
             f"INSERT INTO {quote(table)} BY NAME SELECT * FROM read_json(?, format = 'newline_delimited', "
             f"columns = {{{spec}}})",
@@ -176,15 +182,17 @@ class Writer:
 
 
 def sort_keys(columns: list[str]) -> list[str]:
-    """What the steps look rows up by: ticket_id for a ticket's records, else id; then pull order."""
-    keys = [c for c in ("ticket_id", "id") if c in columns]
+    """Return the columns the steps look rows up by: ticket_id for a ticket's records, else id, then pull order."""
+    keys = [column for column in ("ticket_id", "id") if column in columns]
     return [*keys, "_seq"]
 
 
 def seal(source: str, target: str, dedupe: bool = True) -> dict[str, int]:
-    """Write *target* from the pull file *source*: each table sorted, `_seq` as `ctid`, and with *dedupe*
-    only the latest copy of each record. Writes beside *target* first, so a seal cut short leaves no
-    half-written file under its name. Returns each table's row count."""
+    """Write *target* from the pull file *source* and return each table's row count.
+
+    Each table is sorted, `_seq` becomes `ctid`, and with *dedupe* only the latest copy of each record is
+    kept. The file is written beside *target* first, so a seal cut short leaves no half-written file under
+    its name."""
     partial = f"{target}.part"
     remove(partial)
     counts = {}
@@ -197,21 +205,25 @@ def seal(source: str, target: str, dedupe: bool = True) -> dict[str, int]:
         ).fetchall()
         for (table,) in tables:
             columns = [
-                r[0]
-                for r in db.execute(
+                row[0]
+                for row in db.execute(
                     "SELECT column_name FROM duckdb_columns() WHERE database_name = 'pulled' AND table_name = ?",
                     [table],
                 ).fetchall()
             ]
             query = f"SELECT * EXCLUDE (_seq), _seq AS ctid FROM pulled.main.{quote(table)}"
             if dedupe:
-                # A record is its id, else its name (tags), else all it holds (email notifications); the
-                # latest copy is the one the steps would choose: by updated_at, then pull order.
-                key = next(([k] for k in ("id", "name") if k in columns), [c for c in columns if c != "_seq"])
+                # A record is identified by its id, else its name (tags), else all its values (email
+                # notifications). The latest copy is the one the steps would choose, by updated_at, then pull
+                # order.
+                key = next(
+                    ([column] for column in ("id", "name") if column in columns),
+                    [column for column in columns if column != "_seq"],
+                )
                 latest = "updated_at DESC NULLS LAST, _seq DESC" if "updated_at" in columns else "_seq DESC"
-                partition = ", ".join(quote(k) for k in key)
+                partition = ", ".join(quote(column) for column in key)
                 query += f" QUALIFY row_number() OVER (PARTITION BY {partition} ORDER BY {latest}) = 1"
-            order = ", ".join(quote(k) for k in sort_keys(columns))
+            order = ", ".join(quote(column) for column in sort_keys(columns))
             db.execute(f"CREATE TABLE {quote(table)} AS {query} ORDER BY {order}")
             counts[table] = db.execute(f"SELECT count(*) FROM {quote(table)}").fetchone()[0]
     finally:
@@ -222,8 +234,9 @@ def seal(source: str, target: str, dedupe: bool = True) -> dict[str, int]:
 
 
 def delete(name: str) -> bool:
-    """Delete one file in the folder, with DuckDB's log and spill folder beside it; False when it was
-    already gone."""
+    """Delete one file in the folder, with DuckDB's log and spill folder beside it.
+
+    Returns False when the file was already gone."""
     path = path_of(name)
     if os.path.dirname(path) != folder():
         raise StagingError(f"{name} is not a file in {folder()}")
@@ -233,8 +246,9 @@ def delete(name: str) -> bool:
 
 
 def remove(path: str):
-    """Remove a DuckDB file of this module's own, with its log, spill folder and page files (a killed
-    writer leaves its own), wherever they exist."""
+    """Remove one of this module's DuckDB files with its log, spill folder and page files, where they exist.
+
+    Page files include those a killed writer left behind."""
     for leftover in (path, f"{path}.wal", *glob.glob(f"{glob.escape(path)}.page-*.ndjson")):
         if os.path.exists(leftover):
             os.remove(leftover)
@@ -251,9 +265,22 @@ def size_of(name: str) -> int:
     return os.path.getsize(path) if os.path.exists(path) else 0
 
 
+def has_table(name: str, table: str) -> bool:
+    """Return whether the file *name* holds *table*. A fields pull's file has no tickets table, for example."""
+    path = path_of(name)
+    if not os.path.exists(path):
+        return False
+    with contextlib.closing(duckdb.connect(path, read_only=True)) as db:
+        return bool(
+            db.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = ?", [table]).fetchone()[0]
+        )
+
+
 def copy_from_postgres(conn, target: str) -> dict[str, int]:
-    """Stage a PostgreSQL export as it is (every table in its schema, duplicates kept) into the sealed
-    file *target*: an export moved off PostgreSQL, and the second backend the tests run on."""
+    """Copy a PostgreSQL export as it is into the sealed file *target*.
+
+    Every table in the export's schema is copied, duplicates included. This moves an export off PostgreSQL,
+    and gives the tests their second backend."""
     pull = f"{target}.pull"
     remove(pull)
     with conn.cursor() as cur:

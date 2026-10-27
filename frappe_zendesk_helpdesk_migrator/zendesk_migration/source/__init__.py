@@ -9,7 +9,6 @@ from .indexes import SourceIndexMigration
 @init_site_context
 def source(ctx):
     """Commands that prepare the Zendesk export."""
-    pass
 
 
 @source.command("index", help="Create the indexes the migration needs on the Postgres export. Run before migrating.")

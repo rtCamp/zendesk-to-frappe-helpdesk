@@ -1,8 +1,9 @@
-"""Runs: a plan becomes a Zendesk Migration Run, is approved, and runs in background jobs that record each
-step on the run as it goes. A run interrupted anywhere resumes (connector/jobs.py): the steps it finished
-are skipped, and the step it was on starts again, the ticket step from its last checkpoint."""
+"""Migration runs.
 
-import time
+A plan becomes a Zendesk Migration Run, is approved, and runs in background jobs that record each step on the run
+as they go. A run interrupted anywhere resumes (connector/jobs.py). The steps it finished are skipped, and the step
+it was on starts again. The ticket step starts again from its last checkpoint.
+"""
 
 import frappe
 from frappe import _
@@ -17,7 +18,7 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import SO
 
 RUN = jobs.RUN
 SAMPLE_TICKET_SUBJECT = "Welcome to Helpdesk"
-# The steps of a plan: what each reads and the doctype whose count measures what it wrote.
+# Plan step -> (the tables it reads, the doctype whose count measures what it wrote).
 STEPS = {
     "fields": ("ticket_fields, users", "Custom Field"),
     "tag": ("tags", "Tag"),
@@ -34,8 +35,8 @@ STEPS = {
 
 
 def latest(run_type: str = "Migration"):
-    name = frappe.get_all(RUN, {"run_type": run_type}, pluck="name", order_by="creation desc", limit=1)
-    return frappe.get_doc(RUN, name[0]) if name else None
+    names = frappe.get_all(RUN, {"run_type": run_type}, pluck="name", order_by="creation desc", limit=1)
+    return frappe.get_doc(RUN, names[0]) if names else None
 
 
 # ---------------------------------------------------------------------------
@@ -44,19 +45,24 @@ def latest(run_type: str = "Migration"):
 
 
 def make_plan() -> dict:
-    """Plan from the locked mapping: a new run, Planned, holding the plan and the profile it was made with."""
+    """Plan from the locked mapping as a new Planned run that holds the plan and the profile it was made with."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.plan import PlanError, build_plan
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import ProfileError
 
     doc = conf.settings()
     if not doc.mapping_locked:
         raise conf.ConnectorError(_("Lock the mapping first."))
-    # Only the steps whose records this site can hold: the rules' only with helpdesk_extended.
+    if doc.source == conf.ZENDESK:
+        from frappe_zendesk_helpdesk_migrator.connector.pull import data_pulled
+
+        if not data_pulled():
+            raise conf.ConnectorError(_("Pull the account's data first."))
+    # Only the steps whose target doctype exists on this site. The rule steps need helpdesk_extended.
     steps = [step for step, (_source, target) in STEPS.items() if frappe.db.table_exists(target)]
     try:
         profile = mapping.build_profile()
         use_profile(profile)
-        if profile.get("attachments", "file_url"):  # the ticket step links the files: nothing to copy
+        if profile.get("attachments", "file_url"):  # The ticket step links the files, so nothing is copied.
             steps.remove("attachments")
         plan = build_plan({"rules_active": bool(doc.rules_active)}, steps)
     except (PlanError, ProfileError) as e:
@@ -96,9 +102,13 @@ def approve(name: str) -> dict:
 
 
 def sample_tickets(run) -> list[str]:
-    """Helpdesk's own sample tickets among the plan's collisions: the only collisions the page deletes."""
+    """Helpdesk's own sample tickets among the plan's collisions. They are the only collisions the page deletes."""
     pad = (frappe.get_meta("HD Ticket").autoname or "").count("#")
-    ids = {n for i in run.get_plan().get("collisions") or [] for n in (str(i), str(i).zfill(pad))}
+    ids = {
+        name
+        for collision in run.get_plan().get("collisions") or []
+        for name in (str(collision), str(collision).zfill(pad))
+    }
     if not ids:
         return []
     return frappe.get_all("HD Ticket", {"name": ["in", list(ids)], "subject": SAMPLE_TICKET_SUBJECT}, pluck="name")
@@ -109,8 +119,8 @@ def delete_sample_tickets(name: str) -> dict:
 
     for ticket in sample_tickets(frappe.get_doc(RUN, name)):
         frappe.delete_doc("HD Ticket", ticket, force=True, ignore_permissions=True)
-        # Frappe unlinks a deleted ticket's emails in a job after the commit; the plan must count them as
-        # they will be, or the run would find the site changed since the plan.
+        # Frappe unlinks a deleted ticket's emails in a job after the commit. Unlinking them now lets the plan
+        # count them as they will be. Otherwise the run would find the site changed since the plan.
         delete_dynamic_links("HD Ticket", ticket)
     return make_plan()
 
@@ -132,7 +142,7 @@ def start(name: str) -> dict:
     plan = run.get_plan()
     use_profile(run.get_profile())
     try:
-        check_applicable(plan)  # the job would refuse it: say so now
+        check_applicable(plan)  # The job would refuse this plan, so refuse it now.
     except PlanError as e:
         raise conf.ConnectorError(str(e)) from e
     run.status = "Queued"
@@ -156,7 +166,7 @@ def start(name: str) -> dict:
 
 
 def run_job(name: str, attempt: int) -> None:
-    """One attempt of a migration: the steps not finished yet, then the reconciliation."""
+    """One attempt of a migration. It runs the steps not finished yet, then the reconciliation."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.plan import apply
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.reconcile import reconcile
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import ERROR_COUNTER
@@ -174,8 +184,9 @@ def run_job(name: str, attempt: int) -> None:
     def on_step(step: str, event: str):
         row = rows[step]
         if event == "start":
-            lease.check()  # a pause or a newer attempt takes effect between steps
-            # A step an earlier attempt began counts from the site as planned, and its time from its start.
+            lease.check()  # A pause or a newer attempt takes effect between steps.
+            # A step that an earlier attempt began counts its records from the site count in the plan, and its
+            # time from its first start.
             again = row.status in ("Running", "Failed")
             count = (plan["site_counts"].get(row.target) or 0) if again else frappe.db.count(row.target)
             started[step] = (count, ERROR_COUNTER.count)
@@ -208,8 +219,11 @@ def run_job(name: str, attempt: int) -> None:
 
 
 def view(run) -> dict:
-    """The run as the page shows it: a live run's running step with its rows so far, the timeline, how long
-    ago the job last beat, and whether the run is stopped (nothing will restart it) or can be resumed."""
+    """The run as the page shows it.
+
+    This adds the running step's rows so far, the timeline and how long ago the job last updated its heartbeat. It
+    also says whether the run is stopped (nothing will restart it) and whether it can be resumed.
+    """
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.load_state import checkpoints
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.plan import site_count
 
@@ -232,13 +246,13 @@ def view(run) -> dict:
     out["timeline"] = jobs.timeline(run.name)
     out["heartbeat_age"] = time_diff_in_seconds(now_datetime(), run.heartbeat) if run.heartbeat else None
     if run.run_type == "Pull" and run.staging_file and not run.file_deleted_on:
-        out["file_size"] = staging.size_of(run.staging_file)  # read from disk: a file can pass 2 GB
+        out["file_size"] = staging.size_of(run.staging_file)  # Read from disk, because a file can pass 2 GB.
     out["sample_tickets"] = sample_tickets(run) if run.status == "Planned" else []
-    # A running migration step counts what it wrote so far; a reset's steps keep their own counts.
+    # A running migration step shows what it wrote so far. A reset's steps keep their own counts.
     for step in out["steps"] if run.run_type == "Migration" else []:
         if step["status"] == "Running":
             step["ok"] = (
-                sum(c["rows_done"] or 0 for c in checkpoints("tickets|"))
+                sum(checkpoint["rows_done"] or 0 for checkpoint in checkpoints("tickets|"))
                 if step["step"] == "tickets"
                 else max(0, site_count(step["target"]) - (plan["site_counts"].get(step["target"]) or 0))
             )
@@ -281,17 +295,17 @@ def report(name: str) -> str:
         "| Step | Target | Status | OK | Skipped | Failed | Seconds |",
         "|---|---|---|---|---|---|---|",
         *(
-            f"| {s.step} | {s.target} | {s.status} | {s.ok or 0} | {s.skipped or 0} | {s.failed or 0} | {s.seconds or ''} |"
-            for s in run.steps
+            f"| {step.step} | {step.target} | {step.status} | {step.ok or 0} | {step.skipped or 0} | {step.failed or 0} | {step.seconds or ''} |"
+            for step in run.steps
         ),
     ]
-    rec = run.get_reconciliation()
-    if rec:
-        missing = sum((rec.get("missing") or {}).values())
-        differ = len(((rec.get("samples") or {}).get("tickets") or {}).get("mismatches") or [])
+    reconciliation = run.get_reconciliation()
+    if reconciliation:
+        missing = sum((reconciliation.get("missing") or {}).values())
+        differ = len(((reconciliation.get("samples") or {}).get("tickets") or {}).get("mismatches") or [])
         lines += [
             "",
-            f"Reconciliation: {'clean' if rec.get('ok') else 'not clean'}; missing {missing}; sampled tickets differing {differ}.",
+            f"Reconciliation: {'clean' if reconciliation.get('ok') else 'not clean'}; missing {missing}; sampled tickets differing {differ}.",
         ]
     for reason, items in (run.get_plan().get("left_out") or {}).items():
         lines.append(f"- Left out, {reason}: {len(items)}")

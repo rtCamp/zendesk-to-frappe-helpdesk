@@ -5,7 +5,7 @@ from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 from rich.progress import Progress
 
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import name_parts, sanitize_group_name, valid_email
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import name_parts, team_names, valid_email
 
 from ..base import ZendeskMigrationBase
 from ..profile import active_profile
@@ -14,7 +14,10 @@ from .customer_migrate import unmapped_roles
 
 
 def agent_active(user: dict) -> int:
-    """1 for a Zendesk agent who can work: a suspended or deactivated one can neither sign in nor be assigned."""
+    """1 for a Zendesk agent who can work, else 0.
+
+    A suspended or deactivated agent can neither sign in nor be assigned.
+    """
     return 1 if user.get("active", 0) and not user.get("suspended") else 0
 
 
@@ -31,19 +34,18 @@ class AgentMigration(ZendeskMigrationBase):
         self._hash_pool_size = 50000
 
     def get_data(self, start: int | None = None, limit: int | None = None):
-        _start = start if start is not None else self.start
-        _limit = limit if limit is not None else self.limit
-
-        yield from self._get_data_postgres(_start, _limit)
+        yield from self._get_data_postgres(
+            self.start if start is None else start, self.limit if limit is None else limit
+        )
 
     def _get_data_postgres(self, start: int = 0, limit: int | None = 2000):
-        # Latest row per user id: Airbyte append syncs can hold older versions of the same user.
+        # Read the latest row per user id, because Airbyte append syncs can hold older versions of a user.
         # A user is an agent when the role of their latest row is mapped to one.
         select = sql.SQL(
             "SELECT * FROM (SELECT DISTINCT ON (id) * FROM {} ORDER BY id, updated_at DESC NULLS LAST, ctid DESC) agents"
         ).format(sql.Identifier(self.collection_name))
-        agent = sql.SQL(active_profile().role_in(AGENT_KINDS))
-        rows = self._pg_page("agents", select, start, limit, conditions=[agent], cursor_factory=RealDictCursor)
+        is_agent = sql.SQL(active_profile().role_in(AGENT_KINDS))
+        rows = self._pg_page("agents", select, start, limit, conditions=[is_agent], cursor_factory=RealDictCursor)
         self._page_rows = len(rows)
         for user in rows:
             if not valid_email(user.get("email")):
@@ -53,23 +55,23 @@ class AgentMigration(ZendeskMigrationBase):
             yield user
 
     def migrate(self):
-        self.migrate_group()  # Migrate groups first to ensure group mappings are in place for memberships
+        # Teams first, so the memberships can map each group to its team.
+        self.migrate_group()
 
         page_size = self.limit or 1000
         current_start = self.start
-        from psycopg2 import sql as _sql
 
-        with self.postgres_conn.cursor() as _cur:
-            unmapped = unmapped_roles(_cur, self.collection_name, active_profile())
+        with self.postgres_conn.cursor() as cursor:
+            unmapped = unmapped_roles(cursor, self.collection_name, active_profile())
             if unmapped:
                 self._logger.error("%s Nothing was migrated.", unmapped)
                 return
-            _cur.execute(
-                _sql.SQL("SELECT COUNT(*) FROM {} WHERE " + active_profile().role_in(AGENT_KINDS)).format(
-                    _sql.Identifier(self.collection_name)
+            cursor.execute(
+                sql.SQL("SELECT COUNT(*) FROM {} WHERE " + active_profile().role_in(AGENT_KINDS)).format(
+                    sql.Identifier(self.collection_name)
                 )
             )
-            collection_total = _cur.fetchone()[0]
+            collection_total = cursor.fetchone()[0]
         total = max(0, collection_total - self.start)
         if self.dry_run:
             self._logger.info("Performing a dry run. No changes will be made to the database.")
@@ -83,9 +85,7 @@ class AgentMigration(ZendeskMigrationBase):
                 user_batch: list[dict] = []
                 notification_settings_batch: list[dict] = []
                 agent_batch: list[dict] = []
-                data = self.get_data(start=current_start, limit=page_size)
-
-                for doc in data:
+                for doc in self.get_data(start=current_start, limit=page_size):
                     name = doc.get("name", "")[0:140]
                     active = agent_active(doc)
                     frappe_doc = {
@@ -94,16 +94,16 @@ class AgentMigration(ZendeskMigrationBase):
                             for zendesk_field, frappe_field in DIRECT_FIELD_MAP.items()
                         },
                         "enabled": active,
-                        "send_welcome_email": 0,  # Don't send welcome emails during migration
+                        "send_welcome_email": 0,
                         "user_type": "System User",
-                        "creation": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("created_at"))
+                        "creation": convert_utc_to_system_timezone(get_datetime(created))
+                        if (created := doc.get("created_at"))
                         else None,
-                        "last_login": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("last_login_at"))
+                        "last_login": convert_utc_to_system_timezone(get_datetime(last_login))
+                        if (last_login := doc.get("last_login_at"))
                         else None,
-                        "modified": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("updated_at"))
+                        "modified": convert_utc_to_system_timezone(get_datetime(modified))
+                        if (modified := doc.get("updated_at"))
                         else None,
                         "doctype": self.doctype,
                         "modified_by": session.user,
@@ -127,19 +127,18 @@ class AgentMigration(ZendeskMigrationBase):
                         "user": doc.get("email"),
                         "agent_name": doc.get("name"),
                         "is_active": active,
-                        "creation": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("created_at"))
+                        "creation": convert_utc_to_system_timezone(get_datetime(created))
+                        if (created := doc.get("created_at"))
                         else None,
-                        "modified": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("updated_at"))
+                        "modified": convert_utc_to_system_timezone(get_datetime(modified))
+                        if (modified := doc.get("updated_at"))
                         else None,
                         "modified_by": session.user,
                         "owner": session.user,
                     }
 
-                    self.zendesk_user_email_map[doc.get("id")] = doc.get(
-                        "email"
-                    )  # Store Zendesk user ID to email mapping for later use
+                    # Zendesk user id -> email, for the team memberships.
+                    self.zendesk_user_email_map[doc.get("id")] = doc.get("email")
 
                     role = doc.get("role")
                     self.zendesk_users_role_map[frappe_doc.name] = AGENT_ROLES[active_profile().role_map[role]]
@@ -148,7 +147,8 @@ class AgentMigration(ZendeskMigrationBase):
                     notification_settings_batch.append(self._prepare_notification_setting_for_user(frappe_doc.name))
                     agent_batch.append(agent_doc)
 
-                # Pages end on rows fetched, not agents kept: agents without an email are skipped.
+                # Paging counts the rows fetched, not the agents kept, because agents without a valid email are
+                # skipped.
                 if not self._page_rows:
                     break
 
@@ -163,8 +163,7 @@ class AgentMigration(ZendeskMigrationBase):
                 current_start += page_size
                 progress.update(task, advance=len(user_batch))
 
-        self.migrate_user_roles()  # Migrate user roles after users have been created
-        # After migrating users, migrate group memberships to link users to their respective teams
+        self.migrate_user_roles()
         self.migrate_group_membership()
         self.migrate_assignment_rule()
         self._logger.info("Agent migration completed.")
@@ -174,34 +173,33 @@ class AgentMigration(ZendeskMigrationBase):
         doctype = "HD Team"
 
         groups = self._fetch_groups_postgres()
+        teams = team_names((group.get("id"), group.get("name")) for group in groups)
 
         batches = []
         for group in groups:
-            group_name = sanitize_group_name(group.get("name", ""))
+            group_name = teams[str(group.get("id"))]
             if db.exists(doctype, group_name):
                 self._logger.info(f"Group '{group_name}' already exists. Skipping.")
-                self.zendesk_group_map[group.get("id")] = group_name  # Still store mapping for existing groups
+                self.zendesk_group_map[group.get("id")] = group_name  # an existing team still maps its group
                 continue
             doc = {
                 "doctype": doctype,
                 "name": group_name,
                 "team_name": group_name,
                 "ignore_restrictions": group.get("is_public"),
-                "creation": convert_utc_to_system_timezone(get_datetime(_v))
-                if (_v := group.get("created_at"))
+                "creation": convert_utc_to_system_timezone(get_datetime(created))
+                if (created := group.get("created_at"))
                 else None,
-                "modified": convert_utc_to_system_timezone(get_datetime(_v))
-                if (_v := group.get("updated_at"))
+                "modified": convert_utc_to_system_timezone(get_datetime(modified))
+                if (modified := group.get("updated_at"))
                 else None,
             }
-            self.zendesk_group_map[group.get("id")] = group_name  # Store Zendesk group ID to name mapping for later use
+            self.zendesk_group_map[group.get("id")] = group_name
             batches.append(doc)
         self.bulk_insert(batches, doctype=doctype)
         db.commit()  # nosemgrep
 
     def _fetch_groups_postgres(self) -> list[dict]:
-        from psycopg2 import sql
-
         with self.postgres_conn.cursor() as cursor:
             cursor.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(self.group_name)))
             columns = [desc[0] for desc in cursor.description]
@@ -210,9 +208,9 @@ class AgentMigration(ZendeskMigrationBase):
     def migrate_group_membership(self):
         self._logger.info("Migrating HD Team Memberships...")
         doctype = "HD Team Member"
-        # A team member already on the site (a second run, or added by hand) is not added again. Rows take
-        # their names from the doctype's id sequence, as Helpdesk's own inserts do.
-        present = {tuple(r) for r in db.sql("SELECT parent, user FROM `tabHD Team Member`")}  # nosemgrep
+        # A team member already on the site, from a second run or added by hand, is not added again. Rows
+        # take their names from the doctype's id sequence, as Helpdesk's own inserts do.
+        present = {tuple(row) for row in db.sql("SELECT parent, user FROM `tabHD Team Member`")}  # nosemgrep
 
         with Progress() as progress:
             task = progress.add_task("[cyan]Migrating team memberships...", total=len(self.zendesk_user_email_map))
@@ -221,7 +219,11 @@ class AgentMigration(ZendeskMigrationBase):
                 memberships = self._fetch_group_memberships_postgres(int(user_id))
 
                 batches = []
-                frappe_user = db.get_value("User", {"email": email}, "name", cache=True)
+                # The agent's own User is named by the email. Without one, use the site's user with that email.
+                frappe_user = email if db.exists("User", email) else db.get_value("User", {"email": email}, "name")
+                if frappe_user == "Guest":  # an agent with the Guest user's email is never a team member
+                    self._logger.warning(f"Skipping the team memberships of user {user_id}: {email} is Guest's email")
+                    continue
                 for membership in memberships:
                     group_id = membership.get("group_id")
                     frappe_group = self.zendesk_group_map.get(group_id)
@@ -250,8 +252,6 @@ class AgentMigration(ZendeskMigrationBase):
                 progress.advance(task)
 
     def _fetch_group_memberships_postgres(self, user_id: int) -> list[dict]:
-        from psycopg2 import sql
-
         with self.postgres_conn.cursor() as cursor:
             cursor.execute(
                 sql.SQL("SELECT * FROM {} WHERE user_id = %s").format(sql.Identifier(self.group_membership_name)),
@@ -289,8 +289,8 @@ class AgentMigration(ZendeskMigrationBase):
         for team_name in self.zendesk_group_map.values():
             existing_rule = db.get_value("HD Team", team_name, "assignment_rule")
             if existing_rule:
-                # Keep the team's own rule, but put the migrated members in its rotation: bulk-inserted
-                # team members never reach the rule through HD Team's own hooks.
+                # Keep the team's own rule, but add the migrated members to its rotation. Bulk-inserted team
+                # members never reach the rule through HD Team's own hooks.
                 members = db.get_all("HD Team Member", filters={"parent": team_name}, pluck="user")
                 in_rule = set(db.get_all("Assignment Rule User", filters={"parent": existing_rule}, pluck="user"))
                 next_idx = len(in_rule) + 1
@@ -318,7 +318,7 @@ class AgentMigration(ZendeskMigrationBase):
                 )
                 continue
 
-            # The rule's shape (name, condition, days, priority) is the profile's teams.assignment_rule.
+            # The profile's teams.assignment_rule sets the rule's name, condition, days and priority.
             shape = active_profile().assignment_rule(team_name)
             rule_name = append_number_if_name_exists("Assignment Rule", shape["name"])
             users = db.get_all("HD Team Member", filters={"parent": team_name}, pluck="user")
@@ -383,7 +383,7 @@ class AgentMigration(ZendeskMigrationBase):
         self._logger.info("Assignment Rule migration completed.")
 
     def _prepare_notification_setting_for_user(self, user_id):
-        payload = {
+        return {
             "doctype": "Notification Settings",
             "name": user_id,
             "user": user_id,
@@ -395,4 +395,3 @@ class AgentMigration(ZendeskMigrationBase):
             "enable_email_share": 1,
             "enable_email_event_reminders": 1,
         }
-        return payload

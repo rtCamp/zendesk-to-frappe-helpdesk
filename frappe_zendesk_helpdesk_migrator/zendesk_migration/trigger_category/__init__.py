@@ -10,7 +10,6 @@ from .migrate import TriggerCategoryMigration
 @init_site_context
 def trigger_category(ctx):
     """Commands for trigger category migration."""
-    pass
 
 
 @trigger_category.command("run")

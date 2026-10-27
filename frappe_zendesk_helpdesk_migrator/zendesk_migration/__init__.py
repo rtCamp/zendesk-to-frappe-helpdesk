@@ -3,7 +3,7 @@ import frappe
 
 from .automation import automation
 from .macros import macros
-from .profile import ProfileError, active_profile, load_profile, use_profile
+from .profile import ProfileError, active_profile, use_profile
 from .source import source
 from .tag import tag
 from .ticket import ticket
@@ -117,7 +117,7 @@ def init_command(ctx, name, output, inventory_path, answers_path, non_interactiv
 def plan_command(ctx, output, steps, on_collision, unknown_assignee, ticket_file_copies, keep_rules_active):
     from .plan import STEPS, build_plan, summary, write_plan
 
-    chosen = tuple(s.strip() for s in steps.split(",")) if steps else STEPS
+    chosen = tuple(step.strip() for step in steps.split(",")) if steps else STEPS
     unknown = set(chosen) - set(STEPS)
     if unknown:
         raise click.BadParameter(f"unknown step(s) {sorted(unknown)}; steps are {', '.join(STEPS)}")
@@ -126,7 +126,7 @@ def plan_command(ctx, output, steps, on_collision, unknown_assignee, ticket_file
         options["on_collision"] = on_collision
     if unknown_assignee:
         options["unknown_assignee"] = unknown_assignee
-    plan = build_plan(options, tuple(s for s in STEPS if s in chosen))
+    plan = build_plan(options, tuple(step for step in STEPS if step in chosen))
     path = write_plan(plan, output or frappe.get_site_path("zendesk_plan.json"))
     click.echo(summary(plan))
     click.echo(f"Plan written to {path}. Review it, then `zendesk-helpdesk-migrator approve {path}`.")

@@ -2,43 +2,43 @@
   <div class="flex flex-col gap-4">
     <div class="overflow-hidden rounded-lg border border-outline-gray-2">
       <div
-        v-for="o in visible"
-        :key="o.field"
+        v-for="option in visible"
+        :key="option.field"
         class="flex flex-col gap-2 border-t border-outline-gray-1 px-3.5 py-2.5 first:border-t-0 md:flex-row md:items-center md:gap-4"
       >
         <div class="min-w-0 flex-1">
-          <div class="text-base text-ink-gray-8">{{ o.label }}</div>
-          <div v-if="o.hint" class="text-p-sm text-ink-gray-5">{{ o.hint }}</div>
-          <div class="font-mono text-p-xs text-ink-gray-5">{{ o.field }}</div>
+          <div class="text-base text-ink-gray-8">{{ option.label }}</div>
+          <div v-if="option.hint" class="text-p-sm text-ink-gray-5">{{ option.hint }}</div>
+          <div class="font-mono text-p-xs text-ink-gray-5">{{ option.field }}</div>
         </div>
         <div class="w-full md:w-96">
           <Select
-            v-if="o.choices"
-            :options="o.choices.map(([value, label]) => ({ value, label }))"
-            :model-value="values[o.field]"
+            v-if="option.choices"
+            :options="option.choices.map(([value, label]) => ({ value, label }))"
+            :model-value="values[option.field]"
             :disabled="locked"
-            @update:model-value="(v) => (values[o.field] = v)"
+            @update:model-value="(value) => (values[option.field] = value)"
           />
           <Checkbox
-            v-else-if="o.check"
-            :model-value="!!values[o.field]"
+            v-else-if="option.check"
+            :model-value="!!values[option.field]"
             :disabled="locked"
-            @update:model-value="(v) => (values[o.field] = v ? 1 : 0)"
+            @update:model-value="(checked) => (values[option.field] = checked ? 1 : 0)"
           />
           <Textarea
-            v-else-if="o.lines"
+            v-else-if="option.lines"
             :rows="3"
-            :model-value="values[o.field] || ''"
+            :model-value="values[option.field] || ''"
             :disabled="locked"
-            :placeholder="o.placeholder"
-            @update:model-value="(v) => (values[o.field] = v)"
+            :placeholder="option.placeholder"
+            @update:model-value="(value) => (values[option.field] = value)"
           />
           <TextInput
             v-else
-            :model-value="values[o.field] || ''"
+            :model-value="values[option.field] || ''"
             :disabled="locked"
-            :placeholder="o.placeholder"
-            @update:model-value="(v) => (values[o.field] = v)"
+            :placeholder="option.placeholder"
+            @update:model-value="(value) => (values[option.field] = value)"
           />
         </div>
       </div>
@@ -69,6 +69,6 @@ const OPTIONS = [
   { field: "sub_intents", label: "AI sub-intents (key: title, one per line)", lines: true, placeholder: "billing_refund: Refund", extended: true },
 ];
 
-const visible = computed(() => OPTIONS.filter((o) => !o.extended || S.server.site.extended));
-const values = reactive(Object.fromEntries(OPTIONS.map((o) => [o.field, S.settings[o.field]])));
+const visible = computed(() => OPTIONS.filter((option) => !option.extended || S.server.site.extended));
+const values = reactive(Object.fromEntries(OPTIONS.map((option) => [option.field, S.settings[option.field]])));
 </script>

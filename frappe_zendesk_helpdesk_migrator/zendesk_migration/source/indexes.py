@@ -5,8 +5,8 @@ from ..profile import active_profile
 from . import duck
 from .adapter import column_of, table_of
 
-# Entity -> field lists to index. Airbyte creates no indexes, and every ticket batch looks comments,
-# metric events, scores and notifications up by ticket_id; loaders page by id; customers are
+# Entity -> field lists to index. Airbyte creates no indexes. Every ticket batch looks up comments,
+# metric events, scores and notifications by ticket_id. Loaders page by id, and customers are
 # de-duplicated by email.
 SOURCE_INDEXES = {
     "tickets": [("id",)],
@@ -20,15 +20,19 @@ SOURCE_INDEXES = {
 
 
 class SourceIndexMigration(ZendeskMigrationBase):
-    """Creates the Postgres indexes the migration's lookups rely on, on the export's own tables and
-    columns (named in its schema, past this session's views). Safe to run again."""
+    """Create the Postgres indexes the migration's lookups rely on. Safe to run again.
+
+    The indexes go on the export's own tables and columns, named by schema so this session's views do not
+    shadow them."""
 
     def __init__(self, **kwargs):
         kwargs.setdefault("collection_name", "")
         super().__init__("Zendesk Source", **kwargs)
 
     def targets(self) -> list[tuple[str, tuple[str, ...]]]:
-        """(table, columns) to index: the mapped ones, leaving out what the export does not have."""
+        """Return the (table, columns) pairs to index, mapped to the export's names.
+
+        Tables and columns the export does not have are left out."""
         mapping = active_profile().source
         with self.postgres_conn.cursor() as cursor:
             cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
@@ -37,7 +41,7 @@ class SourceIndexMigration(ZendeskMigrationBase):
         for entity, field_sets in SOURCE_INDEXES.items():
             table = table_of(entity, mapping)
             for fields in field_sets:
-                columns = tuple(column_of(entity, f, mapping) for f in fields)
+                columns = tuple(column_of(entity, field, mapping) for field in fields)
                 if table in tables and all(columns):
                     out.append((table, columns))
         return out

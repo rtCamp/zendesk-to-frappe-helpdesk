@@ -10,12 +10,12 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.customer_migrate im
 
 from .utils import StepTestCase, clean_agents, clean_customers, count, delete_in, norm, table_indexes
 
-PRE_EXISTING_TEAM = "Billing"  # a fresh Helpdesk site has this team, with its own assignment rule
+PRE_EXISTING_TEAM = "Billing"  # A fresh Helpdesk site has this team, with its own assignment rule.
 
 
 class TestTagStep(StepTestCase):
     def setUp(self):
-        self.names = [r["name"] for r in self.src.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")]
+        self.names = [tag["name"] for tag in self.src.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")]
         delete_in("Tag", "name", self.names)
         frappe.db.commit()
 
@@ -30,18 +30,18 @@ class TestAgentStep(StepTestCase):
         super().setUpClass()
         clean_agents(cls.src, keep_teams=(PRE_EXISTING_TEAM,))
         cls.existing_rule = cls.ensure_team_rule(PRE_EXISTING_TEAM)
-        # Pages that end on an agent without an email, while more pages follow: the step must keep paging.
+        # A page ends on an agent without an email while more pages follow, and the step must keep paging.
         agents = cls.src.rows(
             "SELECT email FROM (SELECT DISTINCT ON (id) * FROM {users} WHERE role != 'end-user' "
             "ORDER BY id, updated_at DESC NULLS LAST, ctid DESC) a ORDER BY id"
         )
-        cls.page_size = next(i for i, agent in enumerate(agents, start=1) if not agent["email"])
+        cls.page_size = next(position for position, agent in enumerate(agents, start=1) if not agent["email"])
         assert cls.page_size < len(agents), "the dummy export needs an agent without an email before the last page"
         cls.errors = cls.run_step(AgentMigration, limit=cls.page_size)
 
     @staticmethod
     def ensure_team_rule(team):
-        """The team as on a fresh site: it exists and has an assignment rule with no migrated members."""
+        """Set the team up as on a fresh site, where it exists and has an assignment rule with no migrated members."""
         if not frappe.db.exists("HD Team", team):
             frappe.get_doc({"doctype": "HD Team", "team_name": team}).insert(ignore_permissions=True)
         rule = frappe.db.get_value("HD Team", team, "assignment_rule")
@@ -66,15 +66,18 @@ class TestAgentStep(StepTestCase):
 
     def test_every_agent_with_an_email_is_a_system_user_enabled_as_in_zendesk(self):
         """A suspended or deactivated agent can neither sign in nor be assigned."""
-        active = {u[0]: u[2] and not u[3] for u in self.src.users.values() if u[0] in self.src.agent_users}
+        active = {
+            user[0]: user[2] and not user[3] for user in self.src.users.values() if user[0] in self.src.agent_users
+        }
         rows = {
-            r.name: r for r in frappe.get_all("User", {"name": ["in", list(active)]}, ["name", "user_type", "enabled"])
+            row.name: row
+            for row in frappe.get_all("User", {"name": ["in", list(active)]}, ["name", "user_type", "enabled"])
         }
         self.assertEqual(set(rows), set(active))
-        self.assertEqual({e for e, r in rows.items() if r.user_type != "System User"}, set())
-        self.assertEqual({e for e, r in rows.items() if bool(r.enabled) != bool(active[e])}, set())
+        self.assertEqual({email for email, row in rows.items() if row.user_type != "System User"}, set())
+        self.assertEqual({email for email, row in rows.items() if bool(row.enabled) != bool(active[email])}, set())
         agents = dict(frappe.get_all("HD Agent", {"name": ["in", list(active)]}, ["name", "is_active"], as_list=True))
-        self.assertEqual({e for e in active if bool(agents.get(e)) != bool(active[e])}, set())
+        self.assertEqual({email for email in active if bool(agents.get(email)) != bool(active[email])}, set())
         self.assertIn(False, set(active.values()), "the dummy export should hold an agent who is not active")
 
     def test_every_agent_has_an_hd_agent(self):
@@ -93,7 +96,7 @@ class TestAgentStep(StepTestCase):
             },
             ["parent", "role"],
         )
-        self.assertEqual({(r.parent, r.role) for r in rows}, expected)
+        self.assertEqual({(row.parent, row.role) for row in rows}, expected)
 
     def test_every_group_is_a_team(self):
         teams = set(self.src.groups.values())
@@ -101,14 +104,14 @@ class TestAgentStep(StepTestCase):
 
     def test_memberships_of_agents_are_team_members(self):
         expected = set()
-        for r in self.src.rows("SELECT user_id, group_id FROM {memberships}"):
-            email = self.src.users.get(r["user_id"], (None,))[0]
-            if email in self.src.agent_users and r["group_id"] in self.src.groups:
-                expected.add((self.src.groups[r["group_id"]], email))
+        for membership in self.src.rows("SELECT user_id, group_id FROM {memberships}"):
+            email = self.src.users.get(membership["user_id"], (None,))[0]
+            if email in self.src.agent_users and membership["group_id"] in self.src.groups:
+                expected.add((self.src.groups[membership["group_id"]], email))
         rows = frappe.get_all(
             "HD Team Member", {"parenttype": "HD Team", "user": ["in", list(self.src.agent_users)]}, ["parent", "user"]
         )
-        self.assertEqual({(r.parent, r.user) for r in rows}, expected)
+        self.assertEqual({(row.parent, row.user) for row in rows}, expected)
 
     def test_every_team_rule_holds_its_members(self):
         problems = {}
@@ -127,7 +130,7 @@ class TestAgentStep(StepTestCase):
         self.assertEqual(problems, {})
 
     def test_pre_existing_team_rule_keeps_its_name_and_gets_members(self):
-        """N3: the team's own rule is kept and the migrated members join its rotation."""
+        """The team's own rule is kept, and the migrated members join its rotation."""
         self.assertEqual(frappe.db.get_value("HD Team", PRE_EXISTING_TEAM, "assignment_rule"), self.existing_rule)
         members = set(frappe.get_all("HD Team Member", {"parent": PRE_EXISTING_TEAM}, pluck="user"))
         self.assertTrue(members)
@@ -149,11 +152,11 @@ class TestCustomerStep(StepTestCase):
     def setUpClass(cls):
         super().setUpClass()
         clean_customers(cls.src)
-        # Helpdesk's own unique index; a site migrated before the plan item 13 fix may have lost it.
+        # Recreate Helpdesk's own unique index when the site is missing it.
         if "customer_name|unique|customer_name" not in table_indexes("HD Customer"):
             frappe.db.sql_ddl("CREATE UNIQUE INDEX `customer_name` ON `tabHD Customer` (`customer_name`)")
         cls.indexes_before = {doctype: table_indexes(doctype) for doctype in cls.INDEXED}
-        # Pages of 100: the keyset pages over (id, email) must neither skip nor repeat a customer.
+        # Pages of 100 customers. The keyset pages over (id, email) must neither skip nor repeat a customer.
         cls.errors = cls.run_step(CustomerMigration, limit=100)
 
     def test_no_errors_logged(self):
@@ -161,25 +164,24 @@ class TestCustomerStep(StepTestCase):
 
     def test_every_end_user_with_an_email_is_a_user_enabled_unless_suspended(self):
         rows = {
-            r.name: r
-            for r in frappe.get_all("User", {"name": ["in", list(self.src.customer_users)]}, ["name", "enabled"])
+            row.name: row
+            for row in frappe.get_all("User", {"name": ["in", list(self.src.customer_users)]}, ["name", "enabled"])
         }
         self.assertEqual(set(rows), set(self.src.customer_users))
         wrong = {
             email
-            for email, r in rows.items()
-            if bool(r.enabled)
+            for email, row in rows.items()
+            if bool(row.enabled)
             != (bool(self.src.customer_users[email]["active"]) and not self.src.customer_users[email]["suspended"])
         }
         self.assertEqual(wrong, set())
 
     def test_end_users_are_website_users(self):
-        """N1."""
         types = frappe.get_all("User", {"name": ["in", list(self.src.customer_users)]}, pluck="user_type")
         self.assertEqual(set(types), {"Website User"})
 
     def test_helpdesk_finds_each_contacts_customer(self):
-        """As Helpdesk asks it, for a new ticket's customer and the customer page."""
+        """Helpdesk's own lookup, used for a new ticket's customer and for the customer page."""
         from helpdesk.utils import get_customers
 
         customers = dict(
@@ -188,9 +190,9 @@ class TestCustomerStep(StepTestCase):
             )
         )
         wrong = {
-            e: get_customers(contact=e)
-            for e in sorted(customers)[::50]
-            if list(get_customers(contact=e)) != [customers[e]]
+            email: get_customers(contact=email)
+            for email in sorted(customers)[::50]
+            if list(get_customers(contact=email)) != [customers[email]]
         }
         self.assertEqual(wrong, {})
 
@@ -206,7 +208,7 @@ class TestCustomerStep(StepTestCase):
         self.assertEqual(set(self.src.customer_users) - with_role, set())
 
     def test_one_customer_per_email_with_a_unique_name(self):
-        """Plan item 13: shared names (case- and space-insensitive) get the email appended."""
+        """A name more than one customer shares, ignoring case and surrounding spaces, gets the email appended."""
 
         def key(name):
             return (name or "")[:140].strip().lower()
@@ -228,14 +230,19 @@ class TestCustomerStep(StepTestCase):
             ["email_id", "customer_name", "name", "primary_contact"],
         )
         self.assertEqual(len(rows), len(self.src.customer_users))
-        self.assertEqual({r.email_id for r in rows}, set(self.src.customer_users))
-        wrong = {r.email_id for r in rows if norm(r.customer_name) != norm(expected(r.email_id))}
+        self.assertEqual({row.email_id for row in rows}, set(self.src.customer_users))
+        wrong = {row.email_id for row in rows if norm(row.customer_name) != norm(expected(row.email_id))}
         self.assertEqual(wrong, set())
-        self.assertTrue(any(n >= 2 for n in shared.values()), "the dummy export should contain shared names")
+        self.assertTrue(
+            any(holders >= 2 for holders in shared.values()), "the dummy export should contain shared names"
+        )
 
     def test_each_customer_is_found_through_its_contact(self):
-        """Stock Helpdesk: a Contact named by the email, with the email, a member of its customer (Helpdesk's
-        HD Customer Member, which its customer page and new tickets read)."""
+        """On stock Helpdesk each customer has a Contact named by and holding the email.
+
+        The Contact is a member of its customer through HD Customer Member, which Helpdesk's customer page and
+        new tickets read.
+        """
         emails = list(self.src.customer_users)
         links = dict(
             frappe.db.sql(
@@ -249,8 +256,8 @@ class TestCustomerStep(StepTestCase):
         )
         self.assertEqual(links, customers)
         contacts = frappe.get_all("Contact", {"name": ["in", emails]}, ["name", "email_id", "user"])
-        self.assertEqual({c.name for c in contacts}, set(emails))
-        self.assertTrue(all(c.email_id == c.name == c.user for c in contacts))
+        self.assertEqual({contact.name for contact in contacts}, set(emails))
+        self.assertTrue(all(contact.email_id == contact.name == contact.user for contact in contacts))
         primary = frappe.db.sql(
             """SELECT count(*) FROM `tabContact Email` WHERE parenttype = 'Contact' AND is_primary = 1
             AND parent IN %(emails)s AND email_id = parent""",
@@ -259,7 +266,7 @@ class TestCustomerStep(StepTestCase):
         self.assertEqual(primary, len(emails))
 
     def test_indexes_dropped_for_the_load_are_restored(self):
-        """Plan item 13: including the unique index on HD Customer.customer_name."""
+        """Every dropped index is restored, including the unique index on HD Customer.customer_name."""
         for doctype in self.INDEXED:
             self.assertEqual(table_indexes(doctype), self.indexes_before[doctype], doctype)
         self.assertIn("customer_name|unique|customer_name", table_indexes("HD Customer"))
@@ -272,8 +279,10 @@ class TestCustomerStep(StepTestCase):
 
 
 class TestCustomerNamesAsTheIndexComparesThem(StepTestCase):
-    """Names two customers would share are found by MariaDB's own comparison, which takes more names as one
-    than lower-casing: accents and every emoji compare equal there (a random account merged 11 people)."""
+    """Names two customers would share are found by MariaDB's own comparison.
+
+    That comparison takes more names as one than lower-casing does, because accents and every emoji compare equal.
+    """
 
     def setUp(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import adapt, connect
@@ -297,7 +306,7 @@ class TestCustomerNamesAsTheIndexComparesThem(StepTestCase):
 
     def test_names_that_collide_in_mariadb_are_found(self):
         migration = CustomerMigration()
-        migration.postgres_conn.close()  # its own, left open, would hold locks other tests wait on
+        migration.postgres_conn.close()  # Its own connection, left open, would hold locks other tests wait on.
         migration.postgres_conn = self.conn
         shared = migration._duplicate_customer_names()
         self.assertTrue({"José Pérez", "Jose Perez", "🔥 Team", "🧾 Team"} <= shared)

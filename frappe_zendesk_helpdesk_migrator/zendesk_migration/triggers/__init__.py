@@ -1,7 +1,6 @@
 import click
 
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.trigger_category import trigger_category
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import guard_destructive, init_site_context
 
 from .migrate import TriggerMigration
@@ -11,7 +10,6 @@ from .migrate import TriggerMigration
 @init_site_context
 def trigger(ctx):
     """Commands for trigger migration."""
-    pass
 
 
 @trigger.command("run")

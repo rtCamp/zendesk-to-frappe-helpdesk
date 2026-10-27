@@ -5,7 +5,7 @@
       <span class="lucide-arrow-right size-4 text-ink-gray-4" />
       <span class="text-base font-medium text-ink-gray-9">{{ section.target }}</span>
       <div class="ms-auto flex flex-wrap gap-1.5">
-        <Badge v-for="[status, n] in counts" :key="status" :theme="THEMES[status]" :label="`${n} ${status.toLowerCase()}`" />
+        <Badge v-for="[status, count] in counts" :key="status" :theme="THEMES[status]" :label="`${count} ${status.toLowerCase()}`" />
       </div>
     </div>
 
@@ -43,7 +43,7 @@
             :model-value="row.value || NONE"
             :disabled="locked || !!S.busy"
             :aria-label="row.source"
-            @update:model-value="(v) => actions.setValue(row.source, v)"
+            @update:model-value="(value) => actions.setValue(row.source, value)"
           />
           <div v-if="columns" class="truncate text-p-sm text-ink-gray-6" :title="samples[row.value]">
             {{ samples[row.value] || "" }}
@@ -68,11 +68,14 @@ const NOTHING = { Columns: "Not in this export", Fields: "Not migrated", Values:
 
 const section = computed(() => S.section);
 const columns = computed(() => section.value.kind === "Columns");
-// A field row lists the choices that fit it (from the server); an undecided one that has values must be chosen.
+// A field row lists the choices the server found to fit it. A required field row that is undecided asks for a choice.
 function optionsFor(row) {
   const nothing = row.required && section.value.kind === "Fields" ? "Choose where it goes" : NOTHING[section.value.kind];
   const choices = row.choices || section.value.choices;
-  return [{ label: nothing, value: NONE }, ...choices.map((c) => ({ label: c.label || c.name, value: c.name }))];
+  return [
+    { label: nothing, value: NONE },
+    ...choices.map((choice) => ({ label: choice.label || choice.name, value: choice.name })),
+  ];
 }
 // The first column takes what is left, and never less than its minimum.
 const grid = computed(() => ({
@@ -80,10 +83,12 @@ const grid = computed(() => ({
     ? "minmax(11rem, 1fr) 6rem minmax(12rem, 16rem) minmax(7rem, 10rem) 6.5rem"
     : "minmax(11rem, 1fr) 5rem minmax(12rem, 18rem) 6.5rem",
 }));
-const samples = computed(() => Object.fromEntries(section.value.choices.map((c) => [c.name, c.sample])));
+const samples = computed(() =>
+  Object.fromEntries(section.value.choices.map((choice) => [choice.name, choice.sample]))
+);
 const counts = computed(() => {
   const out = {};
-  for (const r of section.value.rows) out[r.status] = (out[r.status] || 0) + 1;
+  for (const row of section.value.rows) out[row.status] = (out[row.status] || 0) + 1;
   return Object.entries(out);
 });
 </script>

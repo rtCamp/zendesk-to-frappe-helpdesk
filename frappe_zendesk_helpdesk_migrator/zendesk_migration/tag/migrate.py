@@ -7,9 +7,6 @@ from ..base import ZendeskMigrationBase
 
 class TagMigration(ZendeskMigrationBase):
     def __init__(self, **kwargs):
-        self._hash_pool = []
-
-        self._hash_pool_size = 50000  # Adjust pool size as needed to balance memory and performance
         kwargs.setdefault("collection_name", "zendesk_tags")
         super().__init__("Tag", **kwargs)
 
@@ -19,11 +16,11 @@ class TagMigration(ZendeskMigrationBase):
     def _get_data_postgres(self, start: int | None = None, limit: int | None = None):
         from psycopg2 import sql
 
-        _start = start if start is not None else self.start
-        _limit = limit if limit is not None else self.limit
+        start = self.start if start is None else start
+        limit = self.limit if limit is None else limit
 
         select = sql.SQL("SELECT name FROM {}").format(sql.Identifier(self.collection_name))
-        for row in self._pg_page("tags", select, _start, _limit, keys=("name",)):
+        for row in self._pg_page("tags", select, start, limit, keys=("name",)):
             yield {"name": row[0]}
 
     def get_count(self):

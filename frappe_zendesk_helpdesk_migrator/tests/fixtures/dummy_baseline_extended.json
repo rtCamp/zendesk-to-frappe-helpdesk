@@ -360,11 +360,21 @@
     "first_responded_on": "c955a540c64987cb35e003470a0da5427f730e16",
     "first_response_failed_by": "7e028646fa6936ff77ac302e0484cc9d5742a07c",
     "first_response_time": "7e028646fa6936ff77ac302e0484cc9d5742a07c",
+    "hdx_ai_priority": "7e028646fa6936ff77ac302e0484cc9d5742a07c",
+    "hdx_ai_summary": "7e028646fa6936ff77ac302e0484cc9d5742a07c",
     "hdx_created_pass_pending": "c4b8b1f836d55b3cdf1018872777a9395f28ebeb",
     "hdx_direct_closed_on": "7e028646fa6936ff77ac302e0484cc9d5742a07c",
+    "hdx_intent": "211a1dd580cb2ea4414ecce8bda72162d47ebf61",
+    "hdx_intent_confidence": "18bb33b32906251f71cd7863b47b153a1472eb11",
+    "hdx_language": "a128d5b80c3251f1be23ca79cfb2882a41b0b665",
+    "hdx_language_confidence": "18b9181f8da1428451331165ce98f9e016ba48b2",
     "hdx_satisfaction_offered": "87d54f1b027ef51b652e1d7ee64538f7786ca40f",
+    "hdx_sentiment": "5ebcde3fed20bb7224e78fd2a9950d082cecaac1",
+    "hdx_sentiment_confidence": "f46f2cc20b205807825f4c860d38046cc835d77a",
     "hdx_solved_on": "8e16467a6b7d2977c46ef4ac926742f807ba4659",
     "hdx_status_changed_on": "7b5758a3362e3345714636e16b2b5d1c678d150c",
+    "hdx_sub_intent": "7e028646fa6936ff77ac302e0484cc9d5742a07c",
+    "hdx_triage_status": "a96173e67a340d9dfde2910b2a39088bfbd03266",
     "idx": "c4b8b1f836d55b3cdf1018872777a9395f28ebeb",
     "is_merged": "c4b8b1f836d55b3cdf1018872777a9395f28ebeb",
     "last_agent_response": "c955a540c64987cb35e003470a0da5427f730e16",
@@ -399,7 +409,7 @@
     "user_resolution_time": "7e028646fa6936ff77ac302e0484cc9d5742a07c",
     "via_customer_portal": "6f63803e60c13ac3afc8d573ea06b84db58ddb36"
    },
-   "row_hash": "473730f694c71d71fee9a3d8f5476731ea83b78a",
+   "row_hash": "0a133a288cf292534d6dd24a743a72bbc3d74121",
    "rows": 2000
   },
   "HD Ticket Comment": {
@@ -509,14 +519,14 @@
     "disabled": "09f8e37f29449d266a6e0ab67e00f49590c33c93",
     "docstatus": "ca2f5a8956a77b85dda7e5476192e434ff17efaf",
     "idx": "ca2f5a8956a77b85dda7e5476192e434ff17efaf",
-    "meet_all": "54d495f8760aaae0cfc9764cba44d0a19dd13f69",
+    "meet_all": "e1a2871232a337b0ed185f0de91b481424a0a527",
     "meet_any": "5f7375b1b8c274249130ad7a1f81b7118eaed32f",
     "modified": "92aaa359a8b5e77c2a5830bd921f4082c40ef7ed",
     "modified_by": "0e5a897401218aff445f6c834f80520449dbc006",
     "name": "73cafb88323a6995da234c9c864b4a0367a36998",
     "owner": "0e5a897401218aff445f6c834f80520449dbc006"
    },
-   "row_hash": "d2ed7e2a4e4407706796d57178eec8a48cf65897",
+   "row_hash": "079a13a13c3faffe181c9c9eed7d2c506f06b67e",
    "rows": 13
   },
   "HDX Automation Action": {
@@ -599,40 +609,6 @@
    "row_hash": "77bcb3d12c2b0952af520144cc076cd8438ab8af",
    "rows": 10
   },
-  "HDX Ticket Triage": {
-   "columns": {
-    "_assign": "5f72e61478da409a65d916fac53eeadab020399d",
-    "_comments": "5f72e61478da409a65d916fac53eeadab020399d",
-    "_liked_by": "5f72e61478da409a65d916fac53eeadab020399d",
-    "_user_tags": "5f72e61478da409a65d916fac53eeadab020399d",
-    "confidence_intent": "d6deddc0cc9713c4cfa24078296773979d25402c",
-    "confidence_language": "eb11776f42495144ad6398f26c44010343de99db",
-    "confidence_sentiment": "9852d6c1b99d2c8ba8ed61d6d9e7600753a79738",
-    "creation": "9e4a629fca6bc57ba643ded944cce8566b69a4eb",
-    "docstatus": "cdc097bdfd55366761c5f75c20a15a7ea3eb1620",
-    "error": "5f72e61478da409a65d916fac53eeadab020399d",
-    "idx": "cdc097bdfd55366761c5f75c20a15a7ea3eb1620",
-    "intent": "7a1538a909a11d611d664ba684d783c283c711cc",
-    "language": "95eb6b8157aaca24bf2e85e3fbef2ebdfcaa5d57",
-    "model": "5f72e61478da409a65d916fac53eeadab020399d",
-    "modified": "dbaaba2a25420729d1a8286acfbd240405596d2a",
-    "modified_by": "30c94d26370fe8179bf5b28c19ca582eb7dc3609",
-    "name": "6bae1a923912af52dd70e2a76f41b8ad8a2f8484",
-    "owner": "efa61e9b8f953bf8ce3fca19a24781066f8f37d8",
-    "priority": "5f72e61478da409a65d916fac53eeadab020399d",
-    "raw_response": "5f72e61478da409a65d916fac53eeadab020399d",
-    "sentiment": "0570e3ae101ab7cb554c36d066183717f66a1591",
-    "status": "74566d25e1f16ee47597ff31dd6ae3bccefb31b8",
-    "sub_intent": "5f72e61478da409a65d916fac53eeadab020399d",
-    "summary": "5f72e61478da409a65d916fac53eeadab020399d",
-    "ticket": "7277a010e2016eeaa1d49c10132454098099da77",
-    "tokens_in": "cdc097bdfd55366761c5f75c20a15a7ea3eb1620",
-    "tokens_out": "cdc097bdfd55366761c5f75c20a15a7ea3eb1620",
-    "triaged_at": "5f72e61478da409a65d916fac53eeadab020399d"
-   },
-   "row_hash": "9dae2b24f7121ad8031fa43307b955f05046bcd2",
-   "rows": 1409
-  },
   "HDX Triage Intent": {
    "columns": {
     "_assign": "8a15b2c90eb97f9784341535f2de4d02f1cb48e8",
@@ -696,7 +672,7 @@
     "disabled": "270ceda8bbbfa0bedcdebb0770098cdf39442116",
     "docstatus": "fa09f39bbd0b1231432e48ee298eb4bce137e475",
     "idx": "fa09f39bbd0b1231432e48ee298eb4bce137e475",
-    "meet_all": "c9f1a870f8ede8208638064f0ef7e5035cb23b0f",
+    "meet_all": "1011ae4ffdd6efa144739aee94b4b6e39b4ea3d8",
     "meet_any": "352b5a33bac2adb68b681b90a3224c6f8816a6c8",
     "modified": "bafda817011c93fa47cf26b850f6aa151e7d1bbc",
     "modified_by": "1ceffb307fbb158222fbd94f9f817fb65e01d4da",
@@ -706,7 +682,7 @@
     "trigger_name": "bbbcb6a8bfc910c85e3abf3bd1610fbea79057e1",
     "trigger_order": "d12847f93e17465c4b32e8996acd85e36e62b73f"
    },
-   "row_hash": "919c8973500790f690bbbf93ebf5e06f59680647",
+   "row_hash": "7adaeaa4e4b99b984d42414948bb48085a768ff9",
    "rows": 32
   },
   "HDX Trigger Action": {

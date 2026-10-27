@@ -1,7 +1,8 @@
-"""Phase 6: plan and apply, a second run that changes nothing, rules imported disabled, guarded clean
-commands, and the reconciliation report.
+"""Plan and apply, a second run that changes nothing, rules imported disabled, guarded clean commands, and
+the reconciliation report.
 
-The gate: a second run is a no-op, and the plan's counts match what apply writes."""
+A second run must be a no-op, and the plan's counts must match what apply writes.
+"""
 
 import json
 from unittest.mock import patch
@@ -31,7 +32,7 @@ from .test_step_tickets import reset_ticket_sequence
 from .utils import DUMMY_PROFILE, StepTestCase, extended_or_skip
 
 
-def fake_plan(**over):
+def fake_plan(**overrides):
     plan = {
         "version": plan_module.PLAN_VERSION,
         "site": frappe.local.site,
@@ -44,7 +45,7 @@ def fake_plan(**over):
         "collisions": [],
         "left_out": {},
     }
-    plan.update(over)
+    plan.update(overrides)
     return plan
 
 
@@ -56,9 +57,9 @@ class TestPlanFile(UnitTestCase):
         self.site_counts = patch.object(plan_module, "site_counts", return_value={"Tag": 5})
         self.source = patch.object(plan_module, "source_counts", return_value={"tags": 3})
         self.connect = patch.object(plan_module, "connect_source")
-        for p in (self.site_counts, self.source, self.connect):
-            p.start()
-            self.addCleanup(p.stop)
+        for patcher in (self.site_counts, self.source, self.connect):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_an_approved_plan_passes(self):
         check_applicable(approve(fake_plan(), "reviewer"))
@@ -90,17 +91,16 @@ class TestPlanFile(UnitTestCase):
 class TestPlannerCounting(UnitTestCase):
     def test_a_record_two_steps_want_is_created_once(self):
         planner = Planner(conn=None)
-        planner.count("User", {"a@x.test", "b@x.test"}, set())  # agents
-        planner.count("User", {"b@x.test", "c@x.test"}, {"c@x.test"})  # customers: b is counted, c exists
-        # Each record is counted once: skipped means the site already has it.
+        planner.count("User", {"a@x.test", "b@x.test"}, set())  # Agents.
+        planner.count("User", {"b@x.test", "c@x.test"}, {"c@x.test"})  # Customers. b is counted already, c exists.
+        # Each record is counted once. Skipped means the site already has it.
         self.assertEqual((planner.create["User"], planner.skip["User"]), (2, 1))
 
     def test_collisions_under_stop_plan_no_ticket_rows(self):
         import datetime
 
         created = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
-        pages = iter([[(7, created), (8, created)], []])
-        local = [(7, datetime.datetime(2000, 1, 1))]  # ticket 7 on the site is another ticket
+        site_tickets = [(7, datetime.datetime(2000, 1, 1))]  # Ticket 7 on the site is a different ticket.
         for on_collision, tickets in (("stop", 0), ("skip", 1)):
             pages = iter([[(7, created), (8, created)], []])
             planner = Planner(conn=None, options={"on_collision": on_collision})
@@ -115,7 +115,7 @@ class TestPlannerCounting(UnitTestCase):
 
             with (
                 patch.object(planner, "rows", rows),
-                patch.object(planner, "site_ticket_creations", return_value=dict(local)),
+                patch.object(planner, "site_ticket_creations", return_value=dict(site_tickets)),
                 patch.object(plan_module, "existing", return_value=set()),
             ):
                 planner.plan_tickets()
@@ -124,8 +124,17 @@ class TestPlannerCounting(UnitTestCase):
                 self.assertEqual(planner.create["HD Ticket"], tickets)
                 self.assertEqual(planner.create["Communication"], 2 * tickets)
 
+    def test_a_name_the_site_has_in_other_case_is_found(self):
+        frappe.get_doc({"doctype": "Tag", "__newname": "Zdtest Café"}).insert(ignore_permissions=True)
+        try:
+            self.assertEqual(plan_module.existing("Tag", ["ZDTEST CAFE", "zdtest other"]), {"ZDTEST CAFE"})
+        finally:
+            frappe.db.delete("Tag", "Zdtest Café")
+
     def test_tags_only_tickets_carry_are_planned(self):
         import datetime
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import collation_keys
 
         created = datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)
         pages = iter([[(9, created)], []])
@@ -140,7 +149,7 @@ class TestPlannerCounting(UnitTestCase):
             return []
 
         planner = Planner(conn=None, options={"on_collision": "stop"})
-        planner.seen["Tag"] = {"refund"}  # the tag step counted it already
+        planner.seen["Tag"] = set(collation_keys(["Refund"]).values())  # The tag step counted it in another case.
         with (
             patch.object(planner, "rows", rows),
             patch.object(planner, "site_ticket_creations", return_value={}),
@@ -179,7 +188,7 @@ class TestDestructiveGuard(UnitTestCase):
 
 
 class TestPlanApply(StepTestCase):
-    """Plan, approve and apply on a clean site, then plan and apply again: the gate."""
+    """Plan, approve and apply on a clean site, then plan and apply again."""
 
     @classmethod
     def setUpClass(cls):
@@ -204,25 +213,31 @@ class TestPlanApply(StepTestCase):
     def test_the_plan_lists_what_it_leaves_out(self):
         left_out = self.plan["left_out"]
         self.assertEqual(len(left_out["agents without an email"]), 2)
-        # "my teams", a specific organization, and hours since solved without helpdesk_extended.
+        # Views on "my teams", on a specific organization, and on hours since solved without helpdesk_extended.
         self.assertEqual(len(left_out["views for manual review"]), 2 if targets.extended() else 3)
         self.assertEqual(len(left_out["end users without an email"]), 3)
 
     def test_second_plan_creates_nothing(self):
-        creates = {d: c["create"] for d, c in self.second_plan["doctypes"].items() if c["create"]}
+        creates = {
+            doctype: counts["create"] for doctype, counts in self.second_plan["doctypes"].items() if counts["create"]
+        }
         self.assertEqual(creates, {})
 
     def test_second_run_is_a_no_op(self):
         self.assertEqual(self.second_result["errors"], 0)
-        self.assertEqual({d: n for d, n in self.second_result["written"].items() if n}, {})
+        self.assertEqual(
+            {doctype: row_count for doctype, row_count in self.second_result["written"].items() if row_count}, {}
+        )
         self.assertEqual(differences(self.after_first, self.after_second), {})
 
     def test_macros_are_named_after_their_zendesk_id(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros.migrate import macro_name
 
         extended_or_skip()
-        ids = [str(r["id"]) for r in self.src.rows("SELECT id FROM {macros}")]
-        self.assertEqual(frappe.db.count(targets.MACRO, {"name": ["in", [macro_name(i) for i in ids]]}), len(ids))
+        ids = [str(macro["id"]) for macro in self.src.rows("SELECT id FROM {macros}")]
+        self.assertEqual(
+            frappe.db.count(targets.MACRO, {"name": ["in", [macro_name(zendesk_id) for zendesk_id in ids]]}), len(ids)
+        )
 
     def test_rules_are_imported_disabled(self):
         extended_or_skip()
@@ -235,10 +250,14 @@ class TestPlanApply(StepTestCase):
         if targets.extended():
             self.skipTest("helpdesk_extended is installed on this site")
         skipped = self.plan["left_out"]["skipped without helpdesk_extended"]
-        for feature in ("trigger categories", "triggers", "automations", "macros", "ticket triage rows"):
+        for feature in ("trigger categories", "triggers", "automations", "macros", "AI triage fields"):
             self.assertTrue(any(feature in item for item in skipped), feature)
         self.assertTrue(all(targets.SKIP_REASON in item for item in skipped))
-        restricted = [k for k in self.plan["left_out"] if k.startswith("views imported without their team restriction")]
+        restricted = [
+            section
+            for section in self.plan["left_out"]
+            if section.startswith("views imported without their team restriction")
+        ]
         self.assertTrue(restricted)
         self.assertEqual(reconcile(sample=1)["skipped_features"], targets.skipped_features())
 
@@ -256,7 +275,7 @@ class TestPlanApply(StepTestCase):
 
     def test_counted_doctypes_cover_the_plan(self):
         self.assertLessEqual(set(self.plan["doctypes"]), set(counted()))
-        json.dumps(self.plan, default=str)  # the plan file is plain JSON
+        json.dumps(self.plan, default=str)  # The plan file is plain JSON.
 
 
 class TestActivateRules(StepTestCase):
@@ -280,7 +299,7 @@ class TestActivateRules(StepTestCase):
                 self.run_step(migration)
             frappe.db.sql(f"UPDATE `tab{doctype}` SET `{disabled}` = 1")  # nosemgrep
             names = activate(migration())
-            active = {str(r["id"]) for r in self.src.rows(f"SELECT id FROM {table} WHERE active")}
+            active = {str(rule["id"]) for rule in self.src.rows(f"SELECT id FROM {table} WHERE active")}
             self.assertEqual(set(names), active & set(frappe.get_all(doctype, pluck="name")))
             enabled = set(frappe.get_all(doctype, {disabled: 0}, pluck="name"))
             self.assertEqual(enabled, set(names))
@@ -298,13 +317,13 @@ class TestReconcileFindsGaps(StepTestCase):
         frappe.db.delete("HD Ticket", last)
         frappe.db.commit()
         report = reconcile(sample=5)
-        # The ticket, and with it the replies, notes and files a plan would write for it again.
+        # The replies, notes and files a plan would write again for the ticket are reported as well.
         self.assertEqual(report["missing"]["HD Ticket"], 1)
         self.assertFalse(report["ok"])
 
 
 class TestMacrosMigratedBefore(StepTestCase):
-    """Macros migrated before they had stable names are found by the Zendesk id in their description."""
+    """A macro whose name is not its stable name is found by the Zendesk id in its description."""
 
     def test_not_added_again(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros.migrate import MacrosMigration, macro_name

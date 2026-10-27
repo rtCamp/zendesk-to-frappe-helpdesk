@@ -5,7 +5,7 @@ app_description = "Zendesk to Frappe Helpdesk migration tooling"
 app_email = "frappe@rtcamp.com"
 app_license = "agpl-3.0"
 
-# The migration page, on the desk's app switcher for those who can open it.
+# Shows the migration page on the desk's app switcher to users who can open it.
 add_to_apps_screen = [
     {
         "name": "frappe_zendesk_helpdesk_migrator",
@@ -23,10 +23,10 @@ add_to_apps_screen = [
 # also imports rules, macros, view restrictions and AI triage (see zendesk_migration/targets.py).
 required_apps = ["helpdesk"]
 
-# Restarts runs whose job stopped: a handover, a wait that is over, a restarted worker (connector/jobs.py).
+# Restarts runs whose job stopped after a handover, a finished wait or a worker restart (see connector/jobs.py).
 scheduler_events = {"cron": {"* * * * *": ["frappe_zendesk_helpdesk_migrator.connector.jobs.watchdog"]}}
 
 # Bench CLI
 # ------------------
-# Exposes `bench zendesk-helpdesk-migrator <macros|tag|trigger-category|ticket|user|trigger|automation|views>`
+# Exposes the `bench zendesk-helpdesk-migrator` command group.
 commands = ["frappe_zendesk_helpdesk_migrator.commands"]

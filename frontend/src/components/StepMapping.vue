@@ -27,22 +27,30 @@
     </div>
   </div>
 
+  <div
+    v-if="fromZendesk && dataPulled && !locked && S.server.blockers.length"
+    class="rounded-lg bg-surface-amber-1 p-3 text-p-sm text-ink-amber-3"
+  >
+    The pulled data holds values the account's fields did not show. Decide them and lock the mapping again: nothing
+    needs pulling again.
+  </div>
+
   <div class="flex flex-col gap-4 lg:flex-row lg:items-start">
     <!-- Sections, by kind -->
     <nav class="flex shrink-0 flex-col gap-3 lg:w-60">
-      <div v-for="[kind, sections] in groups" :key="kind" class="flex flex-col gap-0.5">
+      <div v-for="[kind, kindSections] in groups" :key="kind" class="flex flex-col gap-0.5">
         <div class="px-2 py-1 text-p-xs font-medium uppercase tracking-wide text-ink-gray-5">{{ kind }}</div>
         <button
-          v-for="s in sections"
-          :key="s.section"
+          v-for="section in kindSections"
+          :key="section.section"
           type="button"
           class="flex h-7 items-center gap-2 rounded-md px-2 text-left text-sm"
-          :class="!options && S.section?.section === s.section ? 'bg-surface-gray-3 text-ink-gray-9' : 'text-ink-gray-7 hover:bg-surface-gray-2'"
-          @click="openSection(s.section)"
+          :class="!options && S.section?.section === section.section ? 'bg-surface-gray-3 text-ink-gray-9' : 'text-ink-gray-7 hover:bg-surface-gray-2'"
+          @click="openSection(section.section)"
         >
-          <span class="min-w-0 flex-1 truncate">{{ s.label }}</span>
-          <Badge v-if="s.counts.Unresolved" theme="orange" :label="String(s.counts.Unresolved)" />
-          <Badge v-else-if="!Object.keys(s.counts).length" theme="gray" label="–" />
+          <span class="min-w-0 flex-1 truncate">{{ section.label }}</span>
+          <Badge v-if="section.counts.Unresolved" theme="orange" :label="String(section.counts.Unresolved)" />
+          <Badge v-else-if="!Object.keys(section.counts).length" theme="gray" label="–" />
         </button>
       </div>
       <button
@@ -64,17 +72,17 @@
   <div v-if="!locked && S.server.blockers.length" class="rounded-lg bg-surface-gray-1 p-3">
     <div class="mb-1 text-p-sm font-medium text-ink-gray-7">Before locking</div>
     <ul class="list-disc ps-5 text-p-sm text-ink-gray-6">
-      <li v-for="b in S.server.blockers" :key="b">{{ b }}</li>
+      <li v-for="blocker in S.server.blockers" :key="blocker">{{ blocker }}</li>
     </ul>
   </div>
 
-  <StepNav label="Continue" :enabled="locked" :hint="locked ? '' : 'Lock the mapping to continue'" @next="go(3)" />
+  <StepNav label="Continue" :enabled="locked" :hint="locked ? '' : 'Lock the mapping to continue'" @next="go(nextStep(2))" />
 </template>
 
 <script setup>
 import { Badge, Button } from "frappe-ui";
 import { computed, ref } from "vue";
-import { S, actions, go, locked } from "../connector";
+import { S, actions, dataPulled, fromZendesk, go, locked, nextStep } from "../connector";
 import MappingOptions from "./MappingOptions.vue";
 import MappingSection from "./MappingSection.vue";
 import StepNav from "./StepNav.vue";
@@ -89,7 +97,7 @@ function openSection(name) {
 
 const groups = computed(() => {
   const out = {};
-  for (const s of S.server.sections) (out[KINDS[s.kind]] ||= []).push(s);
+  for (const section of S.server.sections) (out[KINDS[section.kind]] ||= []).push(section);
   return Object.entries(out);
 });
 </script>

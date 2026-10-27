@@ -8,17 +8,13 @@ from ..base import ZendeskMigrationBase
 
 class TriggerCategoryMigration(ZendeskMigrationBase):
     def __init__(self, **kwargs):
-        self._hash_pool = []
-
-        self._hash_pool_size = 50000  # Adjust pool size as needed to balance memory and performance
         kwargs.setdefault("collection_name", "zendesk_trigger_categories")
         super().__init__(targets.TRIGGER_CATEGORY, **kwargs)
 
     def get_data(self, start: int | None = None, limit: int | None = None):
-        _start = start if start is not None else self.start
-        _limit = limit if limit is not None else self.limit
-
-        yield from self._get_data_postgres(_start, _limit)
+        yield from self._get_data_postgres(
+            self.start if start is None else start, self.limit if limit is None else limit
+        )
 
     def _get_data_postgres(self, start: int, limit: int | None):
         from psycopg2 import sql
@@ -41,11 +37,11 @@ class TriggerCategoryMigration(ZendeskMigrationBase):
             return
         page_size = self.limit or 1000
         current_start = self.start
-        from psycopg2 import sql as _sql
+        from psycopg2 import sql
 
-        with self.postgres_conn.cursor() as _cur:
-            _cur.execute(_sql.SQL("SELECT COUNT(*) FROM {}").format(_sql.Identifier(self.collection_name)))
-            collection_total = _cur.fetchone()[0]
+        with self.postgres_conn.cursor() as cursor:
+            cursor.execute(sql.SQL("SELECT COUNT(*) FROM {}").format(sql.Identifier(self.collection_name)))
+            collection_total = cursor.fetchone()[0]
         total = max(0, collection_total - self.start)
 
         if self.dry_run:
@@ -64,11 +60,11 @@ class TriggerCategoryMigration(ZendeskMigrationBase):
                         targets.TRIGGER_CATEGORY_FIELDS["name"]: doc.get("name"),
                         "name": doc.get("id"),
                         targets.TRIGGER_CATEGORY_FIELDS["order"]: doc.get("position"),
-                        "creation": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("creation"))
+                        "creation": convert_utc_to_system_timezone(get_datetime(created))
+                        if (created := doc.get("creation"))
                         else None,
-                        "modified": convert_utc_to_system_timezone(get_datetime(_v))
-                        if (_v := doc.get("modified"))
+                        "modified": convert_utc_to_system_timezone(get_datetime(modified))
+                        if (modified := doc.get("modified"))
                         else None,
                         "modified_by": session.user,
                         "owner": session.user,

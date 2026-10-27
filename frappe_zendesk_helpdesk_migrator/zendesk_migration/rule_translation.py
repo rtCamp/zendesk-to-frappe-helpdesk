@@ -1,11 +1,12 @@
 """Zendesk trigger and automation rules in helpdesk_extended's rule format.
 
 The format is the app's data contract (helpdesk_extended README, "Rules, macros and views: the data
-contract"): a condition leaf is `[category, field, operator, value]`, an action row is
-`{category, sub_category, value, subject, message}`. A Zendesk condition or action that has no exact
-equivalent raises Untranslatable: dropping a condition would widen what the rule matches, so the
-caller leaves the whole rule out and reports why, instead of importing something that behaves
-differently.
+contract"). A condition leaf is `[category, field, operator, value]`. An action row is
+`{category, sub_category, value, subject, message}`.
+
+A Zendesk condition or action that has no exact equivalent raises Untranslatable. Dropping a condition
+would widen what the rule matches, so the caller leaves the whole rule out and reports why, instead of
+importing something that behaves differently.
 """
 
 import ast
@@ -78,9 +79,10 @@ NOTIFY_RECIPIENTS = {
 
 
 class Untranslatable(Exception):
-    pass
+    """A Zendesk condition or action with no exact Helpdesk equivalent."""
 
 
+# Marker for a condition every Helpdesk ticket meets. Such a condition is left out of the rule.
 ALWAYS_TRUE = object()
 
 
@@ -136,13 +138,15 @@ class RuleTranslator:
     # Conditions ---------------------------------------------------------------
 
     def conditions(self, conditions: list[dict] | None) -> list:
-        """The leaves of one Zendesk condition list ("all" or "any"); raises Untranslatable. A condition
-        that is always true in Helpdesk (ALWAYS_TRUE) is left out, which does not change what matches."""
-        leaves = (self.condition(c) for c in conditions or [])
-        return [x for x in leaves if x is not ALWAYS_TRUE]
+        """The leaves of one Zendesk condition list ("all" or "any"). Raises Untranslatable.
+
+        A condition that is always true in Helpdesk (ALWAYS_TRUE) is left out, which does not change what matches.
+        """
+        leaves = (self.condition(condition) for condition in conditions or [])
+        return [item for item in leaves if item is not ALWAYS_TRUE]
 
     def rule(self, conditions: dict | None) -> tuple[list, list]:
-        """(meet_all, meet_any) of a Zendesk rule's conditions; raises Untranslatable."""
+        """(meet_all, meet_any) of a Zendesk rule's conditions. Raises Untranslatable."""
         conditions = conditions or {}
         meet_all, meet_any = self.conditions(conditions.get("all")), self.conditions(conditions.get("any"))
         if conditions.get("any") and not meet_any:
@@ -155,22 +159,27 @@ class RuleTranslator:
 
     @staticmethod
     def _flat(meet_all, meet_any):
-        """Automations take flat lists (a nested group would pass unchecked). An OR group joins meet_any
-        when it is the only OR in the rule; an OR group inside meet_any is already part of that OR."""
-        groups = [x for x in meet_all if not _is_leaf(x)]
+        """Flatten an automation's conditions.
+
+        Automations take flat lists, because a nested group would pass unchecked. An OR group joins meet_any
+        when it is the only OR in the rule. An OR group inside meet_any is already part of that OR.
+        """
+        groups = [item for item in meet_all if not _is_leaf(item)]
         any_leaves = []
         for item in meet_any:
-            any_leaves.extend([item] if _is_leaf(item) else [x for x in item if x != "or"])
+            any_leaves.extend([item] if _is_leaf(item) else [part for part in item if part != "or"])
         if groups:
             if len(groups) > 1 or meet_any:
                 raise Untranslatable("several OR groups: Helpdesk automations take one")
-            meet_all, any_leaves = [x for x in meet_all if _is_leaf(x)], [x for x in groups[0] if x != "or"]
-        if not all(_is_leaf(x) for x in any_leaves):
+            meet_all = [item for item in meet_all if _is_leaf(item)]
+            any_leaves = [part for part in groups[0] if part != "or"]
+        if not all(_is_leaf(item) for item in any_leaves):
             raise Untranslatable("nested OR groups: Helpdesk automations take flat conditions")
         return meet_all, any_leaves
 
-    def condition(self, c: dict) -> list:
-        field, raw, value = c.get("field") or "", c.get("operator"), c.get("value")
+    def condition(self, zendesk_condition: dict) -> list:
+        field = zendesk_condition.get("field") or ""
+        raw, value = zendesk_condition.get("operator"), zendesk_condition.get("value")
         if self.profile.skips_condition(field):
             raise Untranslatable(f"condition on {field} (rules.skip_conditions)")
         handler = getattr(self, f"_c_{field}", None)
@@ -221,16 +230,18 @@ class RuleTranslator:
         if raw in ("less_than", "greater_than", "less_than_equal", "greater_than_equal"):
             if value not in PRIORITY_ORDER:
                 raise Untranslatable(f"priority value {value!r}")
-            i = PRIORITY_ORDER.index(value)
+            position = PRIORITY_ORDER.index(value)
             chosen = {
-                "less_than": PRIORITY_ORDER[:i],
-                "less_than_equal": PRIORITY_ORDER[: i + 1],
-                "greater_than": PRIORITY_ORDER[i + 1 :],
-                "greater_than_equal": PRIORITY_ORDER[i:],
+                "less_than": PRIORITY_ORDER[:position],
+                "less_than_equal": PRIORITY_ORDER[: position + 1],
+                "greater_than": PRIORITY_ORDER[position + 1 :],
+                "greater_than_equal": PRIORITY_ORDER[position:],
             }[raw]
             if not chosen:
                 raise Untranslatable(f"priority {raw} {value}: no priority matches")
-            return leaf("Ticket", "priority", "in", ",".join(self.profile.priority_map[p] for p in chosen))
+            return leaf(
+                "Ticket", "priority", "in", ",".join(self.profile.priority_map[priority] for priority in chosen)
+            )
         return self._ticket("priority", raw, value, self.profile.priority_map.get)
 
     def _ticket_type(self, value):
@@ -263,15 +274,24 @@ class RuleTranslator:
             return leaf("Ticket", "_assignee", operator, sentinels[value])
         if value in ("current_user", "agent", "end_user"):
             raise Untranslatable(f"assignee is {value} in an automation")
-        user = self.user_email(str(value))
+        if value in (None, ""):
+            raise Untranslatable(f"assignee {raw} unassigned")
+        user = self.user(value)
         if not user:
             raise Untranslatable(f"assignee {value} is not in the users export")
         return leaf("Ticket", "_assignee", operator, user)
 
+    def user(self, value) -> str:
+        """The site user of a Zendesk user id, or "".
+
+        A value that is not an id, such as a typo or a placeholder, names no one and is never looked up.
+        """
+        return self.user_email(str(value)) if str(value).isdigit() else ""
+
     def _c_requester_id(self, raw, value):
         if value in ("requester_id", "current_user", "assignee_id"):
             raise Untranslatable(f"requester compared with {value}")
-        user = self.user_email(str(value)) if value not in (None, "") else ""
+        user = self.user(value)
         if not user:
             raise Untranslatable(f"requester {value!r} is not in the users export")
         return self._ticket("raised_by", raw, user)
@@ -279,7 +299,7 @@ class RuleTranslator:
     def _c_current_tags(self, raw, value):
         if raw not in ("includes", "not_includes"):
             raise Untranslatable(f"tags {raw}")
-        tags = [t for t in str(value or "").split() if t]
+        tags = [tag for tag in str(value or "").split() if tag]
         if not tags:
             raise Untranslatable("tag condition without tags")
         return leaf("Ticket", "_tags", OPERATORS[raw], ",".join(tags))
@@ -306,18 +326,18 @@ class RuleTranslator:
         raise Untranslatable(f"comment_is_public {value!r}")
 
     def _c_ticket_is_public(self, raw, value):
-        # Helpdesk has no private tickets: "is public" always holds, "is private" never does.
+        # Helpdesk has no private tickets, so "is public" always holds and "is private" never does.
         if (raw, value) in (("is", "public"), ("is_not", "private")):
             return ALWAYS_TRUE
         raise Untranslatable("ticket is private: Helpdesk tickets are all public")
 
     def _words(self, field, raw, value):
-        words = [w for w in str(value or "").split() if w]
+        words = [word for word in str(value or "").split() if word]
         if not words:
             raise Untranslatable(f"{field} without words")
         if raw in ("includes", "is", "includes_string"):
             return (
-                any_of(*(leaf("Ticket", field, "like", w) for w in words))
+                any_of(*(leaf("Ticket", field, "like", word) for word in words))
                 if len(words) > 1
                 else (leaf("Ticket", field, "like", words[0]))
             )
@@ -381,8 +401,10 @@ class RuleTranslator:
 
     @staticmethod
     def _triage_value(field, value):
-        """A Zendesk triage value as the triage row stores it: sentiment and language by record name,
-        confidences as numbers, intents by their key."""
+        """A Zendesk triage value as the ticket's triage field holds it.
+
+        Sentiment and language are record names, confidences are numbers, and intents are their keys.
+        """
         fields = targets.TRIAGE_FIELDS
         maps = {
             fields["sentiment"]: lambda v: SENTIMENT_MAP.get(v, (None,))[0],
@@ -400,8 +422,8 @@ class RuleTranslator:
         if not targets.extended():
             raise Untranslatable(f"AI triage condition: {targets.SKIP_REASON}")
         if raw in PRESENCE:
-            return leaf("AI Triage", field, "is", PRESENCE[raw])
-        return leaf("AI Triage", field, operator_for(raw, self.context), self._triage_value(field, value))
+            return leaf("Ticket", field, "is", PRESENCE[raw])
+        return leaf("Ticket", field, operator_for(raw, self.context), self._triage_value(field, value))
 
     def _requester_field(self, key, raw, value):
         field = self.profile.requester_fields.get(key)
@@ -417,7 +439,7 @@ class RuleTranslator:
     # Actions ------------------------------------------------------------------
 
     def placeholders(self, text: str | None) -> str:
-        """Zendesk placeholders in *text* as the contract's Jinja variables; others are kept as they are."""
+        """Replace the Zendesk placeholders in *text* with the contract's Jinja variables. Others are kept."""
         mapping = {**PLACEHOLDERS, **self.profile.placeholders}
 
         def swap(match):
@@ -427,11 +449,11 @@ class RuleTranslator:
         return PLACEHOLDER_RE.sub(swap, text or "").replace("\n", "<br>")
 
     def actions(self, actions: list[dict] | None) -> list[dict]:
-        """Action rows `{category, sub_category, value, subject, message}`; raises Untranslatable."""
-        return [self.action(a) for a in actions or []]
+        """Action rows `{category, sub_category, value, subject, message}`. Raises Untranslatable."""
+        return [self.action(action) for action in actions or []]
 
-    def action(self, a: dict) -> dict:
-        field, value = a.get("field") or "", a.get("value")
+    def action(self, zendesk_action: dict) -> dict:
+        field, value = zendesk_action.get("field") or "", zendesk_action.get("value")
         row = {"category": "Ticket", "sub_category": "", "value": "", "subject": "", "message": ""}
         if field in ("status", "custom_status_id"):
             status = self._status(value)
@@ -458,7 +480,7 @@ class RuleTranslator:
         if field in ("current_tags", "set_tags", "remove_tags"):
             if field == "set_tags":
                 raise Untranslatable("set tags: rules can add and remove tags only")
-            tags = ",".join(t for t in str(value or "").split() if t)
+            tags = ",".join(tag for tag in str(value or "").split() if tag)
             return {**row, "sub_category": "_remove_tags" if field == "remove_tags" else "_add_tags", "value": tags}
         if field in ("comment_value__internal_note", "reply_internal", "comment_value_html"):
             return {**row, "sub_category": "_add_comment", "message": self.placeholders(_text(value))}
@@ -503,16 +525,16 @@ class RuleTranslator:
             team = "_assigned_team" if to == "group_id" else self.group_id_map.get(str(to))
             if not team:
                 raise Untranslatable(f"notify group {to!r}")
-            sub, recipient = "team_email", team
+            sub_category, recipient = "team_email", team
         else:
             recipient = NOTIFY_RECIPIENTS.get(to) or self.user_email(str(to))
             if not recipient:
                 raise Untranslatable(f"notify user {to!r}")
-            sub = "user_email"
+            sub_category = "user_email"
         return {
             **row,
             "category": "Notify By",
-            "sub_category": sub,
+            "sub_category": sub_category,
             "value": recipient,
             "subject": self.placeholders(subject).replace("<br>", " "),
             "message": self.placeholders(body),
@@ -520,6 +542,7 @@ class RuleTranslator:
 
 
 def _parse_list(value):
+    """Parse a list that Zendesk stores as JSON or Python literal text. Other values are returned as they are."""
     if isinstance(value, str):
         for parse in (json.loads, ast.literal_eval):
             try:
@@ -543,7 +566,7 @@ class RuleMigrationMixin:
     action_doctype: str
 
     def translate_rule(self, doc: dict):
-        """(meet_all, meet_any, actions) of a Zendesk rule, or None when it is left out (and reported)."""
+        """(meet_all, meet_any, actions) of a Zendesk rule, or None when it is left out and reported."""
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import active_profile
 
         ticket_types = set()
@@ -569,7 +592,7 @@ class RuleMigrationMixin:
         return meet_all, meet_any, actions
 
     def translatable_ids(self, page: int = 1000) -> set[str]:
-        """Ids of the rules this step would write; the others land in left_out_items. Nothing is written."""
+        """Ids of the rules this step would write. The others land in left_out_items. Nothing is written."""
         ids, start = set(), 0
         while True:
             rows = list(self.get_data(start=start, limit=page))
@@ -604,13 +627,13 @@ class RuleMigrationMixin:
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import active_profile
 
         if not hasattr(self, "_ticket_columns"):
-            # With the fields the run creates first: a rule may use one before it exists.
+            # Include the fields the run creates, because a rule may use one before it exists.
             planned = custom_fields.planned_fields(active_profile(), "HD Ticket")
             self._ticket_columns = set(frappe.db.get_table_columns("HD Ticket")) | planned
         return self._ticket_columns
 
     def left_out(self, item: str):
-        """A rule the target cannot hold as it is: logged once, and listed by `plan`."""
+        """Record a rule the target cannot hold as it is. It is logged once and listed by `plan`."""
         if item not in self.left_out_items:
             self.left_out_items.append(item)
             self._logger.warning("Left out: %s", item)

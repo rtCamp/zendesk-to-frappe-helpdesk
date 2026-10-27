@@ -1,4 +1,4 @@
-// A pull's form: delete its pulled file, on request.
+// A finished pull's form offers to delete its pulled file.
 frappe.ui.form.on("Zendesk Migration Run", {
 	refresh(frm) {
 		const doc = frm.doc;

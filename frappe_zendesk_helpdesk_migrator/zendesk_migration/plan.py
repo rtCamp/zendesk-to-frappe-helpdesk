@@ -2,8 +2,8 @@
 
 `plan` compares the export with the site and counts, per doctype, the records the migration would
 create and the ones it would skip because they are already there, and lists every collision and every
-source record it leaves out. It writes nothing. `approve` signs a plan file; `apply` runs only an
-approved plan, and only while the export and the site still hold what the plan was made from, then
+source record it leaves out. It writes nothing. `approve` signs a plan file. `apply` runs only an
+approved plan, and only while the export and the site still hold what the plan was made from. It then
 checks that it wrote exactly what the plan said.
 """
 
@@ -17,18 +17,20 @@ from datetime import datetime
 import frappe
 
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.discover import DEFAULT_TABLES, connect_source
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.discover import connect_source
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import active_profile
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import STANDARD_TABLES
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import (
     ERROR_COUNTER,
+    NAME_LENGTH,
+    collation_keys,
     get_logger,
-    sanitize_group_name,
+    team_names,
     valid_email,
 )
 
 PLAN_VERSION = 1
 TICKET_PAGE = 5000
-TICKET_SIDE = ("HD Ticket", "Communication", "HD Ticket Comment")
 
 # Every doctype a plan counts, with the condition that selects the rows the migration writes, so a
 # count of the table before and after apply measures what apply wrote.
@@ -53,7 +55,7 @@ EXTENDED_COUNTED = (targets.TRIGGER_CATEGORY, targets.TRIGGER, targets.AUTOMATIO
 
 def counted() -> dict[str, str]:
     """The doctypes this site's plan counts: stock Helpdesk's, and helpdesk_extended's rules when installed."""
-    return {**STOCK_COUNTED, **({d: "" for d in EXTENDED_COUNTED} if targets.extended() else {})}
+    return {**STOCK_COUNTED, **({doctype: "" for doctype in EXTENDED_COUNTED} if targets.extended() else {})}
 
 
 STEPS = (
@@ -76,7 +78,7 @@ class PlanError(Exception):
 
 
 def site_count(doctype: str) -> int:
-    """The site's rows of *doctype* as the plan counts them (Files and Communications of tickets only)."""
+    """Count the site's rows of *doctype* as the plan counts them, with Files and Communications of tickets only."""
     condition = counted().get(doctype)
     where = f" WHERE {condition}" if condition else ""
     return frappe.db.sql(f"SELECT count(*) FROM `tab{doctype}`{where}")[0][0]  # nosemgrep
@@ -87,30 +89,39 @@ def site_counts() -> dict[str, int]:
 
 
 def existing(doctype: str, names, field: str = "name") -> set:
-    """Which of *names* the site already has in *field* of *doctype*, asked 1,000 at a time."""
-    names, found = list(names), set()
-    for i in range(0, len(names), 1000):
-        found.update(str(v) for v in frappe.get_all(doctype, {field: ["in", names[i : i + 1000]]}, pluck=field))
-    return found
+    """Return the *names* that *doctype* already holds in *field*.
+
+    Names match as MariaDB's collation compares them, ignoring case, accents and some emoji differences, so
+    asking for "BILLING" finds "Billing". Names are queried 1,000 at a time."""
+    names, found = [str(name) for name in names], set()
+    for start in range(0, len(names), 1000):
+        found.update(
+            str(value) for value in frappe.get_all(doctype, {field: ["in", names[start : start + 1000]]}, pluck=field)
+        )
+    if not found:
+        return set()
+    keys = collation_keys([*names, *found])
+    stored = {keys[name] for name in found}
+    return {name for name in names if keys[name] in stored}
 
 
 @dataclass
 class Planner:
     conn: object
     options: dict = field(default_factory=dict)
-    tables: dict = field(default_factory=lambda: dict(DEFAULT_TABLES))
+    tables: dict = field(default_factory=lambda: dict(STANDARD_TABLES))
 
     def __post_init__(self):
         self.create: Counter = Counter()
         self.skip: Counter = Counter()
         self.collisions: list[int] = []
         self.left_out: dict[str, list] = {}
-        self.seen: dict[str, set] = {}  # names an earlier step counted: each record is counted once
+        self.seen: dict[str, set] = {}  # Names an earlier step counted, so each record is counted once.
 
     def rows(self, query, params=None):
         from psycopg2 import sql
 
-        composed = sql.SQL(query).format(**{k: sql.Identifier(v) for k, v in self.tables.items()})
+        composed = sql.SQL(query).format(**{key: sql.Identifier(table) for key, table in self.tables.items()})
         with self.conn.cursor() as cur:
             cur.execute(composed, params)
             return cur.fetchall()
@@ -122,6 +133,14 @@ class Planner:
         self.create[doctype] += len(new)
         self.skip[doctype] += len(wanted) - len(new)
         seen |= wanted
+
+    def count_tags(self, names):
+        """Count tags as the site stores them, so the count matches what the steps write.
+
+        Names are cut to 140 characters, and names that MariaDB's collation treats as equal count once."""
+        names = {str(name)[:NAME_LENGTH] for name in names if name}
+        keys = collation_keys(names)
+        self.count("Tag", {keys[name] for name in names}, {keys[name] for name in existing("Tag", names)})
 
     def leave_out(self, reason: str, items):
         items = sorted(items)
@@ -135,14 +154,16 @@ class Planner:
         from frappe_zendesk_helpdesk_migrator.zendesk_migration import custom_fields
 
         profile = active_profile()
-        names = {f"{f['doctype']}-{f['fieldname']}" for f in custom_fields.fields_to_create(profile)}
+        names = {
+            f"{new_field['doctype']}-{new_field['fieldname']}" for new_field in custom_fields.fields_to_create(profile)
+        }
         self.count("Custom Field", names, existing("Custom Field", names))
 
         mapped = {profile.category_field, *profile.ticket_field_targets}
         fields = {
-            str(fid): title
-            for fid, ftype, key, title in self.rows("SELECT id, type, key, title FROM {ticket_fields}")
-            if custom_fields.is_custom({"type": ftype, "key": key})
+            str(field_id): title
+            for field_id, field_type, key, title in self.rows("SELECT id, type, key, title FROM {ticket_fields}")
+            if custom_fields.is_custom({"type": field_type, "key": key})
         }
         used = self.rows(
             """SELECT f.value->>'id', count(*)
@@ -151,7 +172,11 @@ class Planner:
         )
         self.leave_out(
             "ticket fields not migrated",
-            [f"{fields[fid]} ({fid}): {n} tickets" for fid, n in used if fid in fields and fid not in mapped],
+            [
+                f"{fields[field_id]} ({field_id}): {tickets} tickets"
+                for field_id, tickets in used
+                if field_id in fields and field_id not in mapped
+            ],
         )
         user_mapped = {*profile.customer_fields, *profile.contact_fields}
         users = self.rows(
@@ -159,14 +184,16 @@ class Planner:
                 CASE WHEN jsonb_typeof(user_fields) = 'object' THEN user_fields ELSE '{{}}'::jsonb END) AS e(k, v)
             WHERE e.v NOT IN ('null'::jsonb, '""'::jsonb, '[]'::jsonb) GROUP BY 1 ORDER BY 1"""
         )
-        self.leave_out("user fields not migrated", [f"{k}: {n} users" for k, n in users if k not in user_mapped])
+        self.leave_out(
+            "user fields not migrated", [f"{key}: {count} users" for key, count in users if key not in user_mapped]
+        )
 
     def plan_attachments(self):
-        """Nothing to count: the tickets' plan counts their Files, linked or copied."""
+        """Count nothing. The tickets' plan already counts their Files, linked or copied."""
 
     def plan_tag(self):
-        names = {r[0] for r in self.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")}
-        self.count("Tag", names, existing("Tag", names))
+        names = {row[0] for row in self.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")}
+        self.count_tags(names)
 
     def plan_agents(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.constant import AGENT_KINDS
@@ -182,19 +209,19 @@ class Planner:
         self.count("User", emails, existing("User", emails))
         self.count("HD Agent", emails, existing("HD Agent", emails))
 
-        groups = {gid: sanitize_group_name(name or "") for gid, name in self.rows("SELECT id, name FROM {groups}")}
+        groups = team_names(self.rows("SELECT id, name FROM {groups}"))
         teams = set(groups.values())
         self.count("HD Team", teams, existing("HD Team", teams))
-        with_rule = {t for t in teams if frappe.db.get_value("HD Team", t, "assignment_rule")}
+        with_rule = {team for team in teams if frappe.db.get_value("HD Team", team, "assignment_rule")}
         self.count("Assignment Rule", teams, with_rule)
 
         agent_ids = {uid: email for uid, email in rows if valid_email(email)}
         pairs = {
-            (groups[gid], agent_ids[uid])
-            for uid, gid in self.rows("SELECT user_id, group_id FROM {group_memberships}")
-            if uid in agent_ids and gid in groups
+            (groups[str(group_id)], agent_ids[uid])
+            for uid, group_id in self.rows("SELECT user_id, group_id FROM {group_memberships}")
+            if uid in agent_ids and str(group_id) in groups
         }
-        present = {tuple(r) for r in frappe.db.sql("SELECT parent, user FROM `tabHD Team Member`")}  # nosemgrep
+        present = {tuple(row) for row in frappe.db.sql("SELECT parent, user FROM `tabHD Team Member`")}  # nosemgrep
         self.count("HD Team Member", pairs, present)
 
     def plan_customers(self):
@@ -207,7 +234,7 @@ class Planner:
 
         profile = active_profile()
         rows = self.rows("SELECT u.email FROM {users} u WHERE " + latest_end_user().replace("{table}", "{users}"))
-        emails = {r[0] for r in rows}
+        emails = {row[0] for row in rows}
         current = latest_row("u").replace("{table}", "{users}")
         customers = self.rows(
             f"SELECT u.id, u.email FROM {{users}} u WHERE {profile.role_in((CUSTOMER,), 'u.role')} AND {current}"
@@ -217,8 +244,8 @@ class Planner:
         self.leave_out(
             "users whose role is not migrated",
             [
-                r[0]
-                for r in self.rows(
+                row[0]
+                for row in self.rows(
                     f"SELECT u.id FROM {{users}} u WHERE {profile.role_in((NOT_MIGRATED,), 'u.role')} AND {current}"
                 )
             ],
@@ -226,24 +253,24 @@ class Planner:
         with_customer = customer_emails()
         self.count("User", emails, existing("User", emails))
         self.count("HD Customer", emails, with_customer)
-        # A Contact named by the email, made with the customer unless one is already there.
+        # The customer step creates a Contact named by the email, unless one is already there.
         self.count("Contact", emails - with_customer, existing("Contact", emails - with_customer))
 
     def leave_out_invalid_emails(self, rows):
-        """Users whose email is no address a User can be named by (stray spaces, no "@"): left out, with the
-        email as the export has it, to be fixed there."""
+        """Leave out users whose email cannot name a User, such as one with stray spaces or no "@".
+
+        The email is listed as the export has it, so it can be fixed there."""
         self.leave_out(
             "users with an invalid email",
             [f"{uid}: {email!r}" for uid, email in rows if email and not valid_email(email)],
         )
 
     def _by_id(self, doctype: str, table: str):
-        ids = {str(r[0]) for r in self.rows(f"SELECT id FROM {{{table}}}")}
+        ids = {str(row[0]) for row in self.rows(f"SELECT id FROM {{{table}}}")}
         self.count(doctype, ids, existing(doctype, ids))
-        return ids
 
     def _extended_only(self, feature: str) -> bool:
-        """False, and the feature listed as skipped, when helpdesk_extended is not installed."""
+        """Return whether helpdesk_extended is installed. Without it, list *feature* as skipped."""
         if targets.extended():
             return True
         self.leave_out("skipped without helpdesk_extended", [f"{feature}: {targets.SKIP_REASON}"])
@@ -254,7 +281,7 @@ class Planner:
             self._by_id(targets.TRIGGER_CATEGORY, "trigger_categories")
 
     def _rules(self, migration, doctype: str, label: str):
-        """The rules Helpdesk can hold as they are; the others are listed as left out."""
+        """Count the rules Helpdesk can hold as they are, and list the others as left out."""
         ids = migration.translatable_ids()
         self.count(doctype, ids, existing(doctype, ids))
         self.leave_out(f"{label} left out (no exact Helpdesk equivalent)", migration.left_out_items)
@@ -276,18 +303,18 @@ class Planner:
 
         if not self._extended_only("macros"):
             return
-        ids = {str(r[0]) for r in self.rows("SELECT id FROM {macros}")}
+        ids = {str(row[0]) for row in self.rows("SELECT id FROM {macros}")}
         self.count(targets.MACRO, ids, migrated_macro_ids(ids))
 
     def plan_views(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.views.migrate import ViewsMigration
 
-        views = ViewsMigration(dry_run=True)
+        migration = ViewsMigration(dry_run=True)
         manual = {}
         ids = set()
         restricted, inactive = [], []
-        for view in views.iter_views():
-            reason = views.manual_review_reason(view)
+        for view in migration.iter_views():
+            reason = migration.manual_review_reason(view)
             if reason:
                 manual[str(view["id"])] = reason
                 continue
@@ -300,12 +327,14 @@ class Planner:
             self.leave_out(f"views imported without their team restriction ({targets.SKIP_REASON})", restricted)
             self.leave_out(f"views imported enabled though disabled in Zendesk ({targets.SKIP_REASON})", inactive)
         self.count("HD View", ids, existing("HD View", ids))
-        self.leave_out("views for manual review", [f"{vid}: {reason}" for vid, reason in manual.items()])
+        self.leave_out("views for manual review", [f"{view_id}: {reason}" for view_id, reason in manual.items()])
 
     @staticmethod
     def site_ticket_creations(ids) -> dict:
-        """Ticket id -> creation, for the ids the site already uses. Stock Helpdesk names tickets by a
-        naming series (text), a site may use an integer id: asked as text, read back as integers."""
+        """Map each of *ids* the site already uses to that ticket's creation time.
+
+        Stock Helpdesk names tickets by a text naming series, while a site may use integer ids. The ids are
+        queried as text and read back as integers."""
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate import site_ticket_creations
 
         return site_ticket_creations(ids)
@@ -324,15 +353,15 @@ class Planner:
             if not page:
                 break
             last = page[-1][0]
-            local = self.site_ticket_creations([r[0] for r in page])
+            on_site = self.site_ticket_creations([row[0] for row in page])
             new = []
-            for tid, created in page:
-                if tid not in local:
-                    new.append(tid)
-                elif local[tid] == local_datetime(created):
+            for ticket_id, created in page:
+                if ticket_id not in on_site:
+                    new.append(ticket_id)
+                elif on_site[ticket_id] == local_datetime(created):
                     self.skip["HD Ticket"] += 1
                 else:
-                    self.collisions.append(tid)
+                    self.collisions.append(ticket_id)
             planned["HD Ticket"] += len(new)
             if not new:
                 continue
@@ -351,8 +380,8 @@ class Planner:
             planned["File"] += (int(files_public) + int(files_internal)) * (2 if file_copies else 1)
             # The ticket step creates the tags its tickets carry that the site lacks.
             tags.update(
-                r[0]
-                for r in self.rows(
+                row[0]
+                for row in self.rows(
                     """SELECT DISTINCT t.value FROM {tickets}, jsonb_array_elements_text(
                         CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) AS t(value)
                     WHERE id = ANY(%s) AND t.value <> ''""",
@@ -360,11 +389,11 @@ class Planner:
                 )
             )
         if self.collisions and self.options.get("on_collision") != "skip":
-            # The ticket step stops before writing anything.
+            # The ticket step stops before it writes anything.
             self.leave_out("tickets: the step stops on collisions (on_collision=stop)", ["all"])
             return
         self.create.update(planned)
-        self.count("Tag", tags, existing("Tag", tags))
+        self.count_tags(tags)
 
     def run(self, steps=STEPS) -> dict:
         from frappe_zendesk_helpdesk_migrator.zendesk_migration import custom_fields
@@ -386,13 +415,16 @@ class Planner:
                 unmapped = unmapped_values(cur, self.tables["tickets"], active_profile())
             if unmapped:
                 raise PlanError(unmapped)
+        auto_triage = targets.auto_triage_problem() if "tickets" in steps else ""
+        if auto_triage:
+            raise PlanError(auto_triage)
         for step in steps:
             getattr(self, f"plan_{step}")()
         if not targets.extended() and "tickets" in steps:
             self.leave_out(
                 "skipped without helpdesk_extended",
                 [
-                    f"intents, sub-intents, sentiments and ticket triage rows: {targets.SKIP_REASON}",
+                    f"intents, sub-intents, sentiments and the tickets' AI triage fields: {targets.SKIP_REASON}",
                     f"extended ticket timestamps: {targets.SKIP_REASON}",
                 ],
             )
@@ -400,7 +432,7 @@ class Planner:
             self.leave_out("tickets whose id the site uses for another ticket", self.collisions)
         doctypes = sorted(set(self.create) | set(self.skip))
         return {
-            "doctypes": {d: {"create": self.create[d], "skip": self.skip[d]} for d in doctypes},
+            "doctypes": {doctype: {"create": self.create[doctype], "skip": self.skip[doctype]} for doctype in doctypes},
             "collisions": sorted(self.collisions),
             "left_out": self.left_out,
         }
@@ -418,7 +450,7 @@ def source_counts(conn, tables=None) -> dict:
 
 
 def body_hash(plan: dict) -> str:
-    body = {k: v for k, v in plan.items() if k != "approval"}
+    body = {key: value for key, value in plan.items() if key != "approval"}
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -465,8 +497,10 @@ def approve(plan: dict, approver: str | None = None) -> dict:
 
 
 def check_applicable(plan: dict, site: bool = True) -> None:
-    """Refuse a plan that is not approved, was edited after approval, or no longer fits the export,
-    the site or the profile. *site* False leaves out the site's counts, which a resumed run has changed."""
+    """Raise PlanError for a plan that is not approved, was edited after approval, or no longer fits the
+    export, the site or the profile.
+
+    With *site* False the site's counts are not compared, because a resumed run has already changed them."""
     approval = plan.get("approval")
     if not approval:
         raise PlanError("The plan is not approved: review it, then run `zendesk-helpdesk-migrator approve <plan>`.")
@@ -479,13 +513,24 @@ def check_applicable(plan: dict, site: bool = True) -> None:
     profile = active_profile()
     if plan["profile"]["hash"] != profile_hash(profile):
         raise PlanError(f"The profile changed since the plan was made ({plan['profile']['path']}): plan again.")
-    stale = {d: (n, now) for d, n in plan["site_counts"].items() if site and (now := site_counts().get(d)) != n}
+    current = site_counts() if site else {}
+    stale = {
+        doctype: (planned, current.get(doctype))
+        for doctype, planned in plan["site_counts"].items()
+        if site and current.get(doctype) != planned
+    }
     conn = connect_source()
     try:
         sources = source_counts(conn)
     finally:
         conn.close()
-    stale.update({f"source {t}": (n, sources.get(t)) for t, n in plan["source_counts"].items() if sources.get(t) != n})
+    stale.update(
+        {
+            f"source {table}": (planned, sources.get(table))
+            for table, planned in plan["source_counts"].items()
+            if sources.get(table) != planned
+        }
+    )
     if stale:
         raise PlanError(f"The site or the export changed since the plan was made, plan again: {stale}")
 
@@ -522,9 +567,10 @@ def summary(plan: dict) -> str:
 
 
 def run_steps(plan: dict, on_step=None, skip=(), on_page=None) -> int:
-    """The migration steps of the plan, in the README's order, but those in *skip*. Returns the number of
-    errors logged. *on_step(step, "start" | "end")*, when given, is told as each step starts and ends, and
-    *on_page()* after each page of tickets is committed."""
+    """Run the plan's steps in order, except those in *skip*, and return the number of errors logged.
+
+    *on_step(step, "start" | "end")*, when given, is called as each step starts and ends. *on_page()* is
+    called after each page of tickets is committed."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.attachments import AttachmentMigration
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.automation.migrate import AutomationMigration
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.custom_fields import create_fields
@@ -572,18 +618,20 @@ def run_steps(plan: dict, on_step=None, skip=(), on_page=None) -> int:
 
 
 def apply(plan: dict, on_step=None, resume: bool = False, skip=(), on_page=None) -> dict:
-    """Run an approved plan and compare what it wrote with what it planned. *resume* continues a run that
-    was interrupted, skipping the steps in *skip*: the comparison counts from the plan's own site counts."""
+    """Run an approved plan and compare what it wrote with what it planned.
+
+    *resume* continues an interrupted run and skips the steps in *skip*. The comparison then counts from the
+    plan's own site counts."""
     check_applicable(plan, site=not resume)
     before = plan["site_counts"] if resume else site_counts()
     errors = run_steps(plan, on_step, skip, on_page)
     after = site_counts()
-    written = {d: after[d] - before[d] for d in after}
-    planned = {d: c["create"] for d, c in plan["doctypes"].items()}
+    written = {doctype: after[doctype] - before[doctype] for doctype in after}
+    planned = {doctype: counts["create"] for doctype, counts in plan["doctypes"].items()}
     differences = {
-        d: {"planned": planned.get(d, 0), "written": written.get(d, 0)}
-        for d in sorted(set(planned) | {d for d, n in written.items() if n})
-        if planned.get(d, 0) != written.get(d, 0)
+        doctype: {"planned": planned.get(doctype, 0), "written": written.get(doctype, 0)}
+        for doctype in sorted(set(planned) | {doctype for doctype, count in written.items() if count})
+        if planned.get(doctype, 0) != written.get(doctype, 0)
     }
     return {
         "applied_at": datetime.now().isoformat(timespec="seconds"),
@@ -595,12 +643,12 @@ def apply(plan: dict, on_step=None, resume: bool = False, skip=(), on_page=None)
 
 
 def apply_plan(path: str, sample: int = 25, on_step=None) -> dict:
-    """Apply an approved plan file and reconcile; write the result beside it and return it."""
+    """Apply an approved plan file and reconcile, then write the result beside it and return it."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.reconcile import reconcile
 
     result = apply(read_plan(path), on_step=on_step)
     result["reconciliation"] = reconcile(sample)
     write_plan(result, path.removesuffix(".json") + ".result.json")
-    for doctype, d in result["differences"].items():
-        get_logger().error("%s: planned %s, written %s", doctype, d["planned"], d["written"])
+    for doctype, difference in result["differences"].items():
+        get_logger().error("%s: planned %s, written %s", doctype, difference["planned"], difference["written"])
     return result

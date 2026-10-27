@@ -38,14 +38,14 @@ def setUpModule():
 
 def bare(cls, **attrs):
     """A migration object without its __init__, which would connect to Postgres and the site."""
-    obj = object.__new__(cls)
-    obj._logger = get_logger()
-    obj.dry_run = False
-    obj.config = {"env": {"db_type": "postgres"}}
-    obj._keyset_after = {}
+    migration = object.__new__(cls)
+    migration._logger = get_logger()
+    migration.dry_run = False
+    migration.config = {"env": {"db_type": "postgres"}}
+    migration._keyset_after = {}
     for key, value in attrs.items():
-        setattr(obj, key, value)
-    return obj
+        setattr(migration, key, value)
+    return migration
 
 
 def ticket_migration(**attrs):
@@ -69,7 +69,6 @@ def ticket_migration(**attrs):
         "unknown_assignee": "unassigned",
         "_unknown_user_ids": defaultdict(set),
         "_skip_ticket_ids": set(),
-        "_site_url": "http://zd.test",
         "_file_has_azure_flag": False,
         "_ticket_columns": set(),
         "_category_field": DUMMY.category_field,
@@ -83,9 +82,9 @@ def ticket_migration(**attrs):
         "updated_at_from": None,
         "updated_at_to": None,
     }
-    obj = bare(TicketMigration, **{**defaults, **attrs})
-    obj.is_agent = lambda user: user == AGENT
-    return obj
+    migration = bare(TicketMigration, **{**defaults, **attrs})
+    migration.is_agent = lambda user: user == AGENT
+    return migration
 
 
 def utc(*args):
@@ -102,35 +101,67 @@ class TestNames(UnitTestCase):
     def test_ticket_type_titles(self):
         self.assertEqual(ticket_type_title("payout_delay"), "Payout Delay")
 
+    def test_groups_the_database_takes_as_one_get_their_own_team(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import team_names
+
+        groups = [
+            (3, "Café"),
+            (1, "cafe"),
+            (2, "\U0001f600 Sales"),
+            (4, "\U0001f389 Sales"),
+            (5, " \n "),
+            (6, "x" * 200),
+        ]
+        self.assertEqual(
+            team_names(groups),
+            {
+                "1": "cafe",
+                "2": "\U0001f600 Sales",
+                "3": "Café (2)",
+                "4": "\U0001f389 Sales (2)",
+                "5": "Group 5",
+                "6": "x" * 140,
+            },
+        )
+
+    def test_an_email_a_user_cannot_be_named_by_is_not_valid(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import valid_email
+
+        self.assertTrue(valid_email("ada@example.test"))
+        for email in (" ada@example.test", "ada@example", "ada@@example.test", None, f"{'a' * 130}@example.test"):
+            self.assertFalse(valid_email(email), email)
+
     def test_a_users_name_splits_even_when_it_is_only_spaces(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import name_parts
 
         self.assertEqual(name_parts("Ada Lovelace King"), ("Ada", "Lovelace King"))
         self.assertEqual(name_parts("Ada"), ("Ada", ""))
-        for empty in (None, "", "  ", "\t"):  # a random account had these
+        for empty in (None, "", "  ", "\t"):
             self.assertEqual(name_parts(empty), ("", ""))
 
 
 class TestAttachments(UnitTestCase):
-    """Plan items 2, 11 and 16."""
+    """File rows for the attachments of Zendesk comments."""
 
     attachment: ClassVar[dict] = {"id": 31200000002910, "file_name": "shot.png", "size": 184000}
 
     def test_one_file_per_attachment_on_its_comment(self):
-        """Phase 2 item 3: the agent UI reads only the comment's files, so one row per attachment."""
+        """The agent UI reads only the comment's files, so each attachment gets one row there."""
         files = ticket_migration().attachment_files(self.attachment, "Communication", "301", 7)
-        self.assertEqual([(f["attached_to_doctype"], f["attached_to_name"]) for f in files], [("Communication", "301")])
+        self.assertEqual(
+            [(file["attached_to_doctype"], file["attached_to_name"]) for file in files], [("Communication", "301")]
+        )
         self.assertEqual((files[0]["file_size"], files[0]["file_type"]), (184000, "image/png"))
 
     def test_ticket_copies_on_request(self):
         files = ticket_migration(ticket_file_copies=True).attachment_files(self.attachment, "Communication", "301", 7)
         self.assertEqual(
-            [(f["attached_to_doctype"], f["attached_to_name"]) for f in files],
+            [(file["attached_to_doctype"], file["attached_to_name"]) for file in files],
             [("Communication", "301"), ("HD Ticket", "7")],
         )
 
     def test_file_urls_are_relative(self):
-        """Phase 2 item 3: no host name baked into the File rows."""
+        """No host name is baked into the File rows."""
         (file,) = ticket_migration().attachment_files(self.attachment, "Communication", "301", 7)
         self.assertTrue(file["file_url"].startswith("/") and "://" not in file["file_url"])
         self.assertTrue(file["file_url"].endswith("31200000002910/shot.png"))
@@ -139,8 +170,8 @@ class TestAttachments(UnitTestCase):
         migration = ticket_migration(ticket_file_copies=True)
         first = migration.attachment_files(self.attachment, "HD Ticket Comment", "301", 7)
         again = migration.attachment_files(self.attachment, "HD Ticket Comment", "301", 7)
-        self.assertEqual([f["name"] for f in first], [f["name"] for f in again])
-        self.assertEqual(len({f["name"] for f in first}), 2)
+        self.assertEqual([file["name"] for file in first], [file["name"] for file in again])
+        self.assertEqual(len({file["name"] for file in first}), 2)
 
     def test_azure_flag_only_when_the_column_exists(self):
         without = ticket_migration(_file_has_azure_flag=False).attachment_files(
@@ -149,20 +180,20 @@ class TestAttachments(UnitTestCase):
         with_flag = ticket_migration(_file_has_azure_flag=True).attachment_files(
             self.attachment, "Communication", "1", 1
         )
-        self.assertTrue(all("custom_uploaded_to_azure" not in f for f in without))
-        self.assertTrue(all(f["custom_uploaded_to_azure"] == 1 for f in with_flag))
+        self.assertTrue(all("custom_uploaded_to_azure" not in file for file in without))
+        self.assertTrue(all(file["custom_uploaded_to_azure"] == 1 for file in with_flag))
 
     def test_known_broken_file_names_are_repaired(self):
         key, fixed = next(iter(DUMMY.attachment_file_names.items()))
         files = ticket_migration().attachment_files({"id": key, "file_name": "broken"}, "Communication", "1", 1)
-        self.assertEqual({f["file_name"] for f in files}, {fixed})
+        self.assertEqual({file["file_name"] for file in files}, {fixed})
 
 
 class TestMetricFields(UnitTestCase):
-    """Plan items 6 and 7, and N2."""
+    """Response and resolution fields derived from Zendesk's ticket metric events."""
 
     def events(self, *items):
-        return [{"metric": m, "type": t, "time": at} for m, t, at in items]
+        return [{"metric": metric, "type": event_type, "time": time} for metric, event_type, time in items]
 
     def test_activate_events_set_no_response_time(self):
         doc = {"status_category": "Open", "creation": local(utc(2026, 1, 1, 9))}
@@ -215,15 +246,15 @@ class TestMetricFields(UnitTestCase):
 
 
 class TestCommunications(UnitTestCase):
-    """Plan items 2 and 10."""
+    """Public comments become Communications and internal ones HD Ticket Comments."""
 
-    def comment(self, cid, public, author, at, **extra):
+    def comment(self, comment_id, public, author, created_at, **extra):
         return {
-            "id": cid,
+            "id": comment_id,
             "public": public,
             "author_id": author,
-            "created_at": at,
-            "html_body": f"<p>{cid}</p>",
+            "created_at": created_at,
+            "html_body": f"<p>{comment_id}</p>",
             **extra,
         }
 
@@ -243,7 +274,7 @@ class TestCommunications(UnitTestCase):
         rows, _ = ticket_migration().build_communications(
             comments, 7, "Subject", CUSTOMER, [{"comment_id": 303, "message_id": "<m303@example.test>"}]
         )
-        communications = {c["name"]: c for c in rows["Communication"]}
+        communications = {communication["name"]: communication for communication in rows["Communication"]}
         self.assertEqual(set(communications), {"301", "303"})
         self.assertEqual(communications["301"]["sender"], "from@example.test")
         self.assertEqual(communications["301"]["sent_or_received"], "Received")
@@ -251,9 +282,11 @@ class TestCommunications(UnitTestCase):
         self.assertEqual(communications["303"]["in_reply_to"], "301")
         self.assertEqual(communications["303"]["message_id"], "<m303@example.test>")
         self.assertEqual(communications["301"]["communication_date"], local(utc(2026, 1, 1, 9)))
-        self.assertEqual([(c["name"], c["reference_ticket"]) for c in rows["HD Ticket Comment"]], [("302", 7)])
         self.assertEqual(
-            sorted((f["attached_to_doctype"], f["attached_to_name"]) for f in rows["File"]),
+            [(comment["name"], comment["reference_ticket"]) for comment in rows["HD Ticket Comment"]], [("302", 7)]
+        )
+        self.assertEqual(
+            sorted((file["attached_to_doctype"], file["attached_to_name"]) for file in rows["File"]),
             [("Communication", "301"), ("HD Ticket Comment", "302")],
         )
 
@@ -267,9 +300,9 @@ class TestCommunications(UnitTestCase):
 
 
 class TestTicketBatch(UnitTestCase):
-    """Plan items 1, 4 and 7: everything derived is built before the insert."""
+    """Every row derived from a ticket is built before the insert."""
 
-    def ticket(self, **over):
+    def ticket(self, **overrides):
         created = local(utc(2026, 1, 1, 9))
         return {
             "name": 5,
@@ -290,7 +323,7 @@ class TestTicketBatch(UnitTestCase):
             "_zd_satisfaction": None,
             "_zd_tags": ["vip", "vip", "billing", ""],
             "_zd_followers": [1, 999],
-            **over,
+            **overrides,
         }
 
     def batch(self, doc, migration=None):
@@ -310,10 +343,12 @@ class TestTicketBatch(UnitTestCase):
     def test_followers_become_liked_by_and_follows_without_unknown_users(self):
         rows = self.batch(self.ticket())
         self.assertEqual(json.loads(rows["HD Ticket"][0]["_liked_by"]), [AGENT])
-        self.assertEqual([(f["ref_docname"], f["user"]) for f in rows["Document Follow"]], [("5", AGENT)])
+        self.assertEqual(
+            [(follow["ref_docname"], follow["user"]) for follow in rows["Document Follow"]], [("5", AGENT)]
+        )
 
     def test_assignee_gets_an_open_todo_even_when_resolved(self):
-        """As Helpdesk leaves it: a closed ToDo would take the agent out of `_assign`."""
+        """Helpdesk keeps the ToDo open, because a closed ToDo would take the agent out of `_assign`."""
         open_todo = self.batch(self.ticket())["ToDo"][0]
         self.assertEqual(
             (open_todo["allocated_to"], open_todo["reference_name"], open_todo["status"]), (AGENT, "5", "Open")
@@ -322,12 +357,14 @@ class TestTicketBatch(UnitTestCase):
         self.assertEqual(closed["status"], "Open")
         self.assertNotIn("ToDo", self.batch(self.ticket(assignee=None)))
 
-    def test_triage_links_to_records_by_name(self):
-        triage = self.batch(self.ticket())[targets.TRIAGE][0]
-        self.assertEqual(triage[TRIAGE["sentiment"]], "Neutral")
-        self.assertEqual(triage[TRIAGE["intent"]], "intent__account__activation__waiting")
-        self.assertEqual(triage[TRIAGE["ticket"]], 5)
-        self.assertEqual(triage["name"], ZendeskMigrationBase.deterministic_name("triage", 5))
+    def test_triage_is_on_the_ticket_linking_records_by_name(self):
+        ticket = self.batch(self.ticket())["HD Ticket"][0]
+        self.assertEqual(ticket[TRIAGE["sentiment"]], "Neutral")
+        self.assertEqual(ticket[TRIAGE["intent"]], "intent__account__activation__waiting")
+        self.assertEqual(ticket[TRIAGE["status"]], targets.TRIAGE_DONE)
+        # Without an intent the ticket was never triaged, so no triage field is set.
+        untriaged = self.batch(self.ticket(_zd_triage={TRIAGE["sentiment"]: "sentiment__neutral"}))["HD Ticket"][0]
+        self.assertFalse(set(TRIAGE.values()) & set(untriaged))
 
     def test_extended_timestamps(self):
         events = [
@@ -337,12 +374,12 @@ class TestTicketBatch(UnitTestCase):
         doc = {"modified": local(utc(2026, 1, 1, 13))}
         TicketMigration.apply_extended_timestamps(doc, events, "closed", "offered", None)
         self.assertEqual(
-            [doc[f] for f in targets.TICKET_TIMESTAMPS], [doc["modified"], local(utc(2026, 1, 1, 12)), None, 1]
+            [doc[field] for field in targets.TICKET_TIMESTAMPS], [doc["modified"], local(utc(2026, 1, 1, 12)), None, 1]
         )
         closed = {"modified": local(utc(2026, 1, 1, 13))}
         TicketMigration.apply_extended_timestamps(closed, [], "closed", None, None)
         self.assertEqual(
-            [closed[f] for f in targets.TICKET_TIMESTAMPS], [closed["modified"], None, closed["modified"], 0]
+            [closed[field] for field in targets.TICKET_TIMESTAMPS], [closed["modified"], None, closed["modified"], 0]
         )
         rated = {"modified": None}
         TicketMigration.apply_extended_timestamps(rated, [], "open", None, {"score": "good"})
@@ -350,17 +387,17 @@ class TestTicketBatch(UnitTestCase):
 
     def test_stock_helpdesk_gets_no_triage_or_extended_fields(self):
         ticket = self.batch(self.ticket())["HD Ticket"][0]
-        self.assertTrue(all(f in ticket for f in targets.TICKET_TIMESTAMPS))
+        self.assertTrue(all(field in ticket for field in targets.TICKET_TIMESTAMPS))
         stock = self.batch(self.ticket(), ticket_migration(_extended=False))
-        self.assertNotIn(targets.TRIAGE, stock)
+        self.assertFalse(set(TRIAGE.values()) & set(stock["HD Ticket"][0]))
         self.assertFalse(set(targets.TICKET_TIMESTAMPS) & set(stock["HD Ticket"][0]))
-        self.assertFalse(any(k.startswith("_zd_") for k in stock["HD Ticket"][0]))
+        self.assertFalse(any(field.startswith("_zd_") for field in stock["HD Ticket"][0]))
 
 
 class TestTicketMapping(UnitTestCase):
-    """Status, priority and type mapping, naive datetimes (plan item 15) and the unknown-assignee policy."""
+    """Status, priority and type mapping, naive datetimes and the unknown-assignee policy."""
 
-    def raw_ticket(self, **over):
+    def raw_ticket(self, **overrides):
         return {
             "id": 77,
             "subject": "x" * 200,
@@ -384,12 +421,12 @@ class TestTicketMapping(UnitTestCase):
                 {"id": 503, "value": "intent_confidence__high"},
                 {"id": 504, "value": "A summary"},
             ],
-            **over,
+            **overrides,
         }
 
-    def mapped(self, migration=None, **over):
+    def mapped(self, migration=None, **overrides):
         migration = migration or ticket_migration()
-        migration._fetch_tickets_postgres = lambda *args, **kwargs: [self.raw_ticket(**over)]
+        migration._fetch_tickets_postgres = lambda *args, **kwargs: [self.raw_ticket(**overrides)]
         return next(migration.get_data(start=0, limit=10))
 
     def test_field_mapping(self):
@@ -407,8 +444,10 @@ class TestTicketMapping(UnitTestCase):
         self.assertEqual((doc["_zd_tags"], doc["_zd_followers"]), (["vip"], [1]))
 
     def test_category_sets_the_type_and_a_mapped_field_its_field(self):
-        """The client's category drop-down is the ticket type (rules, views and macros compare it so); any
-        other mapped field goes to its field, a drop-down as its option's label."""
+        """The profile's category field sets the ticket type, which rules, views and macros compare.
+
+        Any other mapped field goes to its target field, and a drop-down value becomes its option's label.
+        """
         options = [{"value": "pay_late", "name": "Payment is late"}, {"value": "eu", "name": "Europe"}]
         migration = ticket_migration(
             _field_targets={"20": "custom_reason", "21": "custom_regions", "22": "custom_vip"},
@@ -431,7 +470,7 @@ class TestTicketMapping(UnitTestCase):
             ("Payout", "Payment is late", "Europe, Payment is late", 1),
         )
         self.assertNotIn("not migrated", doc.values())
-        # Without a category value, Zendesk's own type.
+        # Without a category value, the ticket keeps Zendesk's own type.
         self.assertEqual(self.mapped(migration)["ticket_type"], "Question")
 
     def test_unknown_status_falls_back_to_open(self):
@@ -460,13 +499,13 @@ class TestTicketMapping(UnitTestCase):
 
 
 class TestIntentRecords(UnitTestCase):
-    """Plan item 3: records are named by their Zendesk key; titles are readable and unique."""
+    """Triage records are named by their Zendesk key, and their titles are readable and unique."""
 
     def test_titles(self):
         self.assertEqual(intent_title("intent__software__sync_issue"), "Software / Sync Issue")
         records = intent_records(["intent__a__b_c", "intent__a__b__c", "intent__x"], taken=["X"])
         self.assertEqual(
-            [r[targets.TITLE_FIELD] for r in records],
+            [record[targets.TITLE_FIELD] for record in records],
             ["A / B C", "A / B / C", "X (intent__x)"],
         )
 
@@ -479,11 +518,14 @@ class TestIntentRecords(UnitTestCase):
         migration.migrate_sentiment()
         title = targets.TITLE_FIELD
         intents = created[targets.INTENT]
-        self.assertEqual([r["name"] for r in intents], DUMMY.intents)
+        self.assertEqual([record["name"] for record in intents], DUMMY.intents)
         self.assertEqual(intents[0][title], intent_title(DUMMY.intents[0]))
-        self.assertEqual(len({r[title] for r in intents}), len(intents))
-        self.assertEqual({r["name"]: r[title] for r in created[targets.SUB_INTENT]}, DUMMY.sub_intents)
-        self.assertEqual([r["name"] for r in created[targets.SENTIMENT]], [v[0] for v in SENTIMENT_MAP.values()])
+        self.assertEqual(len({record[title] for record in intents}), len(intents))
+        self.assertEqual({record["name"]: record[title] for record in created[targets.SUB_INTENT]}, DUMMY.sub_intents)
+        self.assertEqual(
+            [record["name"] for record in created[targets.SENTIMENT]],
+            [sentiment[0] for sentiment in SENTIMENT_MAP.values()],
+        )
 
     def test_nothing_without_helpdesk_extended(self):
         migration = bare(IntentMigration, doctype=targets.INTENT)
@@ -493,13 +535,13 @@ class TestIntentRecords(UnitTestCase):
 
 
 class TestCustomerNames(UnitTestCase):
-    """Plan item 13: a name more than one customer carries gets the email appended."""
+    """A name that more than one customer carries gets the email appended."""
 
     def test_unique_names_stay(self):
         self.assertEqual(CustomerMigration.customer_name("Jane Doe", "jane@example.test", set()), "Jane Doe")
 
     def test_shared_names_get_the_email(self):
-        # The names as they are: MariaDB, comparing as the unique index does, found they collide.
+        # The set holds the names as stored. They collide when MariaDB compares them as the unique index does.
         duplicates = {"Jane Doe", "JANE DOE"}
         self.assertEqual(
             CustomerMigration.customer_name("Jane Doe", "jane@example.test", duplicates), "Jane Doe (jane@example.test)"
@@ -515,7 +557,7 @@ class TestCustomerNames(UnitTestCase):
 
 
 class TestIndexRestore(UnitTestCase):
-    """Plan item 13: an index that cannot be recreated fails the step."""
+    """An index that cannot be recreated fails the step."""
 
     def test_failed_restore_raises(self):
         migration = bare(ZendeskMigrationBase, doctype="HD Customer")
@@ -536,7 +578,7 @@ class TestIndexRestore(UnitTestCase):
 
 
 class TestViewFilters(UnitTestCase):
-    """Plan item 9: a condition HD cannot express sends the view to manual review."""
+    """A condition that Helpdesk cannot express sends the view to manual review."""
 
     def view(self, *conditions, any_=()):
         return {"conditions": {"all": list(conditions), "any": list(any_)}}
@@ -566,6 +608,8 @@ class TestViewFilters(UnitTestCase):
             {"field": "current_via_id", "operator": "is", "value": "4"},
             {"field": "current_tags", "operator": "includes", "value": "vip urgent"},
             {"field": "custom_fields_501", "operator": "is", "value": "x"},
+            {"field": "satisfaction_score", "operator": "includes", "value": "bad"},  # one value, not a list
+            {"field": "custom_fields_501", "operator": "is", "value": ["a", "b"]},
         ):
             self.assertIsNone(self.filters(condition), condition)
         # An OR with an unassigned branch, or across fields, has no single filter.
@@ -617,7 +661,7 @@ class TestViewFilters(UnitTestCase):
         self.assertEqual(self.filters({"field": "support_type", "operator": "is", "value": "human"}), {})
         sentiment = {"field": "custom_fields_500", "operator": "is", "value": "sentiment__negative"}
         with patch.object(targets, "extended", return_value=True):
-            self.assertEqual(self.filters(sentiment), {f"_triage__{TRIAGE['sentiment']}": "Negative"})
+            self.assertEqual(self.filters(sentiment), {TRIAGE["sentiment"]: "Negative"})
         with patch.object(targets, "extended", return_value=False):
             self.assertIsNone(self.filters(sentiment))
         category = {"field": f"custom_fields_{DUMMY.category_field}", "operator": "is", "value": "payout"}
@@ -633,6 +677,14 @@ class TestViewFilters(UnitTestCase):
             self.assertEqual(access, {"public": 0, "user": "agent@example.test"})
             with self.assertRaises(Untranslatable):
                 migration._build_access({"restriction": {"type": "User", "id": 8}}, [])
+
+    def test_a_title_longer_than_a_label_is_cut(self):
+        migration = self.migration()
+        migration.dry_run = True
+        view = {"id": 5, "title": "T" * 300, **self.view({"field": "status", "operator": "is", "value": "open"})}
+        with patch.object(frappe.db, "exists", return_value=False):
+            label = migration.migrate_view(view)["label"]
+        self.assertEqual((len(label), label[-1]), (140, "\u2026"))
 
     def test_satisfaction_filters_on_the_rating(self):
         self.assertEqual(
@@ -693,7 +745,7 @@ class TestAgentState(UnitTestCase):
 
 class TestCommands(UnitTestCase):
     def test_ticket_clean_takes_yes(self):
-        """Plan item 14: `ticket clean --yes` runs without a prompt."""
+        """`ticket clean --yes` runs without a prompt."""
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket import clean
 
         self.assertIn("--yes", [opt for param in clean.params for opt in param.opts])
@@ -701,7 +753,7 @@ class TestCommands(UnitTestCase):
     def test_ticket_run_policies(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket import run
 
-        # Unset, the profile decides; the defaults stop on a collision and leave unknown assignees out.
+        # When unset, the profile decides. The defaults stop on a collision and leave unknown assignees out.
         options = {param.name: param for param in run.params}
         self.assertIsNone(options["on_collision"].default)
         self.assertIsNone(options["unknown_assignee"].default)
@@ -716,7 +768,7 @@ class TestCommands(UnitTestCase):
 
 
 class TestLoadControl(UnitTestCase):
-    """Phase 2: ranges for parallel jobs, checkpoint keys, no network calls during the load."""
+    """Ranges for parallel jobs, checkpoint keys, and no network calls during the load."""
 
     def test_ranges_are_contiguous_and_cover_every_id(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate import ranges_from_cuts
@@ -769,7 +821,7 @@ class TestLoadControl(UnitTestCase):
 
 
 class TestDeadlocks(UnitTestCase):
-    """Phase 2 item 2: parallel range jobs can deadlock; a page is rolled back and retried, never half kept."""
+    """Parallel range jobs can deadlock. A deadlocked page is rolled back and retried, never half kept."""
 
     def test_bulk_insert_does_not_fall_back_after_a_deadlock(self):
         migration = bare(ZendeskMigrationBase, doctype="HD Ticket")
@@ -808,18 +860,18 @@ class TestDeadlocks(UnitTestCase):
 
 
 class TestInsertIgnore(UnitTestCase):
-    """The ticket load's insert path: the driver's escaping, statements split by rows and by size."""
+    """The ticket load's insert path, with the driver's escaping and statements split by rows and by size."""
 
     def statements(self, values, **limits):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration import base
 
-        sent, sql = [], frappe.db.sql
+        sent, original_sql = [], frappe.db.sql
 
         def capture(query, *args, **kwargs):
-            # Only the inserts: formatting a time reads the site's settings through frappe.db.sql too.
+            # Capture only the inserts. Formatting a time also reads the site's settings through frappe.db.sql.
             if str(query).startswith("INSERT IGNORE"):
                 return sent.append(query)
-            return sql(query, *args, **kwargs)
+            return original_sql(query, *args, **kwargs)
 
         with (
             patch.object(frappe.db, "sql", side_effect=capture),
@@ -829,8 +881,6 @@ class TestInsertIgnore(UnitTestCase):
         return sent
 
     def test_values_are_escaped_as_the_driver_does(self):
-        import datetime
-
         (sql,) = self.statements(
             [
                 ["it's", {"a": 1}],
@@ -850,3 +900,21 @@ class TestInsertIgnore(UnitTestCase):
         self.assertEqual(len(self.statements(rows, INSERT_MAX_ROWS=4)), 3)
         self.assertEqual(len(self.statements(rows, INSERT_MAX_BYTES=130)), 5)
         self.assertEqual(self.statements([]), [])
+
+
+class TestAutoTriage(UnitTestCase):
+    """helpdesk_extended would send every migrated ticket to its AI provider and overwrite its triage."""
+
+    def problem(self, extended, settings):
+        with (
+            patch.object(targets, "extended", return_value=extended),
+            patch.object(frappe.db, "get_single_value", side_effect=lambda doctype, field: settings[field]),
+        ):
+            return targets.auto_triage_problem()
+
+    def test_refused_only_while_triage_runs_on_new_tickets(self):
+        enabled = {"ai_enabled": 1, "auto_triage_on_create": 1}
+        self.assertIn("auto triage on create", self.problem(True, enabled))
+        self.assertEqual(self.problem(True, {**enabled, "auto_triage_on_create": 0}), "")
+        self.assertEqual(self.problem(True, {**enabled, "ai_enabled": 0}), "")
+        self.assertEqual(self.problem(False, enabled), "")

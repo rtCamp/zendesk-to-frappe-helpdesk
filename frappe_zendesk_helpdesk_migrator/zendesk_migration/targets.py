@@ -8,7 +8,7 @@ The migrator never creates these doctypes or fields, and never writes the app's 
 
 import frappe
 
-APP = "helpdesk_extended"
+APP = "frappe_helpdesk_extended"
 SKIP_REASON = f"{APP} not installed"
 
 # Rules ------------------------------------------------------------------------
@@ -59,7 +59,7 @@ MACRO_TEAM_FIELD = "team"
 
 # Ticket fields the rules read and write --------------------------------------
 
-# helpdesk_extended's own fields on HD Ticket; the migrator never offers them as targets.
+# helpdesk_extended's own fields on HD Ticket. The migrator never offers them as targets.
 FIELD_PREFIX = "hdx_"
 STATUS_CHANGED_ON = "hdx_status_changed_on"
 SOLVED_ON = "hdx_solved_on"
@@ -77,21 +77,29 @@ VIEW_TEAM_FIELD = "team"
 
 # AI triage --------------------------------------------------------------------
 
-TRIAGE = "HDX Ticket Triage"
+# A ticket's triage result is held in fields on HD Ticket itself, at permission level 1 (agents only).
 TRIAGE_FIELDS = {
-    "ticket": "ticket",
-    "status": "status",
-    "intent": "intent",
-    "sub_intent": "sub_intent",
-    "sentiment": "sentiment",
-    "language": "language",
-    "priority": "priority",
-    "summary": "summary",
-    "confidence_intent": "confidence_intent",
-    "confidence_sentiment": "confidence_sentiment",
-    "confidence_language": "confidence_language",
+    "status": "hdx_triage_status",
+    "intent": "hdx_intent",
+    "sub_intent": "hdx_sub_intent",
+    "sentiment": "hdx_sentiment",
+    "language": "hdx_language",
+    "priority": "hdx_ai_priority",
+    "summary": "hdx_ai_summary",
+    "confidence_intent": "hdx_intent_confidence",
+    "confidence_sentiment": "hdx_sentiment_confidence",
+    "confidence_language": "hdx_language_confidence",
 }
-# Zendesk intelligent-triage field key -> triage row field.
+TRIAGE_DONE = "Completed"
+# The app's history of triage runs, one row per run. The migrator writes none. Deleting a ticket by SQL
+# skips the app's own on_trash, so the migrator deletes the ticket's rows itself.
+TRIAGE_LOG = "HDX Triage Log"
+TRIAGE_LOG_TICKET = "ticket"
+# Ticket fields a macro may set. Rules and macros cannot set the triage status or the confidences.
+TRIAGE_SETTABLE = tuple(
+    TRIAGE_FIELDS[key] for key in ("intent", "sub_intent", "sentiment", "language", "priority", "summary")
+)
+# Zendesk intelligent-triage field key -> ticket field.
 TRIAGE_SOURCE_FIELDS = {
     "ml_triage_sentiment": TRIAGE_FIELDS["sentiment"],
     "ml_triage_intent": TRIAGE_FIELDS["intent"],
@@ -106,6 +114,11 @@ SENTIMENT = "HDX Triage Sentiment"
 TITLE_FIELD = "title"
 ICON_FIELD = "icon"
 
+# With both settings on, the app triages every new ticket through its AI provider. Migrated tickets would
+# then be sent to the provider, at a cost, and their imported triage overwritten.
+SETTINGS = "HDX Settings"
+AUTO_TRIAGE = ("ai_enabled", "auto_triage_on_create")
+
 # Every doctype the app provides that the migrator writes.
 DOCTYPES = (
     TRIGGER_CATEGORY,
@@ -117,7 +130,6 @@ DOCTYPES = (
     MACRO_ACTION,
     MACRO_TEAM,
     VIEW_TEAM,
-    TRIAGE,
     INTENT,
     SUB_INTENT,
     SENTIMENT,
@@ -130,7 +142,7 @@ FEATURES = (
     "automations",
     "macros",
     "view team restrictions and disabling",
-    "intents, sub-intents, sentiments and ticket triage rows",
+    "intents, sub-intents, sentiments and the tickets' AI triage fields",
     "extended ticket timestamps",
 )
 
@@ -138,7 +150,7 @@ _installed: bool | None = None
 
 
 def extended() -> bool:
-    """Is helpdesk_extended installed on this site? Checked once per process."""
+    """Return whether helpdesk_extended is installed on this site. The check runs once per process."""
     global _installed
     if _installed is None:
         _installed = APP in frappe.get_installed_apps()
@@ -146,11 +158,21 @@ def extended() -> bool:
 
 
 def reset():
-    """Forget the cached check (tests switch it, and a new site may differ)."""
+    """Forget the cached check. Tests switch it, and another site may differ."""
     global _installed
     _installed = None
 
 
+def auto_triage_problem() -> str:
+    """Return why tickets cannot be migrated while the app triages new tickets itself, or "" when it does not."""
+    if not extended() or not all(frappe.db.get_single_value(SETTINGS, setting) for setting in AUTO_TRIAGE):
+        return ""
+    return (
+        f"{SETTINGS} triages every new ticket with AI: migrated tickets would be sent to the AI provider and "
+        "their Zendesk triage overwritten. Switch off auto triage on create for the migration."
+    )
+
+
 def skipped_features() -> list[str]:
-    """The features this site cannot take, each with its reason; empty with the app installed."""
+    """Return the features this site cannot take, each with its reason. The list is empty with the app installed."""
     return [] if extended() else [f"{feature}: {SKIP_REASON}" for feature in FEATURES]

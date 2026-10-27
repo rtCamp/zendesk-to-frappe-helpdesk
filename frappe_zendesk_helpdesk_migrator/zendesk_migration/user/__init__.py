@@ -10,7 +10,6 @@ from .customer_migrate import CustomerMigration
 @init_site_context
 def user(ctx):
     """Commands for user migration."""
-    pass
 
 
 @user.command("migrate-customers", help="Migrate customers from Zendesk to Frappe HD.")
@@ -18,10 +17,10 @@ def user(ctx):
 @click.option("--limit", default=1000, type=int, help="Maximum number of documents to migrate")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option("--collection-name", default="zendesk_incremental_users", help="Source table name for users")
-@click.option("--migrate-unsubscribe", is_flag=False, help="Migrate unsubscribe data")
+@click.option("--migrate-unsubscribe", is_flag=True, help="Also import Email Unsubscribe records")
 @init_site_context
 def run(ctx, start: int, limit: int, dry_run: bool, collection_name: str, migrate_unsubscribe: bool):
-    """Migrates Zendesk tickets to Frappe HD Ticket doctype."""
+    """Migrates Zendesk end users to HD Customers, Contacts and website Users."""
 
     migration = CustomerMigration(
         start=start,

@@ -1,20 +1,26 @@
 <template>
-  <section class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
+  <section class="flex flex-col gap-4" :class="scope === 'fields' && 'border-t border-outline-gray-1 pt-6'">
     <div class="flex flex-wrap items-center gap-3">
       <div class="min-w-0 flex-1">
-        <h2 class="text-lg font-semibold text-ink-gray-9">Pull from Zendesk</h2>
+        <h2 class="text-lg font-semibold text-ink-gray-9">{{ scope === "fields" ? "Pull the account's fields" : "Pull the data" }}</h2>
         <p class="text-p-sm text-ink-gray-5">
-          Copies the account into this site through the API, in the background: close the page whenever you like.
-          A later pull fetches only what changed.
+          <template v-if="scope === 'fields'">
+            Reads the account's ticket and user fields, groups, tags, views and rules (no tickets or users yet), so the
+            mapping can be decided first. Takes a minute or two.
+          </template>
+          <template v-else>
+            Copies users, tickets, comments and satisfaction ratings into this site through the API, in the background:
+            close the page whenever you like. A later pull fetches only what changed.
+          </template>
         </p>
       </div>
       <Button
         variant="solid"
         icon-left="lucide-download-cloud"
-        :label="S.server.pull_file && pull?.status === 'Succeeded' ? 'Pull changes' : 'Pull'"
+        :label="label"
         :loading="S.busy === 'Starting the pull'"
-        :disabled="!!S.busy || pullLive || blocked || (!S.test?.ok && !pull)"
-        @click="actions.pull"
+        :disabled="!!S.busy || pullLive || blocked || !ready || (scope === 'fields' && !S.test?.ok && !pull)"
+        @click="actions.pull(scope)"
       />
     </div>
 
@@ -41,13 +47,13 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="s in pull.steps" :key="s.step" class="border-t border-outline-gray-1 text-base">
-              <td class="px-3.5 py-2 text-ink-gray-8">{{ s.step === "seal" ? "Seal the file" : S.server.labels[s.step] }}</td>
-              <td class="px-3.5 py-2"><Badge :theme="THEMES[stepStatus(pull, s)]" :label="stepStatus(pull, s)" /></td>
+            <tr v-for="step in pull.steps" :key="step.step" class="border-t border-outline-gray-1 text-base">
+              <td class="px-3.5 py-2 text-ink-gray-8">{{ step.step === "seal" ? "Seal the file" : S.server.labels[step.step] }}</td>
+              <td class="px-3.5 py-2"><Badge :theme="THEMES[stepStatus(pull, step)]" :label="stepStatus(pull, step)" /></td>
               <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-8">
-                {{ fmt(s.ok) }}<span v-if="s.planned" class="text-ink-gray-5"> of about {{ fmt(s.planned) }}</span>
+                {{ fmt(step.ok) }}<span v-if="step.planned" class="text-ink-gray-5"> of about {{ fmt(step.planned) }}</span>
               </td>
-              <td class="px-3.5 py-2 tabular-nums text-ink-gray-5">{{ when(s.through) }}</td>
+              <td class="px-3.5 py-2 tabular-nums text-ink-gray-5">{{ when(step.through) }}</td>
             </tr>
           </tbody>
         </table>
@@ -59,18 +65,45 @@
 <script setup>
 import { Badge, Button, Progress } from "frappe-ui";
 import { computed } from "vue";
-import { S, THEMES, actions, fmt, pullLive, pullRun as pull, resetLive, runLive, statusLabel, stepStatus, when } from "../connector";
+import {
+  S,
+  THEMES,
+  actions,
+  fmt,
+  isDataPull,
+  pullLive,
+  pullRun,
+  resetLive,
+  runLive,
+  statusLabel,
+  stepStatus,
+  when,
+} from "../connector";
 import RunActivity from "./RunActivity.vue";
 
+// *scope* is "fields" or "data". *ready* is anything else the pull waits for, such as the agreed disk space for a
+// data pull.
+const props = defineProps({ scope: { type: String, default: "data" }, ready: { type: Boolean, default: true } });
+// The latest pull, when it is this panel's kind.
+const pull = computed(() => (isDataPull(pullRun.value) === (props.scope === "data") ? pullRun.value : null));
 const blocked = computed(() => runLive.value || resetLive.value);
+const label = computed(() => {
+  const again = pull.value?.status === "Succeeded";
+  if (props.scope === "fields") return again ? "Pull the fields again" : "Pull fields";
+  return again ? "Pull changes" : "Pull the data";
+});
 const size = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${((bytes || 0) / 1e6).toFixed(1)} MB`);
 
-// Finished streams count whole; the running one by its records against Zendesk's count, when it has one.
+// A finished stream counts in full. The running stream counts its records against Zendesk's count, when it has one.
 const pct = computed(() => {
   const steps = pull.value?.steps || [];
   if (!steps.length) return 0;
-  const share = (s) =>
-    s.status === "Succeeded" ? 1 : s.status === "Running" && s.planned ? Math.min(0.99, (s.ok || 0) / s.planned) : 0;
-  return Math.round((steps.reduce((a, s) => a + share(s), 0) / steps.length) * 100);
+  const share = (step) =>
+    step.status === "Succeeded"
+      ? 1
+      : step.status === "Running" && step.planned
+        ? Math.min(0.99, (step.ok || 0) / step.planned)
+        : 0;
+  return Math.round((steps.reduce((total, step) => total + share(step), 0) / steps.length) * 100);
 });
 </script>

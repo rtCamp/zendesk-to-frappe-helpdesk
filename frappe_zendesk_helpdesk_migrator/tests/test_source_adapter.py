@@ -12,6 +12,10 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import email_ok, v
 
 from .utils import DUMMY_PROFILE, StepTestCase
 
+# Number of views adapt() creates for tables the dummy export lacks. The export has no user field
+# definitions, so those read as empty.
+ABSENT = 1
+
 CLIENT_TICKETS = """CREATE TEMP TABLE client_tickets (
     ticket_no bigint, title text, state text, opened_by bigint, opened timestamptz, changed timestamptz,
     subject text
@@ -27,7 +31,7 @@ class TestSourceAdapter(StepTestCase):
         self.conn.close()
 
     def test_an_export_with_the_standard_names_gets_no_view(self):
-        self.assertEqual(adapt(self.conn, {}), 0)
+        self.assertEqual(adapt(self.conn, {}), ABSENT)
 
     def test_the_clients_table_and_columns_read_under_the_standard_names(self):
         self.cur.execute(CLIENT_TICKETS)
@@ -48,11 +52,12 @@ class TestSourceAdapter(StepTestCase):
                 }
             },
         }
-        self.assertEqual(adapt(self.conn, mapping), 1)
+        self.assertEqual(adapt(self.conn, mapping), 1 + ABSENT)
         self.cur.execute(
             "SELECT id, subject, status, requester_id, priority, assignee_id FROM zendesk_incremental_tickets"
         )
-        # Mapped columns are renamed (the client's own "subject" gives way), and the rest read as NULL.
+        # Mapped columns take the standard names, and the client's own "subject" column gives way. Unmapped
+        # columns read as NULL.
         self.assertEqual(self.cur.fetchall(), [(7, "Payout late", "open", 42, None, None)])
 
     def test_a_view_keeps_the_rows_ctid_for_ordering_duplicates(self):
@@ -106,8 +111,8 @@ class TestSourceAdapter(StepTestCase):
         self.assertEqual(self.cur.fetchone(), (0, None))
 
 
-# Users with odd roles and emails: a role with quote, brace and percent, one nobody mapped, one left out on
-# purpose, and an email with stray spaces.
+# Users with odd roles and emails: a role with a quote, braces and a percent sign, a role nobody mapped,
+# a role left out on purpose, and an email with stray spaces.
 CLIENT_PEOPLE = """CREATE TEMP TABLE client_people AS SELECT * FROM (VALUES
     (91, 'a@x.test', 'Staff''s {lead} 100%', now()),
     (92, '  B@X.TEST ', 'Customer', now()),

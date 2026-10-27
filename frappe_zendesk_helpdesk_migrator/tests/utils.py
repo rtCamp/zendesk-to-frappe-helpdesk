@@ -19,7 +19,7 @@ from frappe.utils import convert_utc_to_system_timezone, get_datetime
 
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import use_profile
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import ERROR_COUNTER, sanitize_group_name
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import ERROR_COUNTER, team_names
 
 # Default source table names, as the migrator's commands use them.
 SOURCE = {
@@ -42,7 +42,7 @@ SOURCE = {
 
 # The test profile, built by `init` from the dummy export (see fixtures/dummy_answers.yaml).
 DUMMY_PROFILE = os.path.join(os.path.dirname(__file__), "fixtures", "dummy.yaml")
-EXTENDED_SKIP_MESSAGE = "install helpdesk_extended on zdtest-hdx.localhost first"
+EXTENDED_SKIP_MESSAGE = "install frappe_helpdesk_extended on zdtest-hdx.localhost first"
 SKIP_MESSAGE = "start zendesk-dummy-pg first: the dummy Zendesk Postgres is not reachable ({})"
 
 
@@ -75,14 +75,14 @@ def norm(value):
 
 def mismatches(expected_by_id: dict, actual_by_id: dict) -> dict:
     """Fields that differ, per id: {id: {field: (expected, actual)}}. Empty when everything matches."""
-    out = {}
-    for key in sorted(expected_by_id):
-        actual = actual_by_id.get(key)
-        for field, value in expected_by_id[key].items():
-            got = None if actual is None else norm(actual.get(field))
-            if norm(value) != got:
-                out.setdefault(key, {})[field] = (norm(value), got)
-    return out
+    differing = {}
+    for record_id in sorted(expected_by_id):
+        actual = actual_by_id.get(record_id)
+        for field, value in expected_by_id[record_id].items():
+            actual_value = None if actual is None else norm(actual.get(field))
+            if norm(value) != actual_value:
+                differing.setdefault(record_id, {})[field] = (norm(value), actual_value)
+    return differing
 
 
 class Source:
@@ -91,14 +91,14 @@ class Source:
     def __init__(self):
         import psycopg2
 
-        with open(frappe.get_site_path("config.toml"), "rb") as f:
-            pg = tomllib.load(f)["postgres"]
+        with open(frappe.get_site_path("config.toml"), "rb") as config_file:
+            postgres = tomllib.load(config_file)["postgres"]
         self.conn = psycopg2.connect(
-            host=pg["host"],
-            port=pg.get("port", 5432),
-            dbname=pg["database"],
-            user=pg["username"],
-            password=pg["password"],
+            host=postgres["host"],
+            port=postgres.get("port", 5432),
+            dbname=postgres["database"],
+            user=postgres["username"],
+            password=postgres["password"],
             connect_timeout=3,
         )
         self.conn.set_session(readonly=True, autocommit=True)
@@ -106,61 +106,68 @@ class Source:
     def rows(self, query, params=None):
         from psycopg2.extras import RealDictCursor
 
-        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(query.format(**SOURCE), params)
-            return cur.fetchall()
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(query.format(**SOURCE), params)
+            return cursor.fetchall()
 
     def value(self, query, params=None):
-        with self.conn.cursor() as cur:
-            cur.execute(query.format(**SOURCE), params)
-            value = cur.fetchone()[0]
+        with self.conn.cursor() as cursor:
+            cursor.execute(query.format(**SOURCE), params)
+            value = cursor.fetchone()[0]
         return int(value) if isinstance(value, Decimal) else value
 
     @cached_property
     def users(self):
-        """Zendesk user id -> (email, role, active, suspended, name); the latest row wins."""
+        """Map each Zendesk user id to (email, role, active, suspended, name), taking the latest row."""
         rows = self.rows("SELECT id, email, role, active, suspended, name FROM {users} ORDER BY id, updated_at")
-        return {r["id"]: (r["email"], r["role"], r["active"], r["suspended"], r["name"]) for r in rows}
+        return {row["id"]: (row["email"], row["role"], row["active"], row["suspended"], row["name"]) for row in rows}
 
     def user_email(self, user_id):
-        """Requester, submitter or comment author: ids missing from the export become Administrator."""
+        """Email of a requester, submitter or comment author. Ids missing from the export become Administrator."""
         if not user_id:
             return None
         return self.users[user_id][0] if user_id in self.users else "Administrator"
 
     def agent_user(self, user_id):
-        """Assignee or follower under --unknown-assignee unassigned: ids missing from the export are left out."""
+        """Email of an assignee or follower under `--unknown-assignee unassigned`.
+
+        Ids missing from the export are left out.
+        """
         if not user_id or user_id not in self.users:
             return None
         return self.users[user_id][0]
 
     @cached_property
     def agent_ids(self):
-        return {uid for uid, u in self.users.items() if u[1] and u[1] != "end-user"}
+        return {user_id for user_id, (_email, role, *_rest) in self.users.items() if role and role != "end-user"}
 
     @cached_property
     def agent_users(self):
-        """Agents and admins with an email: email -> role."""
-        return {u[0]: u[1] for u in self.users.values() if u[1] != "end-user" and u[0]}
+        """Agents and admins with an email, as email -> role."""
+        return {email: role for email, role, *_rest in self.users.values() if role != "end-user" and email}
 
     @cached_property
     def customer_users(self):
-        """End users per email: each user as their last updated row says, then the highest id per email
-        (an address a user no longer has is no one's): email -> row."""
+        """End users as email -> row.
+
+        Each user is read from their latest row, so an address a user no longer has belongs to no one.
+        When several users share an email, the highest id wins.
+        """
         rows = self.rows(
             """SELECT DISTINCT ON (email) id, email, name, active, suspended FROM (
                 SELECT DISTINCT ON (id) * FROM {users} ORDER BY id, updated_at DESC NULLS LAST, ctid DESC
             ) current WHERE role = 'end-user' AND email IS NOT NULL ORDER BY email, id DESC"""
         )
-        return {r["email"]: r for r in rows}
+        return {row["email"]: row for row in rows}
 
     @cached_property
     def groups(self):
-        return {r["id"]: sanitize_group_name(r["name"]) for r in self.rows("SELECT id, name FROM {groups}")}
+        names = team_names((row["id"], row["name"]) for row in self.rows("SELECT id, name FROM {groups}"))
+        return {int(group_id): name for group_id, name in names.items()}
 
     @cached_property
     def field_keys(self):
-        return {str(r["id"]): r["key"] for r in self.rows("SELECT id, key FROM {ticket_fields}")}
+        return {str(row["id"]): row["key"] for row in self.rows("SELECT id, key FROM {ticket_fields}")}
 
     def custom_field_values(self, ticket):
         values = {}
@@ -174,8 +181,8 @@ class Source:
 def source_or_skip() -> Source:
     try:
         return Source()
-    except Exception as e:
-        raise unittest.SkipTest(SKIP_MESSAGE.format(e)) from e
+    except Exception as error:
+        raise unittest.SkipTest(SKIP_MESSAGE.format(error)) from error
 
 
 def extended_or_skip():
@@ -197,7 +204,7 @@ class StepTestCase(IntegrationTestCase):
 
     @staticmethod
     def run_step(migration_class, **kwargs) -> int:
-        """Run one migration; return how many errors it logged (a command exits 1 when this is not 0)."""
+        """Run one migration and return how many errors it logged. A command exits with 1 when this is not 0."""
         before = ERROR_COUNTER.count
         migration_class(**kwargs).run()
         frappe.db.commit()
@@ -210,14 +217,14 @@ def count(doctype, filters=None) -> int:
 
 def table_indexes(doctype) -> set[str]:
     """Indexes of a table as "name|unique|columns" strings."""
-    keys = defaultdict(list)
+    columns_by_index = defaultdict(list)
     unique = {}
     for row in frappe.db.sql(f"SHOW INDEX FROM `tab{doctype}`", as_dict=True):  # nosemgrep
-        keys[row.Key_name].append((row.Seq_in_index, row.Column_name))
+        columns_by_index[row.Key_name].append((row.Seq_in_index, row.Column_name))
         unique[row.Key_name] = not row.Non_unique
     return {
-        f"{name}|{'unique' if unique[name] else 'index'}|{','.join(c for _, c in sorted(cols))}"
-        for name, cols in keys.items()
+        f"{name}|{'unique' if unique[name] else 'index'}|{','.join(column for _, column in sorted(columns))}"
+        for name, columns in columns_by_index.items()
     }
 
 
@@ -228,13 +235,13 @@ def table_indexes(doctype) -> set[str]:
 
 def delete_in(doctype, field, values):
     values = list(values)
-    for i in range(0, len(values), 1000):
-        frappe.db.delete(doctype, {field: ["in", values[i : i + 1000]]})
+    for start in range(0, len(values), 1000):
+        frappe.db.delete(doctype, {field: ["in", values[start : start + 1000]]})
 
 
 def clean_tickets():
-    """Delete every ticket and the rows that hang off tickets (scratch sites only)."""
-    for doctype in ("HD Ticket", "HD Ticket Comment", *((targets.TRIAGE,) if targets.extended() else ())):
+    """Delete every ticket and the rows that hang off tickets. Only for scratch sites."""
+    for doctype in ("HD Ticket", "HD Ticket Comment", *((targets.TRIAGE_LOG,) if targets.extended() else ())):
         frappe.db.sql(f"DELETE FROM `tab{doctype}`")  # nosemgrep
     frappe.db.delete("Communication", {"reference_doctype": "HD Ticket"})
     frappe.db.delete("File", {"attached_to_doctype": ["in", ["HD Ticket", "HD Ticket Comment", "Communication"]]})
@@ -250,7 +257,7 @@ def clean_tickets():
 def clean_agents(src: Source, keep_teams=("Billing",)):
     """Delete migrated agents, their roles and settings, and the teams and rules the agent step creates.
 
-    Teams in *keep_teams* exist on a fresh Helpdesk site; only their migrated members are removed.
+    Teams in *keep_teams* exist on a fresh Helpdesk site, so only their migrated members are removed.
     """
     emails = list(src.agent_users)
     delete_in("Has Role", "parent", emails)
@@ -259,8 +266,8 @@ def clean_agents(src: Source, keep_teams=("Billing",)):
     delete_in("HD Team Member", "user", emails)
     delete_in("Assignment Rule User", "user", emails)
     delete_in("User", "name", emails)
-    teams = [t for t in set(src.groups.values()) if t not in keep_teams]
-    rules = [f"{t} - Support Rotation" for t in teams]
+    teams = [team for team in set(src.groups.values()) if team not in keep_teams]
+    rules = [f"{team} - Support Rotation" for team in teams]
     delete_in("Assignment Rule Day", "parent", rules)
     delete_in("Assignment Rule User", "parent", rules)
     delete_in("Assignment Rule", "name", rules)
@@ -270,17 +277,20 @@ def clean_agents(src: Source, keep_teams=("Billing",)):
 
 
 def clean_customers(src: Source):
-    """Delete migrated end users and their customers, contacts and settings: every end-user address in the
-    export, also ones a user no longer has, so an earlier run's leftovers go too."""
+    """Delete migrated end users and their customers, contacts and settings.
+
+    This covers every end-user address in the export, including ones a user no longer has, so an earlier
+    run's leftovers go too.
+    """
     rows = src.rows("SELECT DISTINCT email FROM {users} WHERE role = 'end-user' AND email IS NOT NULL")
-    emails = sorted({r["email"] for r in rows} | set(src.customer_users))
+    emails = sorted({row["email"] for row in rows} | set(src.customer_users))
     customers = frappe.get_all("HD Customer", {"email_id": ["in", emails]}, pluck="name") if emails else []
     delete_in("HD Customer Member", "contact_name", emails)
     delete_in("HD Customer Member", "parent", customers)
     delete_in("HD Customer", "email_id", emails)
     for child in ("Contact Email", "Dynamic Link"):
-        for i in range(0, len(emails), 1000):
-            frappe.db.delete(child, {"parenttype": "Contact", "parent": ["in", emails[i : i + 1000]]})
+        for start in range(0, len(emails), 1000):
+            frappe.db.delete(child, {"parenttype": "Contact", "parent": ["in", emails[start : start + 1000]]})
     delete_in("Contact", "name", emails)
     delete_in("Notification Settings", "name", emails)
     delete_in("Has Role", "parent", emails)
@@ -289,14 +299,15 @@ def clean_customers(src: Source):
 
 
 def ensure_people(src: Source):
-    """Agents, teams and customers in place, for steps that look them up."""
+    """Migrate any missing agents, teams and customers, for steps that look them up."""
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.agent_migrate import AgentMigration
-    from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.customer_migrate import CustomerMigration
+    from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.customer_migrate import (
+        CustomerMigration,
+        customer_emails,
+    )
 
     if count("HD Agent", {"user": ["in", list(src.agent_users)]}) < len(src.agent_users):
         AgentMigration().run()
-    from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.customer_migrate import customer_emails
-
     if len(customer_emails() & set(src.customer_users)) < len(src.customer_users):
         CustomerMigration().run()
     frappe.db.commit()

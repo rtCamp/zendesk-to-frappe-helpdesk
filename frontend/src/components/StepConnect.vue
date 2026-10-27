@@ -15,7 +15,7 @@
     </div>
     <h2 class="text-lg font-semibold text-ink-gray-9">{{ zendesk ? "Zendesk account" : "Zendesk export (PostgreSQL)" }}</h2>
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      <FieldInput v-for="f in zendesk ? ACCOUNT : SOURCE" :key="f[0]" :field="f" />
+      <FieldInput v-for="field in zendesk ? ACCOUNT : SOURCE" :key="field[0]" :field="field" />
     </div>
     <div v-if="zendesk" class="flex flex-col gap-2">
       <Checkbox
@@ -23,7 +23,7 @@
         :key="field"
         :label="text"
         :model-value="!!S.settings[field]"
-        @update:model-value="(v) => (S.settings[field] = v ? 1 : 0)"
+        @update:model-value="(checked) => (S.settings[field] = checked ? 1 : 0)"
       />
     </div>
     <div class="flex flex-wrap items-center gap-3">
@@ -41,17 +41,17 @@
     </div>
     <div v-if="S.test?.ok" class="max-w-lg overflow-hidden rounded-lg border border-outline-gray-2">
       <div
-        v-for="[k, v] in facts"
-        :key="k"
+        v-for="[label, value] in facts"
+        :key="label"
         class="flex gap-3 border-t border-outline-gray-1 px-3.5 py-2 text-p-sm first:border-t-0"
       >
-        <span class="w-40 shrink-0 text-ink-gray-5">{{ k }}</span>
-        <span class="tabular-nums text-ink-gray-8">{{ v }}</span>
+        <span class="w-40 shrink-0 text-ink-gray-5">{{ label }}</span>
+        <span class="tabular-nums text-ink-gray-8">{{ value }}</span>
       </div>
     </div>
   </section>
 
-  <PullPanel v-if="zendesk && fromZendesk" />
+  <PullPanel v-if="zendesk && fromZendesk" scope="fields" />
 
   <section v-if="!zendesk" class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
     <div>
@@ -62,7 +62,7 @@
       </p>
     </div>
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      <FieldInput v-for="f in API" :key="f[0]" :field="f" />
+      <FieldInput v-for="field in API" :key="field[0]" :field="field" />
     </div>
   </section>
 
@@ -74,12 +74,12 @@
           <span>App</span><span>Version</span>
         </div>
         <div
-          v-for="a in S.server.site.apps"
-          :key="a.name"
+          v-for="app in S.server.site.apps"
+          :key="app.name"
           class="flex justify-between border-t border-outline-gray-1 px-3.5 py-2 text-p-sm"
         >
-          <span class="font-mono text-ink-gray-8">{{ a.name }}</span>
-          <span class="tabular-nums text-ink-gray-5">{{ a.version }}</span>
+          <span class="font-mono text-ink-gray-8">{{ app.name }}</span>
+          <span class="tabular-nums text-ink-gray-5">{{ app.version }}</span>
         </div>
       </div>
       <div class="overflow-hidden rounded-lg border border-outline-gray-2">
@@ -103,7 +103,7 @@
     </div>
   </section>
 
-  <StepNav label="Continue" :enabled="reachable(1)" :hint="zendesk && !pulled ? 'Pull the account first' : ''" @next="go(1)" />
+  <StepNav label="Continue" :enabled="reachable(1)" :hint="zendesk && !pulled ? 'Pull the account\'s fields first' : ''" @next="go(1)" />
 </template>
 
 <script setup>
@@ -133,7 +133,7 @@ const API = [
   ["zendesk_token", "Zendesk API token", "password"],
 ];
 const ACCOUNT = [["zendesk_url", "Account URL, such as https://acme.zendesk.com", "text"], ...API];
-// Streams a pull leaves out unless asked: [Settings field, label]
+// Streams a pull leaves out unless asked, as [Settings field, label].
 const OPTIONAL = [
   ["pull_metric_events", "Also pull ticket metric events (response and resolution times; slow: 100 a request)"],
   ["pull_email_notifications", "Also pull email notifications (email threading)"],

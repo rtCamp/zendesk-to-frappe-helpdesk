@@ -1,10 +1,9 @@
-"""Server-side Zendesk Views → HD View migration.
+"""Migrate Zendesk views to HD View documents for HD Ticket.
 
-Reads the `zendesk_views` table (Postgres) via
-`ZendeskMigrationBase` and writes HD View rows for `HD Ticket`.
+Reads the export's views table through ZendeskMigrationBase.
 """
 
-import json as _json
+import json
 
 import frappe
 from rich.progress import Progress
@@ -12,7 +11,7 @@ from rich.progress import Progress
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import custom_fields, targets
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import active_profile
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate import RATING_MAP
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import sanitize_group_name, valid_email
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import clip, team_names, valid_email
 
 from ..base import ZendeskMigrationBase
 
@@ -26,18 +25,18 @@ VIEW_CONDITION_FIELD_MAP = {
     "priority": "priority",
     "type": "ticket_type",
     "group_id": "agent_group",
-    # Helpdesk's assignment: the `_assign` JSON list on the ticket.
+    # Helpdesk keeps a ticket's assignees in its `_assign` JSON list.
     "assignee_id": "_assign",
     "current_tags": "_user_tags",
     "updated_at": "modified",
     "satisfaction_score": "feedback_rating",
     "description_includes_word": "description",
 }
-# Hours-since-status conditions (e.g. SOLVED < 24). Only helpdesk_extended keeps status timestamps.
+# Hours-since-status conditions, such as SOLVED < 24. Only helpdesk_extended keeps status timestamps.
 STATUS_AGE_CONDITION_FIELDS = {"NEW", "OPEN", "PENDING", "HOLD", "SOLVED", "CLOSED"}
-# Conditions no HD Ticket filter expresses; a view using one goes to manual review.
+# Conditions no HD Ticket filter expresses. A view using one goes to manual review.
 NO_FILTER_CONDITION_FIELDS = {"due_at", "organization_id", "support_type"}
-# Conditions every Helpdesk ticket meets (it has no AI agents), so leaving them out changes nothing.
+# Conditions every Helpdesk ticket meets, because Helpdesk has no AI agents. Leaving them out changes nothing.
 ALWAYS_TRUE_CONDITIONS = {("support_type", "is", "human"), ("support_type", "is_not", "ai_agent")}
 
 VIEW_COLUMN_MAP = {
@@ -74,12 +73,11 @@ OPERATOR_TRANSLATION = {
     "includes": "in",
     "not_includes": "not in",
 }
+POSITIVE_OPERATORS = {"=", "in"}
+NEGATIVE_OPERATORS = {"!=", "not in"}
 
-# Maps Zendesk numeric hour values on `updated_at` to the closest Frappe
-# timespan string. Tuple is (less_than_timespan, greater_than_timespan).
-# Best-effort mapping for Zendesk numeric hour filters on `updated_at` to the
-# closest Frappe `timespan` strings. Tuple is
-# (less_than_timespan, greater_than_timespan).
+# Best-effort mapping from a Zendesk hour count on `updated_at` to the closest Frappe timespan.
+# Each value is (less_than_timespan, greater_than_timespan).
 _HOURS_TIMESPAN_MAP: dict[int, tuple[str, str]] = {
     24: ("today", "yesterday"),
     48: ("last week", "last week"),
@@ -90,8 +88,8 @@ _HOURS_TIMESPAN_MAP: dict[int, tuple[str, str]] = {
 }
 
 
-# HD Ticket's own `default_list_data` widths/types — migrated views render
-# with the same column sizing as the stock ticket list page.
+# Column types and widths from HD Ticket's `default_list_data`, so migrated views size their columns like
+# the stock ticket list.
 HD_TICKET_COLUMN_DEFAULTS = {
     "name": {"type": "Int", "width": "5rem"},
     "subject": {"type": "Data", "width": "25rem"},
@@ -111,7 +109,7 @@ HD_TICKET_COLUMN_DEFAULTS = {
     targets.SATISFACTION_OFFERED: {"type": "Data", "width": "10rem"},  # helpdesk_extended
 }
 
-# Filter-value validation: HD Ticket fieldname → (doctype / special marker).
+# HD Ticket fieldname -> the doctype a filter value must exist in, or a marker for a special check.
 FILTER_VALUE_VALIDATORS = {
     "status": "__status__",
     "agent_group": "HD Team",
@@ -125,15 +123,15 @@ _ASSIGN_LITERALS = {"", "@me", "@agent", "%@me%", "%@agent%"}
 
 
 class FilterConflict(Exception):
-    pass
+    """Conditions on one field that a single filter cannot combine."""
 
 
 class Untranslatable(Exception):
     """A condition that no HD filter can express without changing which tickets the view shows."""
 
 
-def _as_list(v):
-    return list(v) if isinstance(v, list) else [v]
+def _as_list(value):
+    return list(value) if isinstance(value, list) else [value]
 
 
 class ViewsMigration(ZendeskMigrationBase):
@@ -142,10 +140,8 @@ class ViewsMigration(ZendeskMigrationBase):
         kwargs.setdefault("group_collection_name", "zendesk_groups")
         kwargs.setdefault("user_collection_name", "zendesk_incremental_users")
         kwargs.setdefault("ticket_fields_collection_name", "zendesk_ticket_fields")
-        kwargs.setdefault("group_id_map", {})
-        kwargs.setdefault("user_id_map", {})
         kwargs.setdefault("left_out_items", [])
-        super().__init__("HD View", **kwargs)
+        super().__init__(DOCTYPE, **kwargs)
         self.unmapped_group_ids: set[str] = set()
         self._hd_status_order: list[tuple[int, str]] = []
         self._prefetch_group_ids()
@@ -159,7 +155,7 @@ class ViewsMigration(ZendeskMigrationBase):
     def _prefetch_ticket_field_keys(self):
         with self.postgres_conn.cursor() as cursor:
             self.ticket_fields = custom_fields.definitions(cursor, self.ticket_fields_collection_name)
-        self.ticket_field_keys = {fid: f["key"] for fid, f in self.ticket_fields.items()}
+        self.ticket_field_keys = {field_id: field["key"] for field_id, field in self.ticket_fields.items()}
 
     def _prefetch_group_ids(self):
         self._logger.info("Prefetching group IDs for view team mapping...")
@@ -167,7 +163,7 @@ class ViewsMigration(ZendeskMigrationBase):
 
         with self.postgres_conn.cursor() as cursor:
             cursor.execute(sql.SQL("SELECT id, name FROM {}").format(sql.Identifier(self.group_collection_name)))
-            self.group_id_map = {str(row[0]): sanitize_group_name(row[1]) for row in cursor.fetchall()}
+            self.group_id_map = team_names(cursor.fetchall())
 
     def _prefetch_users(self):
         self._logger.info("Prefetching user IDs for view assignee mapping...")
@@ -178,10 +174,9 @@ class ViewsMigration(ZendeskMigrationBase):
             self.user_id_map = {str(row[0]): row[1] if valid_email(row[1]) else None for row in cursor.fetchall()}
 
     def get_data(self, start: int | None = None, limit: int | None = None):
-        _start = start if start is not None else self.start
-        _limit = limit if limit is not None else self.limit
-
-        yield from self._get_data_postgres(_start, _limit)
+        yield from self._get_data_postgres(
+            self.start if start is None else start, self.limit if limit is None else limit
+        )
 
     def _get_data_postgres(self, start: int, limit: int | None):
         from psycopg2 import sql
@@ -193,7 +188,7 @@ class ViewsMigration(ZendeskMigrationBase):
         for view in rows:
             for field in ("conditions", "execution", "restriction"):
                 if isinstance(view.get(field), str):
-                    view[field] = _json.loads(view[field])
+                    view[field] = json.loads(view[field])
             yield view
 
     # ------------------------------------------------------------------
@@ -209,8 +204,8 @@ class ViewsMigration(ZendeskMigrationBase):
             fields=["name", "order"],
         )
         self._hd_status_order = sorted(
-            ((int(r.get("order") or 0), r["name"]) for r in rows),
-            key=lambda t: t[0],
+            ((int(row.get("order") or 0), row["name"]) for row in rows),
+            key=lambda entry: entry[0],
         )
         return self._hd_status_order
 
@@ -223,9 +218,6 @@ class ViewsMigration(ZendeskMigrationBase):
             if name.lower() == target:
                 return name
         return None
-
-    def _expand_status_range(self, raw_op, zd_value):
-        return active_profile().status_range(raw_op, zd_value)
 
     # ------------------------------------------------------------------
     # Condition → filter translation
@@ -260,99 +252,108 @@ class ViewsMigration(ZendeskMigrationBase):
     def _translate_group_filter_value(self, value):
         """Map a Zendesk group_id condition value to an HD Team name.
 
-        Returns the HD Team name string, "" for an explicit empty/unset
-        value, "current_groups" for Zendesk's dynamic placeholder, or
-        None when the ID cannot be resolved (triggers a skip + warning).
+        Returns "" for an empty value and "current_groups" for Zendesk's dynamic placeholder. Returns None
+        when the group is not in the export, and records its id in unmapped_group_ids.
         """
         if value in (None, ""):
             return ""
-        if str(value) == "current_groups":
+        group_id = str(value)
+        if group_id == "current_groups":
             return "current_groups"
-        zid = str(value)
-        team_name = self.group_id_map.get(zid)
+        team_name = self.group_id_map.get(group_id)
         if not team_name:
-            self.unmapped_group_ids.add(zid)
+            self.unmapped_group_ids.add(group_id)
             return None
         return team_name
 
-    def translate_condition(self, c):
-        """(filter, list of filters or None when always true, warning). A condition no filter can express
-        raises Untranslatable:
-        dropping it would widen the view, so the view goes to manual review instead."""
-        field = c.get("field")
-        if (field, c.get("operator"), c.get("value")) in ALWAYS_TRUE_CONDITIONS:
+    def translate_condition(self, condition):
+        """Return (filter, warning) for one Zendesk condition.
+
+        The filter is a (field, operator, value) tuple, a list of them, or None when the condition is always
+        true. A condition no filter can express raises Untranslatable, because dropping it would widen the
+        view. The view then goes to manual review.
+        """
+        field = condition.get("field")
+        raw_op = condition.get("operator")
+        value = condition.get("value")
+        if isinstance(value, list | dict):
+            raise Untranslatable(f"{field}: a value of several items")
+        if (field, raw_op, value) in ALWAYS_TRUE_CONDITIONS:
             return None, None
         if field in STATUS_AGE_CONDITION_FIELDS:
-            return self._status_age(field, c.get("operator"), c.get("value"))
-        if field == "group_id" and str(c.get("value")) == "current_groups":
+            return self._status_age(field, raw_op, value)
+        if field == "group_id" and str(value) == "current_groups":
             raise Untranslatable("group_id is current_groups: HD views have no 'my teams' filter")
-        if field == "satisfaction_score" and c.get("value") not in RATING_MAP:
-            raise Untranslatable(f"satisfaction_score {c.get('value')!r}: only good and bad have a rating")
+        if field == "satisfaction_score" and value not in RATING_MAP:
+            raise Untranslatable(f"satisfaction_score {value!r}: only good and bad have a rating")
         if field in NO_FILTER_CONDITION_FIELDS:
             raise Untranslatable(f"{field}: no Helpdesk filter")
         if field.startswith("custom_fields_"):
-            return self._custom_field_filter(field.removeprefix("custom_fields_"), c.get("operator"), c.get("value"))
+            return self._custom_field_filter(field.removeprefix("custom_fields_"), raw_op, value)
         if field == "current_tags":
-            return self._tags_filter(c.get("operator"), c.get("value"))
+            return self._tags_filter(raw_op, value)
         target = VIEW_CONDITION_FIELD_MAP.get(field)
         if not target:
             raise Untranslatable(f"{field}: no Helpdesk filter")
-        raw_op = c.get("operator")
         op = OPERATOR_TRANSLATION.get(raw_op)
         if op is None:
             raise Untranslatable(f"operator {raw_op!r} on {field}")
 
-        # updated_at with a numeric value means "hours since last update";
-        # map both directions to the nearest timespan bucket as best effort.
+        # A numeric updated_at value counts hours since the last update. Both directions map to the nearest
+        # timespan bucket.
         if field == "updated_at" and raw_op in ("less_than", "greater_than"):
             try:
-                hours = int(c.get("value"))
+                hours = int(value)
             except (TypeError, ValueError):
                 hours = None
             if hours is not None:
                 timespan, warning = self._timespan(hours, raw_op, "updated_at")
                 return (target, "timespan", timespan), warning
 
-        # Status < / > — expand into an explicit HD-status `in` list using the
-        # canonical Zendesk ordering. HD View's flat dict can't express < / >.
+        # An HD View filter cannot compare statuses with < or >, so a status range becomes an `in` list of
+        # the statuses in Zendesk's order.
         if field in ("status", "custom_status_id") and raw_op in (
             "less_than",
             "greater_than",
             "less_than_equal",
             "greater_than_equal",
         ):
-            expanded = self._expand_status_range(raw_op, c.get("value"))
+            expanded = active_profile().status_range(raw_op, value)
             if not expanded:
-                raise Untranslatable(f"status {raw_op} {c.get('value')!r}: no matching statuses")
+                raise Untranslatable(f"status {raw_op} {value!r}: no matching statuses")
             return (target, "in", expanded), None
 
         if field == "priority" and raw_op in ("less_than", "greater_than"):
-            # A list in Zendesk's order: "<" on the priority link would compare the names as text.
+            # A list in Zendesk's order, because "<" on the priority link would compare the names as text.
             from frappe_zendesk_helpdesk_migrator.zendesk_migration.rule_translation import PRIORITY_ORDER
 
-            value = c.get("value")
             if value not in PRIORITY_ORDER:
                 raise Untranslatable(f"priority {raw_op} {value!r}")
-            i = PRIORITY_ORDER.index(value)
-            chosen = PRIORITY_ORDER[:i] if raw_op == "less_than" else PRIORITY_ORDER[i + 1 :]
+            position = PRIORITY_ORDER.index(value)
+            chosen = PRIORITY_ORDER[:position] if raw_op == "less_than" else PRIORITY_ORDER[position + 1 :]
             if not chosen:
                 raise Untranslatable(f"priority {raw_op} {value!r}: no priority matches")
-            return (target, "in", [active_profile().priority_map[p] for p in chosen]), None
+            return (target, "in", [active_profile().priority_map[priority] for priority in chosen]), None
 
-        val = self.translate_value(field, c.get("value"))
-        if field == "group_id" and val is None:
-            raise Untranslatable(f"group_id {c.get('value')!r} is not in the export")
+        mapped_value = self.translate_value(field, value)
+        if field == "group_id" and mapped_value is None:
+            raise Untranslatable(f"group_id {value!r} is not in the export")
         if field == "description_includes_word":
             if raw_op == "includes":
                 op = "like"
             elif raw_op == "not_includes":
                 op = "not like"
-        return (target, op, val), None
+        if op in ("in", "not in") and not isinstance(mapped_value, list):
+            # An "in" filter needs a list of values. With a single value its query would fail.
+            raise Untranslatable(f"{field} {raw_op} {value!r}: not a list of values")
+        return (target, op, mapped_value), None
 
     def _tags_filter(self, raw_op, value):
-        """`_user_tags` holds the tags as text, so a tag matches by substring; one filter per field means
-        one tag per view."""
-        tags = [t for t in str(value or "").split() if t]
+        """`_user_tags` holds the tags as text, so a tag matches by substring.
+
+        A view has one filter per field, so it can filter on one tag only.
+        """
+        tags = [tag for tag in str(value or "").split() if tag]
         if raw_op not in ("includes", "not_includes") or len(tags) != 1:
             raise Untranslatable(f"tags {raw_op} {value!r}: a view filters on one tag at a time")
         return ("_user_tags", "like" if raw_op == "includes" else "not like", f"%{tags[0]}%"), None
@@ -361,14 +362,17 @@ class ViewsMigration(ZendeskMigrationBase):
         entry = _HOURS_TIMESPAN_MAP.get(hours)
         warning = None
         if entry is None:
-            nearest = min(_HOURS_TIMESPAN_MAP, key=lambda k: abs(k - hours))
+            nearest = min(_HOURS_TIMESPAN_MAP, key=lambda bucket_hours: abs(bucket_hours - hours))
             entry = _HOURS_TIMESPAN_MAP[nearest]
             warning = f"{label} {raw_op} {hours}h approximated as nearest timespan bucket ({nearest}h)"
         return (entry[0] if raw_op == "less_than" else entry[1]), warning
 
     def _status_age(self, field, raw_op, value):
-        """Hours since a status: helpdesk_extended keeps when the status last changed and when the ticket
-        was solved; stock Helpdesk keeps neither."""
+        """Filter for the hours since a status.
+
+        helpdesk_extended records when the status last changed and when the ticket was solved. Stock
+        Helpdesk records neither.
+        """
         if not targets.extended():
             raise Untranslatable(f"{field} {raw_op} {value}h: HD keeps no status timestamps")
         try:
@@ -403,7 +407,7 @@ class ViewsMigration(ZendeskMigrationBase):
                 mapped = RuleTranslator._triage_value(triage_field, value)
             except RuleUntranslatable as e:
                 raise Untranslatable(str(e)) from e
-            return (f"_triage__{triage_field}", op, mapped), None
+            return (triage_field, op, mapped), None
         profile = active_profile()
         target = profile.ticket_field_target(field_id)
         if target == "ticket_type":
@@ -417,83 +421,78 @@ class ViewsMigration(ZendeskMigrationBase):
     # ------------------------------------------------------------------
 
     def merge_all(self, conds):
-        """AND-merge same-field conditions."""
-        out = {}
-        for field, op, val in conds:
-            if field not in out:
-                out[field] = (op, val)
+        """AND-merge the conditions on each field into one filter per field."""
+        merged = {}
+        for field, op, value in conds:
+            if field not in merged:
+                merged[field] = (op, value)
                 continue
-            prev_op, prev_val = out[field]
-            pos = {"=", "in"}
-            neg = {"!=", "not in"}
-            if prev_op in pos and op in pos:
-                prev_vals = _as_list(prev_val)
-                new_vals = _as_list(val)
-                intersect = [v for v in prev_vals if v in new_vals]
+            prev_op, prev_value = merged[field]
+            if prev_op in POSITIVE_OPERATORS and op in POSITIVE_OPERATORS:
+                prev_values = _as_list(prev_value)
+                new_values = _as_list(value)
+                intersect = [item for item in prev_values if item in new_values]
                 if not intersect:
-                    raise FilterConflict(f"{field}: AND of {prev_op}{prev_vals} and {op}{new_vals} is empty")
-                out[field] = ("in", intersect) if len(intersect) > 1 else ("=", intersect[0])
-            elif prev_op in neg and op in neg:
-                prev_vals = _as_list(prev_val)
-                new_vals = _as_list(val)
-                union = list(dict.fromkeys(prev_vals + new_vals))
-                out[field] = ("not in", union) if len(union) > 1 else ("!=", union[0])
+                    raise FilterConflict(f"{field}: AND of {prev_op}{prev_values} and {op}{new_values} is empty")
+                merged[field] = ("in", intersect) if len(intersect) > 1 else ("=", intersect[0])
+            elif prev_op in NEGATIVE_OPERATORS and op in NEGATIVE_OPERATORS:
+                prev_values = _as_list(prev_value)
+                new_values = _as_list(value)
+                union = list(dict.fromkeys(prev_values + new_values))
+                merged[field] = ("not in", union) if len(union) > 1 else ("!=", union[0])
             else:
                 raise FilterConflict(f"{field}: cannot AND-merge {prev_op} and {op}")
-        return out
+        return merged
 
     def merge_any(self, conds):
-        """OR across `any[]` must collapse to one field in the flat dict."""
+        """OR-merge the conditions of an any-block. The flat filter dict can hold an OR within one field only."""
         if not conds:
             return {}
-        fields = {f for f, _, _ in conds}
+        fields = {field for field, _, _ in conds}
         if len(fields) != 1:
             raise FilterConflict(f"heterogeneous any[] across fields {fields}")
         field = next(iter(fields))
         ops = {op for _, op, _ in conds}
-        pos = {"=", "in"}
-        neg = {"!=", "not in"}
-        if ops <= pos:
+        if ops <= POSITIVE_OPERATORS:
             union = []
-            for _, _, val in conds:
-                for v in _as_list(val):
-                    if v not in union:
-                        union.append(v)
+            for _, _, value in conds:
+                for item in _as_list(value):
+                    if item not in union:
+                        union.append(item)
             return {field: ("in", union) if len(union) > 1 else ("=", union[0])}
-        if ops <= neg:
+        if ops <= NEGATIVE_OPERATORS:
             intersect = None
-            for _, _, val in conds:
-                vals = _as_list(val)
-                intersect = vals if intersect is None else [v for v in intersect if v in vals]
+            for _, _, value in conds:
+                values = _as_list(value)
+                intersect = values if intersect is None else [item for item in intersect if item in values]
             if not intersect:
                 raise FilterConflict(f"any[] negative intersection empty on {field}")
             return {field: ("not in", intersect) if len(intersect) > 1 else ("!=", intersect[0])}
         raise FilterConflict(f"any[] mixes positive and negative operators on {field}: {ops}")
 
-    def _coerce_assign_entry(self, op, val):
-        """An `_assign` filter: the JSON list holds the user, so a user matches by `like`."""
-        vals = _as_list(val)
-        negate = op in {"!=", "not in"}
-        real = [v for v in vals if v not in ("", None)]
-        if not real:
+    def _coerce_assign_entry(self, op, value):
+        """Operator and value of an `_assign` filter.
+
+        The field holds a JSON list of users, so a user matches by `like`.
+        """
+        negate = op in NEGATIVE_OPERATORS
+        assignees = [item for item in _as_list(value) if item not in ("", None)]
+        if not assignees:
             return "is", ("set" if negate else "not set")
-        if len(real) == 1:
-            return ("not like" if negate else "like"), f"%{real[0]}%"
-        return ("not in" if negate else "in"), ",".join(real)
+        if len(assignees) == 1:
+            return ("not like" if negate else "like"), f"%{assignees[0]}%"
+        return ("not in" if negate else "in"), ",".join(assignees)
 
     def serialize_filters(self, merged):
-        out = {}
-        for field, (op, val) in merged.items():
+        filters = {}
+        for field, (op, value) in merged.items():
             if field == "_assign":
-                coerced = self._coerce_assign_entry(op, val)
-                if coerced is None:
-                    continue
-                op, val = coerced
-            out[field] = val if op == "=" else [op, val]
-        return out
+                op, value = self._coerce_assign_entry(op, value)
+            filters[field] = value if op == "=" else [op, value]
+        return filters
 
     def build_filters(self, view):
-        """Return (filters, reasons); filters is None when the view needs manual review."""
+        """Return (filters, reasons). filters is None when the view needs manual review."""
         try:
             return self._build_filters(view)
         except Untranslatable as e:
@@ -501,39 +500,39 @@ class ViewsMigration(ZendeskMigrationBase):
 
     def _build_filters(self, view):
         reasons = []
-        conds = view.get("conditions") or {}
+        conditions = view.get("conditions") or {}
         all_parsed = []
 
-        for c in conds.get("all") or []:
-            parsed, warning = self.translate_condition(c)
+        for condition in conditions.get("all") or []:
+            parsed, warning = self.translate_condition(condition)
             if warning:
                 reasons.append(f"all: {warning}")
             if parsed is not None:
                 all_parsed.extend(parsed if isinstance(parsed, list) else [parsed])
 
-        any_block = conds.get("any") or []
         any_parsed = []
-        for c in any_block:
-            parsed, warning = self.translate_condition(c)
+        for condition in conditions.get("any") or []:
+            parsed, warning = self.translate_condition(condition)
             if warning:
                 reasons.append(f"any: {warning}")
             if parsed is None or isinstance(parsed, list):
-                # An always-true branch makes the whole any-block true; two filters cannot share a branch.
-                raise Untranslatable(f"{c.get('field')} in an any-block has no single filter")
+                # An always-true branch would make the whole any-block true. A branch of two filters cannot
+                # be one term of the OR.
+                raise Untranslatable(f"{condition.get('field')} in an any-block has no single filter")
             any_parsed.append(parsed)
 
         if len(any_parsed) == 1:
             all_parsed.append(any_parsed[0])
         elif len(any_parsed) > 1:
-            # One filter slot per field: "user OR unassigned", or ORs across fields, have no filter.
-            if any(f == "_assign" and v in ("", None) for (f, _op, v) in any_parsed):
+            # A view has one filter per field, so "user OR unassigned" and ORs across fields have no filter.
+            if any(field == "_assign" and value in ("", None) for (field, _op, value) in any_parsed):
                 raise Untranslatable("any-block: assignee OR unassigned has no Helpdesk filter")
             try:
                 merged_any = self.merge_any(any_parsed)
             except FilterConflict as e:
                 raise Untranslatable(f"any-block: {e}") from e
-            for field, (op, val) in merged_any.items():
-                all_parsed.append((field, op, val))
+            for field, (op, value) in merged_any.items():
+                all_parsed.append((field, op, value))
 
         try:
             all_merged = self.merge_all(all_parsed)
@@ -565,17 +564,17 @@ class ViewsMigration(ZendeskMigrationBase):
         issues = []
         for field, entry in filters.items():
             if isinstance(entry, list) and len(entry) == 2:
-                op, val = entry
-                if isinstance(val, list):
-                    values = val
-                elif isinstance(val, str) and op in ("in", "not in"):
-                    values = [v.strip() for v in val.split(",") if v.strip()]
+                op, filter_value = entry
+                if isinstance(filter_value, list):
+                    values = filter_value
+                elif isinstance(filter_value, str) and op in ("in", "not in"):
+                    values = [item.strip() for item in filter_value.split(",") if item.strip()]
                 else:
-                    values = [val]
+                    values = [filter_value]
             else:
                 values = [entry]
-            for v in values:
-                issue = self._validate_single_value(field, v)
+            for value in values:
+                issue = self._validate_single_value(field, value)
                 if issue:
                     issues.append(issue)
         return issues
@@ -585,33 +584,31 @@ class ViewsMigration(ZendeskMigrationBase):
     # ------------------------------------------------------------------
 
     def _map_column(self, item):
-        zid = str(item.get("id"))
-        if zid in SKIP_COLUMN_IDS:
+        column_id = str(item.get("id"))
+        if column_id in SKIP_COLUMN_IDS:
             return None
-        fn = VIEW_COLUMN_MAP.get(zid) or active_profile().view_custom_columns.get(zid)
-        if not fn:
+        fieldname = VIEW_COLUMN_MAP.get(column_id) or active_profile().view_custom_columns.get(column_id)
+        if not fieldname:
             return None
-        defaults = HD_TICKET_COLUMN_DEFAULTS.get(fn, {"type": "Data", "width": "10rem"})
-        return {"key": fn, "label": item.get("title") or fn, **defaults}
+        defaults = HD_TICKET_COLUMN_DEFAULTS.get(fieldname, {"type": "Data", "width": "10rem"})
+        return {"key": fieldname, "label": item.get("title") or fieldname, **defaults}
 
     def _status_column(self):
-        defaults = HD_TICKET_COLUMN_DEFAULTS.get("status", {"type": "Select", "width": "8rem"})
-        return {"key": "status", "label": "Status", **defaults}
+        return {"key": "status", "label": "Status", **HD_TICKET_COLUMN_DEFAULTS["status"]}
 
     def build_columns_and_rows(self, view):
-        exec_ = view.get("execution") or {}
-        columns = [c for c in (self._map_column(i) for i in exec_.get("columns") or []) if c]
+        execution = view.get("execution") or {}
+        columns = [column for column in (self._map_column(item) for item in execution.get("columns") or []) if column]
 
-        # Every migrated view gets a Status column as the 3rd entry by
-        # default (falls back to append when fewer than 2 columns exist).
-        if not any(c.get("key") == "status" for c in columns):
+        # Every migrated view gets a Status column in third place, or last when it has fewer than two columns.
+        if not any(column.get("key") == "status" for column in columns):
             columns.insert(min(2, len(columns)), self._status_column())
 
-        # `rows` is a flat list of fieldname strings — passed straight to
-        # frappe.get_list(fields=...). Dicts get parsed as child-table specs.
+        # `rows` is a flat list of fieldnames that Helpdesk passes to frappe.get_list(fields=...). A dict
+        # there would be read as a child-table spec.
         seen = set()
         rows = []
-        for item in exec_.get("fields") or []:
+        for item in execution.get("fields") or []:
             mapped = self._map_column(item)
             if mapped and mapped["key"] not in seen:
                 seen.add(mapped["key"])
@@ -621,58 +618,63 @@ class ViewsMigration(ZendeskMigrationBase):
         return columns, rows
 
     def build_order_by(self, view):
-        exec_ = view.get("execution") or {}
-        zkey = exec_.get("sort_by")
-        if not zkey or zkey in SKIP_SORT:
+        execution = view.get("execution") or {}
+        sort_key = execution.get("sort_by")
+        if not sort_key or sort_key in SKIP_SORT:
             return ""
-        fieldname = VIEW_SORT_MAP.get(zkey)
+        fieldname = VIEW_SORT_MAP.get(sort_key)
         if not fieldname:
             return ""
-        order = (exec_.get("sort_order") or "asc").lower()
+        order = (execution.get("sort_order") or "asc").lower()
         if order not in {"asc", "desc"}:
             order = "asc"
         return f"{fieldname} {order}"
 
     def _build_access(self, view, warnings):
-        """Who sees the view. Team restrictions need helpdesk_extended; without it the view is
-        imported private and the restriction reported."""
+        """Who can see the view.
+
+        Team restrictions need helpdesk_extended. Without it, the view is imported private and the
+        restriction is reported.
+        """
         restriction = view.get("restriction")
         extended = targets.extended()
-        none = {targets.VIEW_TEAM_RESTRICTED: 0, targets.VIEW_TEAMS: []} if extended else {}
+        no_team_restriction = {targets.VIEW_TEAM_RESTRICTED: 0, targets.VIEW_TEAMS: []} if extended else {}
         if restriction is None:
-            return {"public": 1, **none}
+            return {"public": 1, **no_team_restriction}
 
         if restriction.get("type") == "Group":
             ids = restriction.get("ids") or ([restriction.get("id")] if restriction.get("id") else [])
-            rows = []
+            team_rows = []
             dropped = []
-            for gid in ids:
-                zid = str(gid)
-                team = self.group_id_map.get(zid)
+            for group_id in map(str, ids):
+                team = self.group_id_map.get(group_id)
                 if team:
-                    rows.append({targets.VIEW_TEAM_FIELD: team})
+                    team_rows.append({targets.VIEW_TEAM_FIELD: team})
                 else:
-                    dropped.append(zid)
-                    self.unmapped_group_ids.add(zid)
+                    dropped.append(group_id)
+                    self.unmapped_group_ids.add(group_id)
             if dropped:
                 warnings.append(f"restriction: {len(dropped)} group id(s) not in map, dropped: {dropped}")
             if not extended:
-                teams = ", ".join(r[targets.VIEW_TEAM_FIELD] for r in rows)
+                teams = ", ".join(row[targets.VIEW_TEAM_FIELD] for row in team_rows)
                 self.left_out(f"view {view.get('id')}: team restriction ({teams}): {targets.SKIP_REASON}")
                 return {"public": 0}
-            return {"public": 0, targets.VIEW_TEAM_RESTRICTED: 1, targets.VIEW_TEAMS: rows}
+            return {"public": 0, targets.VIEW_TEAM_RESTRICTED: 1, targets.VIEW_TEAMS: team_rows}
 
-        # A personal view ("User") stays private to its owner.
+        # A personal view ("User" restriction) stays private to its owner.
         owner = {}
         if restriction.get("type") == "User":
             email = self.user_id_map.get(str(restriction.get("id")))
             if not email or not frappe.db.exists("User", email):
                 raise Untranslatable(f"personal view of user {restriction.get('id')}, who is not on the site")
             owner = {"user": email}
-        return {"public": 0, **owner, **none}
+        return {"public": 0, **owner, **no_team_restriction}
 
     def _disabled(self, view) -> dict:
-        """A view inactive in Zendesk is disabled with helpdesk_extended; without it, it is reported."""
+        """Disable a view that is inactive in Zendesk.
+
+        Without helpdesk_extended, the view is imported enabled and reported.
+        """
         inactive = not view.get("active", True)
         if targets.extended():
             return {targets.VIEW_DISABLED: int(inactive)}
@@ -681,7 +683,7 @@ class ViewsMigration(ZendeskMigrationBase):
         return {}
 
     def left_out(self, item: str):
-        """Something the target cannot hold: logged once, and listed by `plan`."""
+        """Record something the target cannot hold. It is logged once and listed by `plan`."""
         if item not in self.left_out_items:
             self.left_out_items.append(item)
             self._logger.warning("Left out: %s", item)
@@ -691,16 +693,16 @@ class ViewsMigration(ZendeskMigrationBase):
     # ------------------------------------------------------------------
 
     def migrate_view(self, view):
-        label = view.get("title") or view.get("raw_title") or f"Zendesk View {view.get('id')}"
+        label = clip(view.get("title") or view.get("raw_title") or f"Zendesk View {view.get('id')}")
         if not self.dry_run and frappe.db.exists(DOCTYPE, str(view.get("id"))):
-            # Already migrated: inserting it again would skip the view but add its team rows twice.
+            # Inserting a migrated view again would skip the view but add its team rows twice.
             return {"status": "exists", "label": label, "name": str(view.get("id"))}
         filters, reasons = self.build_filters(view)
         if filters is None:
             return {"status": "manual_review", "label": label, "id": view.get("id"), "reasons": reasons}
 
         validation_issues = self.validate_filters(filters)
-        warnings = reasons + [f"invalid filter value: {i}" for i in validation_issues]
+        warnings = reasons + [f"invalid filter value: {issue}" for issue in validation_issues]
 
         try:
             access = self._build_access(view, warnings)
@@ -714,9 +716,9 @@ class ViewsMigration(ZendeskMigrationBase):
             "dt": DT,
             "type": "list",
             "route_name": "TicketsAgent",
-            "filters": _json.dumps(filters),
-            "columns": _json.dumps(columns),
-            "rows": _json.dumps(rows),
+            "filters": json.dumps(filters),
+            "columns": json.dumps(columns),
+            "rows": json.dumps(rows),
             "order_by": self.build_order_by(view),
             **self._disabled(view),
             **access,
@@ -760,7 +762,7 @@ class ViewsMigration(ZendeskMigrationBase):
         self._logger.info(f"Starting views migration: {total} view(s) (dry_run={self.dry_run})")
 
         self.unmapped_group_ids.clear()
-        self._hd_status_order = []  # refresh at start of each run
+        self._hd_status_order = []  # reload the site's statuses on each run
 
         manual = []
         warned = []
@@ -772,7 +774,7 @@ class ViewsMigration(ZendeskMigrationBase):
                     result = self.migrate_view(view)
                 except Exception as e:
                     self._logger.error("[HD View] Failed to migrate view '%s': %s", view.get("id"), e)
-                    self.error_csv.add_row([view.get("id"), str(e), _json.dumps(view, default=str)])
+                    self.error_csv.add_row([view.get("id"), str(e), json.dumps(view, default=str)])
                     progress.update(task, advance=1)
                     continue
 
@@ -791,15 +793,15 @@ class ViewsMigration(ZendeskMigrationBase):
             len(manual),
             len(warned),
         )
-        for r in manual:
+        for result in manual:
             self._logger.info(
                 "  [manual] (%s) %s: %s",
-                r.get("id"),
-                r["label"],
-                "; ".join(r.get("reasons") or []),
+                result.get("id"),
+                result["label"],
+                "; ".join(result.get("reasons") or []),
             )
-        for r in warned:
-            self._logger.info("  [warn] %s: %s", r["label"], "; ".join(r.get("warnings") or []))
+        for result in warned:
+            self._logger.info("  [warn] %s: %s", result["label"], "; ".join(result.get("warnings") or []))
         if self.unmapped_group_ids:
             self._logger.warning(
                 "%d group id(s) not found in groups collection — affected conditions were skipped: %s",

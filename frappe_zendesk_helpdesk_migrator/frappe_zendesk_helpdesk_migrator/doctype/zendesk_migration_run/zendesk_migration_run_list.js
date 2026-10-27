@@ -1,4 +1,5 @@
-// All runs: the pulled files and the pull file on the site, deleted only from here, on request.
+// The "Pulled files" dialog on the All runs list. It lists the pulled files and the pull file on the site, and
+// deletes the ones chosen.
 const API = "frappe_zendesk_helpdesk_migrator.api";
 
 function size(bytes) {
@@ -24,16 +25,16 @@ function show_files(list) {
 					fieldname: "files",
 					fieldtype: "MultiCheck",
 					columns: 1,
-					options: files.map((f) => ({
+					options: files.map((file) => ({
 						label: [
-							f.file,
-							size(f.size),
-							f.run || __("the pull file"),
-							f.active ? __("in use by migrations") : "",
+							file.file,
+							size(file.size),
+							file.run || __("the pull file"),
+							file.active ? __("in use by migrations") : "",
 						]
 							.filter(Boolean)
 							.join(" · "),
-						value: f.file,
+						value: file.file,
 					})),
 				},
 			],

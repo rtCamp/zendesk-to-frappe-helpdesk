@@ -1,24 +1,27 @@
-"""Runs that outlive the page: background jobs that save their progress, and a watchdog that restarts them.
+"""Background jobs for runs, and a watchdog that restarts them.
 
-A run (a pull, a migration, a reset) belongs to the site. Its work happens in background jobs, each an
-*attempt* with a number on the run. A job proves it is still the run's current attempt before it writes
-(Lease.check), so a job from an earlier attempt that wakes up stops without writing, and it beats the run's
-heartbeat as it goes. A pull checks after every page and hands over after HANDOVER seconds; a migration
-checks between steps, and its ticket step resumes from its own checkpoints; a reset checks as it deletes.
+A run (a pull, a migration or a reset) belongs to the site. Its work happens in background jobs, and each job is
+an attempt with a number stored on the run. Before it writes, a job checks that it is still the run's current
+attempt (Lease.check), so a job from an earlier attempt that wakes up stops without writing. A job also updates
+the run's heartbeat as it works. A pull checks after every page and hands over to a new attempt after HANDOVER
+seconds. A migration checks between steps, and its ticket step resumes from its own checkpoints. A reset checks
+after each batch it deletes.
 
-A job that stops before its run is done settles the run (end_attempt): Paused when someone asked, a time to
-resume (`resume_at`) after a handover, a rate limit, a transient error or the queue's time limit, or Needs
-attention for what a person must fix. Transient errors and silent deaths count as failures, and the
-MAX_FAILURES-th in a row, with no progress between, makes the run Needs attention instead of retrying for
-ever.
+When a job stops before its run is done, end_attempt settles the run. The run becomes Paused when someone asked
+for a pause. It gets a resume time (`resume_at`) after a handover, a rate limit, a transient error or the queue's
+time limit. It becomes Needs attention when a person must fix the cause. Transient errors and jobs that die
+silently count as failures. After MAX_FAILURES failures in a row with no progress in between, the run becomes
+Needs attention instead of retrying forever.
 
-The watchdog, a scheduler event at every scheduler tick, starts the next attempt of each live run whose job
-the queue no longer has: when its `resume_at` has come, or at once when the job died without a word (a
-killed worker's job leaves the queue when the queue notices the worker is gone). While the queue has the
-job, the watchdog leaves the run alone, so a run never has two jobs. Nothing else restarts runs, and one
-run at a time is live: starting or resuming one takes a lock and checks (claim, busy).
+The watchdog is a scheduler event that runs at every scheduler tick. It starts the next attempt of each live run
+whose job is no longer in the queue. It does so once the run's `resume_at` has passed, or at once when the job
+died without settling the run. A killed worker's job leaves the queue when the queue notices the worker is gone.
+While the queue still has the job, the watchdog leaves the run alone, so a run never has two jobs. Nothing else
+restarts runs. Only one run is live at a time, because starting or resuming a run takes a lock and checks for
+another live run (claim, busy).
 
-Every start, resume, wait, pause and end is noted on the run as an Info comment: its timeline.
+Every start, resume, wait, pause and end is recorded on the run as an Info comment. These comments form the
+run's timeline.
 """
 
 import time
@@ -33,14 +36,14 @@ from rq.timeouts import JobTimeoutException
 
 RUN = "Zendesk Migration Run"
 LIVE = ("Queued", "Running")
-HANDOVER = 50 * 60  # seconds a pull's job works before it hands over to the next attempt
-QUIET = 60  # a job is given this long to show up in the queue before it counts as gone
-RETRY_AFTER = 15 * 60  # wait after a transient error
-MAX_FAILURES = 5  # failures in a row, with no progress, before the run needs attention
+HANDOVER = 50 * 60  # Seconds a pull's job works before it hands over to the next attempt.
+QUIET = 60  # Seconds a job has to show up in the queue before it counts as gone.
+RETRY_AFTER = 15 * 60  # Seconds to wait after a transient error.
+MAX_FAILURES = 5  # Failures in a row, with no progress, before the run needs attention.
 
-# Run type -> (the job, the queue's hard time limit for one attempt). A pull hands over long before its
-# limit. A migration or a reset cannot stop cleanly in the middle of a write, so theirs is only a backstop
-# against a job that hangs; reaching any limit counts as a handover.
+# Run type -> (the job's method, the queue's hard time limit in seconds for one attempt). A pull hands over
+# long before its limit. A migration or a reset cannot stop cleanly in the middle of a write, so their limit is
+# only a backstop against a job that hangs. Reaching any limit counts as a handover.
 METHODS = {
     "Pull": ("frappe_zendesk_helpdesk_migrator.connector.pull.pull_job", 2 * 3600),
     "Migration": ("frappe_zendesk_helpdesk_migrator.connector.runs.run_job", 7 * 24 * 3600),
@@ -49,11 +52,11 @@ METHODS = {
 
 
 class Stop(Exception):
-    """Ends a job's work early; end_attempt settles the run."""
+    """Ends a job's work early. end_attempt then settles the run."""
 
 
 class Superseded(Stop):
-    """The run moved on to a newer attempt, or is no longer live."""
+    """The run moved on to a newer attempt or is no longer live."""
 
 
 class Paused(Stop):
@@ -65,8 +68,11 @@ class HandOver(Stop):
 
 
 class Wait(Stop):
-    """Resume after *seconds*: a rate limit. *reason* is the run's short "waiting for" (a Data field,
-    140 characters at most); *detail* goes to the timeline."""
+    """Resume after *seconds*, for example after a rate limit.
+
+    *reason* is the run's short "waiting for" text. It is stored in a Data field, so it is cut to 140
+    characters. *detail* goes to the timeline.
+    """
 
     def __init__(self, seconds: int, reason: str, detail: str = ""):
         super().__init__(reason)
@@ -74,28 +80,30 @@ class Wait(Stop):
 
 
 class Retry(Stop):
-    """A transient error: retried after RETRY_AFTER, until MAX_FAILURES in a row."""
+    """A transient error. It is retried after RETRY_AFTER seconds, until MAX_FAILURES failures in a row."""
 
     def __init__(self, error: Exception):
         super().__init__(f"{type(error).__name__}: {error}")
 
 
 class NeedsAttention(Stop):
-    """Wait for a person to fix the cause and resume: a refused sign-in, a request Zendesk refuses."""
+    """Wait for a person to fix the cause and resume, for example a refused sign-in or a request Zendesk refuses."""
 
 
-def busy(but: str | None = None) -> bool:
-    """A run (other than *but*) is queued, running or paused: one run at a time."""
+def busy(exclude: str | None = None) -> bool:
+    """Whether a run other than *exclude* is queued, running or paused. Only one run may be in progress."""
     filters = {"status": ["in", [*LIVE, "Paused"]]}
-    if but:
-        filters["name"] = ["!=", but]
-    # A locking read: after claim(), it sees runs other requests committed since this one began.
+    if exclude:
+        filters["name"] = ["!=", exclude]
+    # A locking read. After claim(), it sees runs that other requests committed since this one began.
     return bool(frappe.db.get_value(RUN, filters, "name", for_update=True))
 
 
 def claim():
-    """Hold the runs' lock until this request commits, so two requests cannot both find no run busy and
-    each start one."""
+    """Hold the runs' lock until this request commits.
+
+    This stops two requests from both finding no busy run and each starting one.
+    """
     frappe.db.get_value("DocType", RUN, "name", for_update=True)
 
 
@@ -104,7 +112,7 @@ def job_id(name: str, attempt: int) -> str:
 
 
 def unique_name(kind: str) -> str:
-    """A name for a note or a notification about a run, apart from every name a migration's naming gives."""
+    """A name for a note or a notification about a run that cannot clash with a name a migration gives."""
     return f"zdm-{kind}-{uuid.uuid4().hex[:16]}"
 
 
@@ -122,7 +130,7 @@ def note(name: str, text: str):
 
 
 def timeline(name: str) -> list[dict]:
-    """What happened to the run, oldest first: its starts, waits, resumes, pauses and end."""
+    """The run's starts, waits, resumes, pauses and end, oldest first."""
     return frappe.get_all(
         "Comment",
         {"reference_doctype": RUN, "reference_name": name, "comment_type": "Info"},
@@ -145,7 +153,7 @@ def launch(run, text: str):
     )
     run.save(ignore_permissions=True)
     note(run.name, text)
-    frappe.db.commit()  # the job reads what this wrote
+    frappe.db.commit()  # The job reads what this wrote.
     method, timeout = METHODS[run.run_type]
     frappe.enqueue(
         method,
@@ -158,14 +166,14 @@ def launch(run, text: str):
 
 
 class Lease:
-    """A job's hold on its run: the attempt it was started as, its heartbeat and its time."""
+    """A job's hold on its run. It holds the attempt the job was started as and when the job started."""
 
     def __init__(self, name: str, attempt: int):
         self.name, self.attempt = name, attempt
         self.started = time.monotonic()
         self.check()
         status = frappe.db.get_value(RUN, name, "status")
-        if status not in LIVE:  # paused, failed or finished since it was queued
+        if status not in LIVE:  # Paused, failed or finished since the job was queued.
             raise Superseded(f"the run is {status}")
         updates = {"status": "Running", "heartbeat": now(), "resume_at": None, "wait_reason": None}
         if not frappe.db.get_value(RUN, name, "started_on"):
@@ -175,7 +183,7 @@ class Lease:
 
     def check(self):
         """Raise Stop when the run has moved on to another attempt, or someone asked it to pause."""
-        frappe.db.rollback()  # read what other sessions committed
+        frappe.db.rollback()  # Read what other sessions committed.
         attempt, pause = frappe.db.get_value(RUN, self.name, ["attempt", "pause_requested"])
         if attempt != self.attempt:
             raise Superseded(f"attempt {self.attempt} gave way to attempt {attempt}")
@@ -183,15 +191,17 @@ class Lease:
             raise Paused()
 
     def beat(self, progress: bool = False, **fields):
-        """Record that the job is alive (and *fields*), and commit with what it wrote. *progress* (a page, a
-        step or a batch done) ends a run of failures."""
+        """Record that the job is alive, save *fields*, and commit along with what the job wrote.
+
+        *progress* means a page, a step or a batch is done. It resets the count of failures in a row.
+        """
         if progress:
             fields["failures"] = 0
         frappe.db.set_value(RUN, self.name, {"heartbeat": now(), **fields}, update_modified=False)
         frappe.db.commit()
 
     def due(self) -> bool:
-        """The job has worked its share and should hand over."""
+        """Whether the job has worked its share and should hand over."""
         return time.monotonic() - self.started > HANDOVER
 
 
@@ -205,8 +215,11 @@ def start_attempt(name: str, attempt: int) -> Lease | None:
 
 
 def settle(name: str, attempt: int, error: Exception):
-    """End an attempt that raised *error*: a Stop or the queue's time limit settles the run; anything else
-    fails it, and is raised again for the worker's log."""
+    """End an attempt that raised *error*.
+
+    A Stop or the queue's time limit settles the run. Any other error fails the run and is raised again for the
+    worker's log.
+    """
     if isinstance(error, JobTimeoutException):
         error = HandOver()
     if isinstance(error, Stop):
@@ -223,12 +236,14 @@ def settle(name: str, attempt: int, error: Exception):
 
 
 def end_attempt(name: str, attempt: int, error: Stop):
-    """Settle a job that stopped before its run was done: needs attention, paused, handed over, waiting or
-    retrying."""
+    """Settle a job that stopped before its run was done.
+
+    The run ends up needing attention, paused, handed over, waiting or retrying.
+    """
     frappe.db.rollback()
     run = frappe.get_doc(RUN, name)
     if run.attempt != attempt or isinstance(error, Superseded):
-        return  # another attempt, or no attempt, owns the run now
+        return  # Another attempt owns the run, or no attempt does.
     if isinstance(error, Retry):
         run.failures = (run.failures or 0) + 1
         if run.failures >= MAX_FAILURES:
@@ -252,14 +267,14 @@ def end_attempt(name: str, attempt: int, error: Stop):
 
 
 def attention(run, error: str):
-    """Mark *run* Needs attention (the caller saves it), and tell whoever started it."""
+    """Mark *run* as Needs attention and tell whoever started it. The caller saves the run."""
     run.update({"status": "Needs attention", "error": error, "resume_at": None, "wait_reason": None})
     note(run.name, _("Needs attention: {0}").format(error))
     notify(run, _("{0} needs attention").format(run.name), error)
 
 
 def finish(run, status: str, error: str | None = None):
-    """Close the run: Succeeded, Partial or Failed."""
+    """Close the run with *status*: Succeeded, Partial or Failed."""
     run.update(
         {
             "status": status,
@@ -281,7 +296,7 @@ def finish(run, status: str, error: str | None = None):
 
 
 def notify(run, subject: str, message: str):
-    """Tell whoever started the run, in the desk's notifications (and by email, as they have it set)."""
+    """Tell whoever started the run through the desk's notifications, and by email if their settings say so."""
     frappe.get_doc(
         {
             "doctype": "Notification Log",
@@ -302,8 +317,11 @@ def notify(run, subject: str, message: str):
 
 
 def pause(name: str):
-    """Pause a run: at once when it has no job, else when its job next checks (a pull after its page, a
-    migration after its step)."""
+    """Pause a run.
+
+    A run with no job pauses at once. Otherwise the job pauses at its next check, which is after the current
+    page for a pull and after the current step for a migration.
+    """
     run = frappe.get_doc(RUN, name)
     if run.status not in LIVE:
         raise frappe.ValidationError(_("Only a queued or running run can be paused."))
@@ -317,14 +335,14 @@ def pause(name: str):
 
 
 def resumable(run) -> bool:
-    """Paused, needing attention, failed partway, or live with no job and no watchdog to restart it."""
+    """Whether the run is paused, needs attention, failed, or is live with nothing to restart it."""
     return run.run_type in METHODS and (
         run.status in ("Paused", "Needs attention", "Failed") or (run.status in LIVE and stopped(run))
     )
 
 
 def stopped(run) -> bool:
-    """A live run that nothing will restart: its job is gone and the watchdog cannot take it on."""
+    """Whether a live run will never restart, because its job is gone and the watchdog cannot take it on."""
     if run.status not in LIVE or job_live(run) or run.resume_at:
         return False
     return not run.attempt or frappe.utils.scheduler.is_scheduler_inactive()
@@ -335,9 +353,10 @@ def resume(name: str):
     run = frappe.get_doc(RUN, name)
     if not resumable(run):
         raise frappe.ValidationError(_("This run cannot be resumed."))
-    if busy(but=name):
+    if busy(exclude=name):
         raise frappe.ValidationError(_("Another run is in progress."))
-    if run.run_type == "Migration" and frappe.db.exists(  # any reset or pull at work since it started
+    # A reset or a pull that worked after the migration started has changed what its plan counted.
+    if run.run_type == "Migration" and frappe.db.exists(
         RUN, {"run_type": ["in", ["Reset", "Pull"]], "heartbeat": [">", run.started_on or run.creation]}
     ):
         raise frappe.ValidationError(
@@ -352,14 +371,14 @@ def job_live(run) -> bool:
 
 
 def watchdog():
-    """Settle or restart each live run whose job is gone (the scheduler calls this at every tick)."""
-    # Only runs launched as attempts: a run left Running by an older version is the person's to resume.
+    """Settle or restart each live run whose job is gone. The scheduler calls this at every tick."""
+    # Only runs launched as attempts. A live run without an attempt number is left for a person to resume.
     live = {"status": ["in", list(LIVE)], "attempt": [">", 0]}
     for name in frappe.get_all(RUN, live, pluck="name", order_by="creation"):
         run = frappe.get_doc(RUN, name)
         if run.run_type not in METHODS or job_live(run):
             continue
-        if run.pause_requested:  # its job ended before it could pause
+        if run.pause_requested:  # Its job ended before it could pause.
             end_attempt(name, run.attempt, Paused())
         elif run.resume_at:
             if get_datetime(run.resume_at) <= now_datetime():

@@ -1,14 +1,12 @@
-"""Reset: delete what a migration of the connected export wrote, so the site can be migrated again.
+"""Reset deletes what a migration of the connected export wrote, so the site can be migrated again.
 
-Records are found by the export's ids and emails, so nothing else on the site is touched; the
-signed-in user and every System Manager are kept, and so are teams the site had before. The settings,
-the mapping and the run history stay. A reset is a Zendesk Migration Run of type Reset, whose steps
-count what each doctype lost.
+Records are found by the export's ids and emails, so nothing else on the site is touched. The signed-in user,
+every System Manager and the teams the site had before are kept. The settings, the mapping and the run history
+stay. A reset is a Zendesk Migration Run of type Reset, and its steps count what each doctype lost.
 """
 
 import frappe
 from frappe import _
-from frappe.utils import now
 
 from frappe_zendesk_helpdesk_migrator.connector import jobs, mapping
 from frappe_zendesk_helpdesk_migrator.connector import settings as conf
@@ -29,32 +27,36 @@ def start(confirm: str) -> dict:
     jobs.claim()
     if jobs.busy():
         raise conf.ConnectorError(_("A run or a reset is already in progress."))
-    mapping.drop_plans()  # what they counted is about to change
+    mapping.drop_plans()  # What the plans counted is about to change.
     run = frappe.get_doc({"doctype": RUN, "run_type": "Reset", "status": "Queued"}).insert()
     jobs.launch(run, _("Started by {0}.").format(frappe.session.user))
     return view(run)
 
 
 def reset_job(name: str, attempt: int) -> None:
-    """One attempt of a reset; a resumed reset starts again, finding only what is left to delete, and adds to
-    what it counted. A pause takes effect at the next batch it deletes."""
+    """One attempt of a reset.
+
+    A resumed reset starts again, finds only what is left to delete, and adds to what it counted. A pause takes
+    effect at the next batch it deletes.
+    """
     lease = jobs.start_attempt(name, attempt)
     if not lease:
         return
     run = frappe.get_doc(RUN, name)
     rows = {row.target: row for row in run.steps}
 
-    def counted(doctype: str, n: int):
-        if not n:
+    def counted(doctype: str, deleted: int):
+        if not deleted:
             return
-        frappe.db.commit()  # the batch just deleted: before the check, which reads afresh
+        # Commit the batch just deleted before the check, which rolls back to read afresh.
+        frappe.db.commit()
         lease.check()
         row = rows.get(doctype)
         if not row:
             row = rows[doctype] = run.append("steps", {"step": "delete", "target": doctype, "status": "Running"})
             row.name = jobs.unique_name("step")
             row.db_insert()
-        row.ok = (row.ok or 0) + n
+        row.ok = (row.ok or 0) + deleted
         row.db_update()
         lease.beat(progress=True)
 
@@ -67,10 +69,13 @@ def reset_job(name: str, attempt: int) -> None:
         jobs.settle(name, attempt, e)
 
 
-def reset_site(note=lambda doctype, n: None) -> list[str]:
-    """Delete what a migration of the connected export wrote, and only that. Returns the users kept."""
+def reset_site(note) -> list[str]:
+    """Delete what a migration of the connected export wrote, and only that. Return the users kept.
+
+    *note* is called with each doctype and the number of its rows deleted.
+    """
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.load_state import TABLE, ensure_table
-    from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import sanitize_group_name
+    from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import NAME_LENGTH, team_names
 
     use_profile(mapping.draft_profile())
     conn = connect_source()
@@ -79,34 +84,45 @@ def reset_site(note=lambda doctype, n: None) -> list[str]:
 
             def column(query, *params):
                 cur.execute(query, params)
-                return [r[0] for r in cur.fetchall()]
+                return [row[0] for row in cur.fetchall()]
 
-            t = STANDARD_TABLES  # the mapped tables are under these names in this session
+            tables = STANDARD_TABLES  # In this session the mapped tables are reachable under their standard names.
             profile = active_profile()
             agents = set(
                 column(
-                    f"SELECT DISTINCT email FROM {t['users']} WHERE {profile.role_in(AGENT_KINDS)} AND email IS NOT NULL"
+                    f"SELECT DISTINCT email FROM {tables['users']} WHERE {profile.role_in(AGENT_KINDS)} AND email IS NOT NULL"
                 )
             )
             customers = set(
                 column(
-                    f"SELECT DISTINCT email FROM {t['users']} WHERE {profile.role_in((CUSTOMER,))} AND email IS NOT NULL"
+                    f"SELECT DISTINCT email FROM {tables['users']} WHERE {profile.role_in((CUSTOMER,))} AND email IS NOT NULL"
                 )
             )
-            cur.execute(f"SELECT name, created_at FROM {t['groups']}")
-            groups = {sanitize_group_name(n or ""): created for n, created in cur.fetchall()}
-            tags = column(f"SELECT DISTINCT name FROM {t['tags']} WHERE name IS NOT NULL")
-            views = [str(i) for i in column(f"SELECT id FROM {t['views']}")]
+            cur.execute(f"SELECT id, name, created_at FROM {tables['groups']}")
+            rows = cur.fetchall()
+            names = team_names((group_id, name) for group_id, name, _created in rows)
+            groups = {names[str(group_id)]: created for group_id, _name, created in rows}
+            # The account's tags, plus the tags only its tickets carry. Zendesk lists only the 20,000 most used tags.
+            tags = column(f"SELECT DISTINCT name FROM {tables['tags']} WHERE name IS NOT NULL")
+            tags += column(
+                f"""SELECT DISTINCT t.value FROM {tables["tickets"]}, jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) AS t(value)
+                WHERE t.value <> ''"""
+            )
+            tags = sorted({tag[:NAME_LENGTH] for tag in tags})
+            views = [str(view_id) for view_id in column(f"SELECT id FROM {tables['views']}")]
             rules = {
-                key: [str(i) for i in column(f"SELECT id FROM {t[key]}")]
+                key: [str(rule_id) for rule_id in column(f"SELECT id FROM {tables[key]}")]
                 for key in ("triggers", "automations", "trigger_categories", "macros")
             }
             last = 0
             while True:
-                ids = column(f"SELECT id FROM {t['tickets']} WHERE id > %s GROUP BY id ORDER BY id LIMIT {BATCH}", last)
+                ids = column(
+                    f"SELECT id FROM {tables['tickets']} WHERE id > %s GROUP BY id ORDER BY id LIMIT {BATCH}", last
+                )
                 if not ids:
                     break
-                delete_tickets([str(i) for i in ids], note)
+                delete_tickets([str(ticket_id) for ticket_id in ids], note)
                 last = ids[-1]
     finally:
         conn.close()
@@ -139,10 +155,10 @@ def reset_site(note=lambda doctype, n: None) -> list[str]:
     return kept
 
 
-def delete_in(doctype: str, field: str, values, note=lambda doctype, n: None) -> None:
+def delete_in(doctype: str, field: str, values, note=lambda doctype, count: None) -> None:
     values = list(values)
-    for i in range(0, len(values), BATCH):
-        chunk = values[i : i + BATCH]
+    for start in range(0, len(values), BATCH):
+        chunk = values[start : start + BATCH]
         frappe.db.sql(  # nosemgrep
             f"DELETE FROM `tab{doctype}` WHERE `{field}` IN %(values)s", {"values": tuple(chunk)}
         )
@@ -151,29 +167,33 @@ def delete_in(doctype: str, field: str, values, note=lambda doctype, n: None) ->
 
 
 def delete_tickets(ids: list[str], note) -> None:
-    """A page of tickets and every row that hangs off them."""
-    comms = frappe.get_all(
+    """Delete a page of tickets and every row that hangs off them."""
+    communications = frappe.get_all(
         "Communication", {"reference_doctype": "HD Ticket", "reference_name": ["in", ids]}, pluck="name"
     )
     notes = frappe.get_all("HD Ticket Comment", {"reference_ticket": ["in", ids]}, pluck="name")
-    for doctype, names in (("HD Ticket", ids), ("Communication", comms), ("HD Ticket Comment", notes)):
+    for doctype, names in (("HD Ticket", ids), ("Communication", communications), ("HD Ticket Comment", notes)):
         if names:
             on_them = {"attached_to_doctype": doctype, "attached_to_name": ["in", names]}
-            # A copied attachment holds content (a hash): deleted as a document, so its storage drops the file.
+            # A copied attachment has a content hash. Frappe's own call removes the file from storage once no other
+            # File shares it, and runs any app's storage hook. frappe.delete_doc is not used because it queues a job
+            # per document, and thousands of attachments would fill the queue and fail the reset.
             for name in frappe.get_all("File", {**on_them, "content_hash": ["is", "set"]}, pluck="name"):
-                frappe.delete_doc("File", name, force=True, ignore_permissions=True)
+                file = frappe.get_doc("File", name)
+                frappe.db.delete("File", name)
+                file._delete_file_on_disk()
             frappe.db.delete("File", on_them)
-            # Frappe's own timeline notes on them ("Attachment", "Attachment Removed", ...) go with them.
+            # Frappe's own timeline notes on these records, such as "Attachment" and "Attachment Removed", go too.
             frappe.db.delete("Comment", {"reference_doctype": doctype, "reference_name": ["in", names]})
-    if comms:
-        frappe.db.delete("Communication Link", {"parenttype": "Communication", "parent": ["in", comms]})
-    delete_in("Communication", "name", comms, note)
+    if communications:
+        frappe.db.delete("Communication Link", {"parenttype": "Communication", "parent": ["in", communications]})
+    delete_in("Communication", "name", communications, note)
     delete_in("HD Ticket Comment", "name", notes, note)
     frappe.db.delete("Tag Link", {"document_type": "HD Ticket", "document_name": ["in", ids]})
     frappe.db.delete("Document Follow", {"ref_doctype": "HD Ticket", "ref_docname": ["in", ids]})
     frappe.db.delete("ToDo", {"reference_type": "HD Ticket", "reference_name": ["in", ids]})
     if targets.extended():
-        delete_in(targets.TRIAGE, "ticket", ids, note)
+        delete_in(targets.TRIAGE_LOG, targets.TRIAGE_LOG_TICKET, ids, note)
     delete_in("HD Ticket", "name", ids, note)
 
 
@@ -196,8 +216,11 @@ def delete_people(emails: list[str], note, customer: bool) -> None:
 
 
 def migrated_teams(groups: dict) -> list[str]:
-    """The teams the migration created: it gives each its Zendesk group's creation time, so a team the
-    site had before (Helpdesk's own Billing, say) is never one of them."""
+    """The teams the migration created.
+
+    The migration gives each team its Zendesk group's creation time, so a team the site had before, such as
+    Helpdesk's own Billing, is never one of them.
+    """
     from frappe.utils import get_datetime
 
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate import local_datetime
@@ -215,10 +238,12 @@ def migrated_teams(groups: dict) -> list[str]:
 
 
 def delete_teams(teams: list[str], note) -> None:
-    """The migrated teams no one is left in, with their rotation rules."""
+    """Delete the migrated teams that no one is left in, with their rotation rules."""
     occupied = set(frappe.get_all("HD Team Member", {"parent": ["in", teams or [""]]}, pluck="parent"))
-    empty = [t for t in teams if t not in occupied and frappe.db.exists("HD Team", t)]
-    rules = [r for r in frappe.get_all("HD Team", {"name": ["in", empty or [""]]}, pluck="assignment_rule") if r]
+    empty = [team for team in teams if team not in occupied and frappe.db.exists("HD Team", team)]
+    rules = [
+        rule for rule in frappe.get_all("HD Team", {"name": ["in", empty or [""]]}, pluck="assignment_rule") if rule
+    ]
     for child in ("Assignment Rule Day", "Assignment Rule User"):
         delete_in(child, "parent", rules)
     delete_in("Assignment Rule", "name", rules, note)
@@ -229,10 +254,14 @@ def delete_macros(ids: list[str], note) -> None:
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros.migrate import macro_name
 
     description = targets.MACRO_FIELDS["description"]
-    names = set(frappe.get_all(targets.MACRO, {"name": ["in", [macro_name(i) for i in ids] or [""]]}, pluck="name"))
+    names = set(
+        frappe.get_all(
+            targets.MACRO, {"name": ["in", [macro_name(macro_id) for macro_id in ids] or [""]]}, pluck="name"
+        )
+    )
     wanted = set(ids)
     for row in frappe.get_all(targets.MACRO, {description: ["like", "%[Zendesk ID: %"]}, ["name", description]):
-        if any(f"[Zendesk ID: {i}]" in (row[description] or "") for i in wanted):
+        if any(f"[Zendesk ID: {macro_id}]" in (row[description] or "") for macro_id in wanted):
             names.add(row.name)
     for child in (targets.MACRO_ACTION, targets.MACRO_TEAM):
         delete_in(child, "parent", names)

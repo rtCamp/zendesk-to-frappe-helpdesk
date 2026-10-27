@@ -46,16 +46,16 @@ def translator(context):
     )
 
 
-def condition(context, c):
+def condition(context, zendesk_condition):
     try:
-        return translator(context).conditions([c])
+        return translator(context).conditions([zendesk_condition])
     except Untranslatable:
         return None
 
 
-def action(context, a):
+def action(context, zendesk_action):
     try:
-        return translator(context).action(a)
+        return translator(context).action(zendesk_action)
     except Untranslatable:
         return None
 
@@ -67,7 +67,7 @@ def row(sub_category, value="", category="Ticket", subject="", message=""):
 # Conditions both contexts translate the same way.
 SHARED_CONDITIONS = [
     [{"field": "status", "operator": "is", "value": "pending"}, [["Ticket", "status", "==", "Pending"]]],
-    # A list in Zendesk's order: Helpdesk compares statuses by its own order, which differs per site.
+    # A list in Zendesk's order, because Helpdesk compares statuses by its own order, which differs per site.
     [
         {"field": "status", "operator": "less_than", "value": "solved"},
         [["Ticket", "status", "in", "New,Open,Pending,Hold"]],
@@ -110,11 +110,11 @@ SHARED_CONDITIONS = [
     ],
     [
         {"field": "custom_fields_501", "operator": "is", "value": "intent_confidence__high"},
-        [["AI Triage", TRIAGE["confidence_intent"], "==", 0.9]],
+        [["Ticket", TRIAGE["confidence_intent"], "==", 0.9]],
     ],
     [
         {"field": "custom_fields_500", "operator": "is", "value": "sentiment__negative"},
-        [["AI Triage", TRIAGE["sentiment"], "==", "Negative"]],
+        [["Ticket", TRIAGE["sentiment"], "==", "Negative"]],
     ],
     [
         {"field": "custom_fields_26440216690203", "operator": "is", "value": "payout"},
@@ -142,7 +142,7 @@ TRIGGER_CONDITIONS = [
         {"field": "comment_includes_word", "operator": "includes", "value": "refund"},
         [[["Ticket", "_communication_text", "like", "refund"], "or", ["Ticket", "_comment_text", "like", "refund"]]],
     ],
-    # Always true in Helpdesk: left out of the leaves without changing what matches.
+    # Always true in Helpdesk, so it is left out of the leaves without changing what matches.
     [{"field": "ticket_is_public", "operator": "is", "value": "public"}, []],
     [{"field": "SOLVED", "operator": "greater_than", "value": "24"}, None],
 ]
@@ -203,37 +203,37 @@ AUTOMATION_ACTIONS = [[{"field": "assignee_id", "value": "current_user"}, None]]
 class TestTriggerTranslation(UnitTestCase):
     def test_conditions(self):
         with patch.object(targets, "extended", return_value=True):
-            for c, expected in SHARED_CONDITIONS + TRIGGER_CONDITIONS:
-                self.assertEqual(condition(TRIGGER, c), expected, c)
+            for zendesk_condition, expected in SHARED_CONDITIONS + TRIGGER_CONDITIONS:
+                self.assertEqual(condition(TRIGGER, zendesk_condition), expected, zendesk_condition)
 
     def test_actions(self):
         with patch.object(targets, "extended", return_value=True):
-            for a, expected in SHARED_ACTIONS + TRIGGER_ACTIONS:
-                self.assertEqual(action(TRIGGER, a), expected, a)
+            for zendesk_action, expected in SHARED_ACTIONS + TRIGGER_ACTIONS:
+                self.assertEqual(action(TRIGGER, zendesk_action), expected, zendesk_action)
 
 
 class TestAutomationTranslation(UnitTestCase):
     def test_conditions(self):
         with patch.object(targets, "extended", return_value=True):
-            for c, expected in SHARED_CONDITIONS + AUTOMATION_CONDITIONS:
-                self.assertEqual(condition(AUTOMATION, c), expected, c)
+            for zendesk_condition, expected in SHARED_CONDITIONS + AUTOMATION_CONDITIONS:
+                self.assertEqual(condition(AUTOMATION, zendesk_condition), expected, zendesk_condition)
 
     def test_actions(self):
         with patch.object(targets, "extended", return_value=True):
-            for a, expected in SHARED_ACTIONS + AUTOMATION_ACTIONS:
-                self.assertEqual(action(AUTOMATION, a), expected, a)
+            for zendesk_action, expected in SHARED_ACTIONS + AUTOMATION_ACTIONS:
+                self.assertEqual(action(AUTOMATION, zendesk_action), expected, zendesk_action)
 
 
 class TestStockTarget(UnitTestCase):
-    """What only helpdesk_extended stores has no condition or action without it."""
+    """A value that only helpdesk_extended stores has no condition or action without it."""
 
     def test_extended_only(self):
         with patch.object(targets, "extended", return_value=False):
-            for c in (
+            for zendesk_condition in (
                 {"field": "satisfaction_score", "operator": "is", "value": "offered"},
                 {"field": "custom_fields_500", "operator": "is", "value": "sentiment__negative"},
             ):
-                self.assertIsNone(condition(TRIGGER, c), c)
+                self.assertIsNone(condition(TRIGGER, zendesk_condition), zendesk_condition)
             self.assertIsNone(action(TRIGGER, {"field": "satisfaction_score", "value": "offered"}))
 
 
@@ -269,7 +269,7 @@ class TestWholeRules(UnitTestCase):
         self.assertEqual(meet_any, [["Ticket", "agent_group", "==", "Support"]])
         rows = migration.action_rows("Tag VIP", actions)
         self.assertEqual(
-            [{k: r[k] for k in ("parent", "parenttype", "idx")} for r in rows],
+            [{key: action_row[key] for key in ("parent", "parenttype", "idx")} for action_row in rows],
             [{"parent": "Tag VIP", "parenttype": targets.TRIGGER, "idx": 1}],
         )
         self.assertEqual(rows[0][targets.ACTION_FIELDS["sub_category"]], "_add_tags")
@@ -323,8 +323,10 @@ class TestWholeRules(UnitTestCase):
 
 
 class TestFlatAutomations(UnitTestCase):
-    """helpdesk_extended checks automation conditions as flat lists, so an OR group is moved into meet_any
-    when that keeps its meaning, and the rule is left out when it does not."""
+    """helpdesk_extended checks automation conditions as flat lists.
+
+    An OR group is moved into meet_any when that keeps its meaning, and the rule is left out when it does not.
+    """
 
     def rule(self, all_=(), any_=()):
         try:
@@ -353,6 +355,21 @@ class TestFlatAutomations(UnitTestCase):
                 ],
             ),
         )
+
+    def test_an_assignee_or_requester_that_is_no_user_id_is_left_out(self):
+        def users_export(user_id):
+            int(user_id)  # The export's ids are numbers, so its query fails on anything else.
+            return USERS.get(user_id, "")
+
+        for context, zendesk_condition in (
+            (TRIGGER, {"field": "assignee_id", "operator": "value", "value": ""}),  # Changed to unassigned.
+            (AUTOMATION, {"field": "assignee_id", "operator": "is", "value": "x"}),
+            (TRIGGER, {"field": "requester_id", "operator": "is", "value": "{{ticket.requester.id}}"}),
+        ):
+            rule_translator = translator(context)
+            rule_translator.user_email = users_export
+            with self.subTest(zendesk_condition), self.assertRaises(Untranslatable):
+                rule_translator.conditions([zendesk_condition])
 
     def test_an_or_group_beside_meet_any_is_left_out(self):
         words = {"field": "subject_includes_word", "operator": "includes", "value": "refund chargeback"}

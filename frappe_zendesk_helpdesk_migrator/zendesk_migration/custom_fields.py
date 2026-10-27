@@ -1,10 +1,11 @@
 """Ticket and user custom fields: the Helpdesk field each goes to, how a value is written there, and the
 fields a migration creates.
 
-A ticket field goes to an HD Ticket field (profile ticket_fields.fields, or ticket_fields.category for the
-ticket type), a user field to an HD Customer or Contact field (customers.fields, contacts.fields). The
-profile's create_fields are the fields the run creates before it writes. A field mapped to nothing is not
-migrated, and the plan lists it with the tickets or users that have a value.
+A ticket field goes to an HD Ticket field, set in the profile's ticket_fields.fields, or in
+ticket_fields.category for the ticket type. A user field goes to an HD Customer or Contact field, set in
+customers.fields or contacts.fields. The profile's create_fields are the fields the run creates before it
+writes. A field mapped to nothing is not migrated, and the plan lists it with the tickets or users that
+have a value.
 """
 
 import json
@@ -35,7 +36,7 @@ COMPATIBLE = {
 
 
 def is_custom(field: dict) -> bool:
-    """A ticket field a client defined (a field with a key is one the migration handles itself)."""
+    """True for a ticket field the Zendesk account defined. A field with a key is one the migration handles itself."""
     return field.get("type") not in SYSTEM_TYPES and not field.get("key")
 
 
@@ -47,38 +48,47 @@ def created_fieldtype(zendesk_type: str | None) -> str:
     return CREATED_FIELDTYPES.get(zendesk_type, DEFAULT_FIELDTYPE)
 
 
-def definition(ftype: str | None, options, key: str | None = None) -> dict:
+def definition(field_type: str | None, options, key: str | None = None) -> dict:
     """What writing a field's values needs: its type, key, and each drop-down option's label by value."""
-    labels = {o.get("value"): o.get("name") for o in options or [] if isinstance(o, dict) and o.get("value")}
-    return {"type": ftype, "key": key, "labels": labels}
+    labels = {
+        option.get("value"): option.get("name")
+        for option in options or []
+        if isinstance(option, dict) and option.get("value")
+    }
+    return {"type": field_type, "key": key, "labels": labels}
 
 
 def definitions(cursor, table: str = "zendesk_ticket_fields") -> dict[str, dict]:
     """Ticket field id -> definition(), for every field in the export."""
     cursor.execute(sql.SQL("SELECT id, type, key, custom_field_options FROM {}").format(sql.Identifier(table)))
-    return {str(fid): definition(ftype, options, key) for fid, ftype, key, options in cursor.fetchall()}
+    return {
+        str(field_id): definition(field_type, options, key) for field_id, field_type, key, options in cursor.fetchall()
+    }
 
 
 def ticket_value(field: dict | None, value):
-    """A ticket field value as its Helpdesk field holds it: a drop-down option's label (several, joined by
-    ", "), a checkbox as 1 or 0, anything else as it is. None for no value."""
+    """A ticket field value as its Helpdesk field holds it, or None for no value.
+
+    A drop-down value becomes its option's label, with several labels joined by ", ". A checkbox becomes 1
+    or 0. Anything else is kept as it is.
+    """
     if value in (None, "", []):
         return None
     field = field or {}
     labels = field.get("labels") or {}
     if isinstance(value, list):
-        return ", ".join(str(labels.get(v, v)) for v in value)
+        return ", ".join(str(labels.get(item, item)) for item in value)
     if field.get("type") == "checkbox":
         return 1 if value in (True, 1, "1", "true") else 0
     return labels.get(value, value)
 
 
 def user_value(value):
-    """A user field value as text: a list joined by ", ", an object as JSON. None for no value."""
+    """A user field value as text, or None for no value. A list is joined by ", " and an object becomes JSON."""
     if value in (None, "", []):
         return None
     if isinstance(value, list):
-        return ", ".join(str(v) for v in value)
+        return ", ".join(str(item) for item in value)
     if isinstance(value, dict):
         return json.dumps(value, sort_keys=True)
     return str(value)
@@ -91,7 +101,7 @@ def fields_to_create(profile) -> list[dict]:
 
 def planned_fields(profile, doctype: str) -> set[str]:
     """The fieldnames the run creates on *doctype*: rules may use them before they exist."""
-    return {f["fieldname"] for f in fields_to_create(profile) if f["doctype"] == doctype}
+    return {field["fieldname"] for field in fields_to_create(profile) if field["doctype"] == doctype}
 
 
 def missing_fields(profile) -> str:
@@ -116,7 +126,9 @@ def missing_fields(profile) -> str:
 
 def create_fields(profile) -> int:
     """Create the profile's create_fields the site does not have yet, each after the doctype's last field.
-    Returns how many were created; one the site already has (from an earlier run) is left as it is."""
+
+    Returns how many were created. A field the site already has, for example from an earlier run, is left as it is.
+    """
     from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 
     created = 0

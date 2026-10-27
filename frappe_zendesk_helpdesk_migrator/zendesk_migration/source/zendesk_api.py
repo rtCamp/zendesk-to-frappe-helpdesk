@@ -2,10 +2,10 @@
 Zendesk's rate limits.
 
 Zendesk answers a request over its limit with 429 and the seconds to wait in Retry-After. A short wait is
-slept here; a longer one raises RateLimited, so the job can end and the run resume when the wait is over
-instead of holding a worker. Pacing to Retry-After rather than to a fixed rate fits every plan and the
-High Volume add-on alike. Timeouts and 5xx answers are retried a few times, with a smaller page for an
-export that timed out, as Zendesk advises; a request Zendesk refuses (any other 4xx) is never retried.
+slept here. A longer one raises RateLimited, so the job can end and the run resume when the wait is over,
+instead of holding a worker. Pacing to Retry-After rather than to a fixed rate fits every Zendesk plan and
+the High Volume add-on alike. Timeouts and 5xx answers are retried a few times, with a smaller page for an
+export that timed out, as Zendesk advises. A request Zendesk refuses with any other 4xx is never retried.
 """
 
 import time
@@ -13,9 +13,9 @@ from urllib.parse import urlparse
 
 import requests
 
-TIMEOUT = 120  # seconds per request
-RETRIES = 3  # for timeouts and 5xx answers
-MAX_SLEEP = 60  # longer rate-limit waits end the job (RateLimited)
+TIMEOUT = 120  # Seconds per request.
+RETRIES = 3  # For timeouts and 5xx answers.
+MAX_SLEEP = 60  # Longer rate-limit waits end the job (RateLimited).
 MIN_PAGE = 100
 
 
@@ -24,7 +24,7 @@ class ZendeskError(Exception):
 
 
 class Refused(ZendeskError):
-    """Zendesk refused the request (4xx): retrying will not help until a person fixes the cause."""
+    """Zendesk refused the request (4xx). Retrying will not help until a person fixes the cause."""
 
 
 class SignInRefused(Refused):
@@ -38,7 +38,9 @@ class RateLimited(ZendeskError):
 
 
 def account_url(value: str) -> str:
-    """The account's base URL from a subdomain ("acme"), a host or a URL; https unless the URL says else."""
+    """Return the account's base URL from a subdomain ("acme"), a host or a URL.
+
+    The scheme is https unless the URL gives another."""
     value = (value or "").strip().rstrip("/")
     if not value:
         raise Refused("Set the Zendesk account URL, such as https://acme.zendesk.com.")
@@ -54,14 +56,14 @@ class Client:
         if not (email and token):
             raise Refused("Set the Zendesk admin email and API token.")
         self.base = account_url(url)
-        self.origin = urlparse(self.base)[:2]  # scheme and host: the token goes nowhere else
+        self.origin = urlparse(self.base)[:2]  # Scheme and host. The token is sent nowhere else.
         self.auth = (f"{email}/token", token)
         self.session = session or requests.Session()
         self.sleep = sleep or time.sleep
-        self.on_wait = on_wait or (lambda seconds: None)  # told before each rate-limit sleep
+        self.on_wait = on_wait or (lambda seconds: None)  # Called before each rate-limit sleep.
 
     def url(self, path: str) -> str:
-        """An API path, or a next-page URL Zendesk gave; only ever on the account's own host."""
+        """Return the URL for an API path or a next-page URL Zendesk gave, only ever on the account's own host."""
         if "://" not in path:
             return f"{self.base}/api/v2/{path.lstrip('/')}"
         if urlparse(path)[:2] != self.origin:
@@ -96,16 +98,23 @@ class Client:
             return response.json()
 
     def retry(self, failures: int, reason: str, params: dict) -> int:
-        """Wait before another try, with a smaller export page; raise once the tries are used up."""
+        """Wait before another try, with a smaller page. Raises once the tries are used up.
+
+        Incremental exports size their pages with per_page and cursor-paged lists with page[size]. A next-page
+        URL from Zendesk carries its size in the URL itself, so only a first page can be made smaller.
+        """
         if failures >= RETRIES:
             raise ZendeskError(f"Zendesk did not answer after {RETRIES + 1} tries: {reason}")
-        if params.get("per_page", 0) > MIN_PAGE:
-            params["per_page"] = max(MIN_PAGE, params["per_page"] // 2)
+        for size_param in ("per_page", "page[size]"):
+            if params.get(size_param, 0) > MIN_PAGE:
+                params[size_param] = max(MIN_PAGE, params[size_param] // 2)
         self.sleep(5 * 2**failures)
         return failures + 1
 
     def count(self, what: str) -> int | None:
-        """Zendesk's count of tickets or users (approximate on large accounts); None when it has none."""
+        """Return Zendesk's count of tickets or users, or None when it has none.
+
+        The count is approximate on large accounts."""
         try:
             return int(self.get(f"{what}/count.json")["count"]["value"])
         except (ZendeskError, KeyError, TypeError, ValueError):

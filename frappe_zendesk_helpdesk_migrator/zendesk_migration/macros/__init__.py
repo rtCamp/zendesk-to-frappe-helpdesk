@@ -10,7 +10,6 @@ from .migrate import MacrosMigration
 @init_site_context
 def macros(ctx):
     """Commands for macros migration."""
-    pass
 
 
 @macros.command("run")

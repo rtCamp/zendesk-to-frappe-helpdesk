@@ -1,10 +1,10 @@
 """Client profiles: what differs between one Zendesk account and the next, kept out of the code.
 
 A profile is a YAML file laid over `profiles/default.yaml` and checked against
-`profiles/profile.schema.json`. The migration reads the active profile, which is, in order:
-the `--profile` option, `profile` under `[migration]` in config.toml, or the defaults alone.
-A profile is named by a file in `profiles/` (`default`) or given as a path to a YAML file; a client's
-profile comes from `discover` and `init` and lives in the site or bench folder.
+`profiles/profile.schema.json`. The migration reads the active profile. That is the `--profile` option,
+else `profile` under `[migration]` in config.toml, else the defaults alone.
+A profile is named by a file in `profiles/` (such as `default`) or given as a path to a YAML file. A
+client's profile comes from `discover` and `init`, and lives in the site or bench folder.
 """
 
 import copy
@@ -21,8 +21,9 @@ PROFILES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 SCHEMA_PATH = os.path.join(PROFILES_DIR, "profile.schema.json")
 DEFAULT = "default"
 
-# Zendesk's standard statuses, in its own order ("less than" and "greater than" compare it), each with the
-# Helpdesk status category it belongs to. Which Helpdesk status each becomes is data: default.yaml's values.
+# Zendesk's standard statuses in Zendesk's own order, which its "less than" and "greater than" conditions
+# compare by. Each maps to the Helpdesk status category it belongs to. The Helpdesk status each one becomes
+# is set under `values.status` in default.yaml.
 ZENDESK_STATUS_CATEGORY = {
     "new": "Open",
     "open": "Open",
@@ -39,7 +40,7 @@ class ProfileError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# Schema check: the subset of JSON Schema that profile.schema.json uses
+# Schema check for the subset of JSON Schema that profile.schema.json uses
 # ---------------------------------------------------------------------------
 
 _TYPES = {
@@ -53,14 +54,16 @@ _TYPES = {
 
 
 def _is_type(value, name) -> bool:
-    if name in ("integer",) and isinstance(value, bool):
+    # bool is a subclass of int in Python, but JSON Schema does not count true or false as an integer.
+    if name == "integer" and isinstance(value, bool):
         return False
     return isinstance(value, _TYPES[name])
 
 
 def schema_errors(value, schema: dict, path: str = "") -> list[str]:
-    """Problems with *value* against *schema* (type, enum, pattern, minimum, properties,
-    additionalProperties, propertyNames, items), as "path: problem" lines."""
+    """Return the problems with *value* against *schema*, as "path: problem" lines.
+
+    Checks type, enum, pattern, minimum, properties, additionalProperties, propertyNames and items."""
     where = path or "(top)"
     types = schema.get("type")
     if types is not None:
@@ -82,7 +85,8 @@ def schema_errors(value, schema: dict, path: str = "") -> list[str]:
             item_path = f"{path}.{key}" if path else str(key)
             if names:
                 errors += [
-                    e.replace(item_path + ":", item_path + " (key):", 1) for e in schema_errors(key, names, item_path)
+                    error.replace(item_path + ":", item_path + " (key):", 1)
+                    for error in schema_errors(key, names, item_path)
                 ]
             if key in properties:
                 errors += schema_errors(item, properties[key], item_path)
@@ -91,8 +95,8 @@ def schema_errors(value, schema: dict, path: str = "") -> list[str]:
             elif isinstance(extra, dict):
                 errors += schema_errors(item, extra, item_path)
     if isinstance(value, list) and "items" in schema:
-        for i, item in enumerate(value):
-            errors += schema_errors(item, schema["items"], f"{path}[{i}]")
+        for index, item in enumerate(value):
+            errors += schema_errors(item, schema["items"], f"{path}[{index}]")
     return errors
 
 
@@ -102,16 +106,16 @@ def schema_errors(value, schema: dict, path: str = "") -> list[str]:
 
 
 def _string_keys(value):
-    """Mapping keys as strings, as in JSON: YAML reads an unquoted id key as a number."""
+    """Convert mapping keys to strings, as in JSON. YAML reads an unquoted numeric id key as a number."""
     if isinstance(value, dict):
-        return {str(k): _string_keys(v) for k, v in value.items()}
+        return {str(key): _string_keys(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_string_keys(v) for v in value]
+        return [_string_keys(item) for item in value]
     return value
 
 
 def merge(base: dict, override: dict) -> dict:
-    """*override* laid over *base*: mappings merge key by key, anything else replaces."""
+    """Lay *override* over *base*. Mappings merge key by key, and any other value replaces."""
     out = copy.deepcopy(base)
     for key, value in override.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
@@ -122,13 +126,14 @@ def merge(base: dict, override: dict) -> dict:
 
 
 def profile_path(ref: str) -> str:
-    """Path of a profile given by name (a file in profiles/) or by path."""
+    """Return the path of a profile given by name (a file in profiles/) or by path."""
     if os.sep in ref or "/" in ref or ref.endswith((".yaml", ".yml")):
         if os.path.isabs(ref):
             return ref
-        # Relative to where bench runs (the sites folder), else to the bench, as in "sites/<site>/acme.yaml".
+        # A relative path is looked up from where bench runs (the sites folder), then from the bench folder,
+        # as in "sites/<site>/acme.yaml".
         candidates = [os.path.abspath(ref), os.path.join(_bench_path(), ref)]
-        return next((c for c in candidates if os.path.exists(c)), candidates[0])
+        return next((candidate for candidate in candidates if os.path.exists(candidate)), candidates[0])
     return os.path.join(PROFILES_DIR, f"{ref}.yaml")
 
 
@@ -140,7 +145,7 @@ def _bench_path() -> str:
 
 def read_profile_file(path: str) -> dict:
     if not os.path.exists(path):
-        available = sorted(f[:-5] for f in os.listdir(PROFILES_DIR) if f.endswith(".yaml"))
+        available = sorted(file_name[:-5] for file_name in os.listdir(PROFILES_DIR) if file_name.endswith(".yaml"))
         raise ProfileError(f"No profile at {path}. Profiles in the app: {', '.join(available)}")
     with open(path) as f:  # nosemgrep
         data = yaml.safe_load(f) or {}
@@ -150,7 +155,7 @@ def read_profile_file(path: str) -> dict:
 
 
 def checked(data: dict, where: str) -> dict:
-    """*data* with string keys, once it matches profile.schema.json."""
+    """Return *data* with string keys, or raise ProfileError when it does not match profile.schema.json."""
     data = _string_keys(data)
     with open(SCHEMA_PATH) as f:  # nosemgrep
         errors = schema_errors(data, json.load(f))
@@ -160,7 +165,7 @@ def checked(data: dict, where: str) -> dict:
 
 
 def load_profile(ref: str | None = None) -> "Profile":
-    """The profile *ref* (a name or a path) over the defaults; the configured one when *ref* is None."""
+    """Load the profile *ref*, a name or a path, laid over the defaults. None loads the configured profile."""
     ref = ref or configured_profile() or DEFAULT
     path = profile_path(ref)
     defaults = read_profile_file(profile_path(DEFAULT))
@@ -170,12 +175,12 @@ def load_profile(ref: str | None = None) -> "Profile":
 
 @functools.cache
 def defaults() -> "Profile":
-    """The defaults alone (default.yaml): Zendesk's own values and what each becomes."""
+    """Return the profile made of default.yaml alone."""
     return load_profile(DEFAULT)
 
 
 def profile_from_data(data: dict, where: str) -> "Profile":
-    """A profile made of *data* (as a profile file holds it) over the defaults; *where* names its origin."""
+    """Build a profile from *data*, shaped as a profile file, laid over the defaults. *where* names its origin."""
     data = merge(read_profile_file(profile_path(DEFAULT)), checked(data, where))
     return Profile(name=str(data.get("name") or where), path=where, data=data)
 
@@ -186,7 +191,7 @@ def configured_profile() -> str | None:
     try:
         return (read_config().get("migration") or {}).get("profile")
     except Exception:
-        return None  # no site context or no config.toml: the defaults
+        return None  # Without a site context or a config.toml, the defaults apply.
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +202,7 @@ _active: "Profile | None" = None
 
 
 def use_profile(ref: "str | Profile | None") -> "Profile":
-    """Make *ref* the profile the migration reads (None: the configured one)."""
+    """Make *ref* the profile the migration reads. None selects the configured profile."""
     global _active
     _active = ref if isinstance(ref, Profile) else load_profile(ref)
     return _active
@@ -232,17 +237,20 @@ class Profile:
 
     @cached_property
     def status_map(self) -> dict[str, tuple[str, str]]:
-        """Ticket status value -> (HD Ticket Status, category). Zendesk's statuses and custom status ids take
-        the category of their Zendesk status; values.status may name another HD Ticket Status. Any other
-        value in values.status (an export's own vocabulary) takes the category of the status it names:
-        one the site has, or one the ticket step creates."""
+        """Map each ticket status value to its (HD Ticket Status, category) pair.
+
+        Zendesk's statuses and custom status ids take the category of their Zendesk status, and values.status
+        may name another HD Ticket Status for them. Any other value in values.status, from an export's own
+        vocabulary, takes the category of the status it names. That status is one the site has, or one the
+        ticket step creates."""
         import frappe
 
         custom = self.get("statuses", "custom", default={})
         names = self.get("values", "status", default={})
-        standard = {**{s: s for s in ZENDESK_STATUS_CATEGORY}, **custom}
+        standard = {**{status: status for status in ZENDESK_STATUS_CATEGORY}, **custom}
         out = {
-            value: (names.get(value) or names.get(std), ZENDESK_STATUS_CATEGORY[std]) for value, std in standard.items()
+            value: (names.get(value) or names.get(zendesk_status), ZENDESK_STATUS_CATEGORY[zendesk_status])
+            for value, zendesk_status in standard.items()
         }
         other = {value: name for value, name in names.items() if value not in out}
         categories = {name: category for name, category in out.values()}
@@ -259,51 +267,55 @@ class Profile:
 
     @cached_property
     def role_map(self) -> dict[str, str]:
-        """Users export role -> Customer, Agent, Agent Manager or Not migrated (user/constant.py)."""
+        """Map each role in the users export to Customer, Agent, Agent Manager or Not migrated (user/constant.py)."""
         return dict(self.get("values", "role", default={}))
 
     def role_in(self, kinds, column: str = "role") -> str:
-        """SQL condition: *column* holds a role mapped to one of *kinds*. Each role is written as hex, so any
-        text an export uses is safe in every query (no quotes, braces or percent signs to escape)."""
+        """Return an SQL condition that *column* holds a role mapped to one of *kinds*.
+
+        Each role is written as hex, so no quote, brace or percent sign in a role needs escaping in any query."""
         roles = [role for role, kind in self.role_map.items() if kind in kinds]
-        literals = ", ".join(f"convert_from(decode('{r.encode().hex()}', 'hex'), 'UTF8')" for r in roles)
+        literals = ", ".join(f"convert_from(decode('{role.encode().hex()}', 'hex'), 'UTF8')" for role in roles)
         return f"{column} IN ({literals})" if roles else "false"
 
     @cached_property
     def type_map(self) -> dict[str, str | None]:
-        """Zendesk's own ticket type (question, incident, problem, task, or an export's own) -> HD Ticket Type,
-        None for no type: the built-in map, then values.type. A mapped category field wins over it."""
+        """Map each Zendesk ticket type to an HD Ticket Type, or to None for no type, from values.type.
+
+        The types are question, incident, problem, task, or an export's own. A mapped category field takes
+        precedence over this map."""
         return dict(self.get("values", "type", default={}))
 
     @cached_property
     def priority_map(self) -> dict[str, str]:
-        """Zendesk priority -> HD Ticket Priority."""
+        """Map each Zendesk priority to an HD Ticket Priority."""
         return dict(self.get("values", "priority", default={}))
 
     def ticket_type(self, value):
-        """The HD Ticket Type for a category field value: values.ticket_type, else its title."""
+        """Return the HD Ticket Type for a category field value: from values.ticket_type, else its title."""
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import ticket_type_title
 
         return self.get("values", "ticket_type", default={}).get(value) or ticket_type_title(value)
 
     def status_range(self, operator: str, value) -> list[str]:
-        """The HD statuses a Zendesk status comparison matches ("less_than", "greater_than", or with
-        "_equal"), in Zendesk's order. Helpdesk's own status order differs from site to site, so a
-        comparison is written as this list, never as a "<" on the status."""
+        """Return the Helpdesk statuses a Zendesk status comparison matches, in Zendesk's order.
+
+        *operator* is "less_than" or "greater_than", optionally with "_equal". Helpdesk's own status order
+        differs from site to site, so a comparison becomes this list, never a "<" on the status."""
         value = str(value or "").lower()
         standard = self.get("statuses", "custom", default={}).get(value, value)
         if standard == "on-hold":
             standard = "hold"
         if standard not in ZENDESK_STATUS_ORDER:
             return []
-        i = ZENDESK_STATUS_ORDER.index(standard)
+        position = ZENDESK_STATUS_ORDER.index(standard)
         chosen = {
-            "less_than": ZENDESK_STATUS_ORDER[:i],
-            "less_than_equal": ZENDESK_STATUS_ORDER[: i + 1],
-            "greater_than": ZENDESK_STATUS_ORDER[i + 1 :],
-            "greater_than_equal": ZENDESK_STATUS_ORDER[i:],
+            "less_than": ZENDESK_STATUS_ORDER[:position],
+            "less_than_equal": ZENDESK_STATUS_ORDER[: position + 1],
+            "greater_than": ZENDESK_STATUS_ORDER[position + 1 :],
+            "greater_than_equal": ZENDESK_STATUS_ORDER[position:],
         }.get(operator, [])
-        return list(dict.fromkeys(self.status_map[s][0] for s in chosen))
+        return list(dict.fromkeys(self.status_map[status][0] for status in chosen))
 
     # Ticket fields -----------------------------------------------------------
 
@@ -314,12 +326,13 @@ class Profile:
 
     @cached_property
     def ticket_field_targets(self) -> dict[str, str]:
-        """Ticket custom field id -> the HD Ticket field its values are written to."""
-        return {str(k): v for k, v in self.get("ticket_fields", "fields", default={}).items()}
+        """Map each ticket custom field id to the HD Ticket field its values are written to."""
+        return {str(field_id): target for field_id, target in self.get("ticket_fields", "fields", default={}).items()}
 
     def ticket_field_target(self, field_id) -> str | None:
-        """ "ticket_type" for the category field, else the HD Ticket field the field is written to, else None
-        (not migrated)."""
+        """Return the HD Ticket field a ticket field is written to, or None when it is not migrated.
+
+        The category field is written to "ticket_type"."""
         field_id = str(field_id)
         return "ticket_type" if field_id == self.category_field else self.ticket_field_targets.get(field_id)
 
@@ -334,7 +347,7 @@ class Profile:
         return list(self.get("rules", "skip_conditions", default=[]))
 
     def skips_condition(self, field_name: str) -> bool:
-        return any(field_name == f or field_name.startswith(f) for f in self.skip_conditions)
+        return any(field_name == skipped or field_name.startswith(skipped) for skipped in self.skip_conditions)
 
     @cached_property
     def requester_fields(self) -> dict[str, str]:
@@ -371,10 +384,14 @@ class Profile:
         return self.get("tickets", "on_collision", default="stop")
 
     def assignment_rule(self, team: str) -> dict:
-        """The assignment rule shape for *team*, with {team} filled in."""
+        """Return the assignment rule settings for *team*, with {team} filled in.
+
+        The rule's name takes only as much of the team's name as fits a 140-character document name."""
         rule = dict(self.get("teams", "assignment_rule", default={}))
-        for key in ("name", "condition", "condition_json"):
+        for key in ("condition", "condition_json"):
             rule[key] = rule[key].replace("{team}", team)
+        room = 140 - len(rule["name"].replace("{team}", ""))
+        rule["name"] = rule["name"].replace("{team}", team[: max(room, 1)])
         return rule
 
     # AI triage ---------------------------------------------------------------
@@ -391,7 +408,10 @@ class Profile:
 
     @cached_property
     def attachment_file_names(self) -> dict[int, str]:
-        return {int(k): v for k, v in self.get("attachments", "file_names", default={}).items()}
+        return {
+            int(attachment_id): file_name
+            for attachment_id, file_name in self.get("attachments", "file_names", default={}).items()
+        }
 
     def attachment_url(self, attachment_id, file_name: str) -> str:
         return self.get("attachments", "file_url").replace("{id}", str(attachment_id)).replace("{file_name}", file_name)
@@ -402,8 +422,8 @@ class Profile:
         return tuple(f"https://{host}/attachments/" for host in self.get("zendesk", "hosts", default=[]))
 
     def attachment_download_url(self, url: str) -> str | None:
-        """*url* on the account's first host when it is an attachment of the account, else None."""
-        prefix = next((p for p in self.attachment_url_prefixes if url.startswith(p)), None)
+        """Return *url* on the account's first host when it is an attachment of the account, else None."""
+        prefix = next((known for known in self.attachment_url_prefixes if url.startswith(known)), None)
         return self.attachment_url_prefixes[0] + url[len(prefix) :] if prefix else None
 
     def summary(self) -> str:

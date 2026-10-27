@@ -5,7 +5,7 @@
     autocomplete="off"
     :placeholder="field[2] === 'password' && S.settings[`${field[0]}_set`] ? 'Saved' : ''"
     :model-value="S.settings[field[0]] ?? ''"
-    @update:model-value="(v) => (S.settings[field[0]] = v)"
+    @update:model-value="(value) => (S.settings[field[0]] = value)"
   />
 </template>
 
@@ -13,6 +13,7 @@
 import { TextInput } from "frappe-ui";
 import { S } from "../connector";
 
-// field: [Settings field, label, input type]. A password field starts empty; leaving it empty keeps the saved one.
+// *field* is [Settings field, label, input type]. A password field starts empty, and leaving it empty keeps the
+// saved password.
 defineProps({ field: Array });
 </script>

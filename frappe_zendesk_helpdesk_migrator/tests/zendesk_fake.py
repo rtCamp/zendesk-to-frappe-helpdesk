@@ -1,11 +1,13 @@
-"""A Zendesk API served from the dummy export, for the pull's tests: the endpoints a pull reads, paged the
-way Zendesk pages them, behind the admin email and API token, with rate limits on request.
+"""A Zendesk API served from the dummy export, for the pull's tests.
 
-- Lists: cursor pagination, `page[size]`, `links.next` and `meta.has_more`; `start_time` where Zendesk
-  takes one.
-- Tickets and users: the cursor-based incremental exports (`after_cursor`, `end_of_stream`).
-- Comments: the time-based ticket events export with `include=comment_events`, one event per comment; a
-  page reaches past `per_page` to keep records of one second together, as Zendesk's does.
+It serves the endpoints a pull reads, paged the way Zendesk pages them, behind the admin email and API
+token. Tests can make it answer with rate limits or server errors.
+
+- Lists use cursor pagination with `page[size]`, `links.next` and `meta.has_more`, and take `start_time`
+  where Zendesk does.
+- Tickets and users use the cursor-based incremental exports (`after_cursor`, `end_of_stream`).
+- Comments use the time-based ticket events export with `include=comment_events`, one event per comment.
+  As in Zendesk, a page reaches past `per_page` to keep the records of one second together.
 """
 
 import base64
@@ -18,11 +20,12 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 EMAIL, TOKEN = "admin@example.test", "test-token"
 
-# Path under /api/v2/ -> (the dummy export's table, the response's key, the field start_time filters on).
+# Path under /api/v2/ -> (dummy export table, response key, field that start_time filters on).
 LISTS = {
     "groups": ("zendesk_groups", "groups", None),
     "group_memberships": ("zendesk_group_memberships", "group_memberships", None),
     "ticket_fields": ("zendesk_ticket_fields", "ticket_fields", None),
+    "user_fields": ("zendesk_user_fields", "user_fields", None),
     "tags": ("zendesk_tags", "tags", None),
     "brands": ("zendesk_brands", "brands", None),
     "views": ("zendesk_views", "views", None),
@@ -41,8 +44,10 @@ CURSOR_EXPORTS = {
 
 
 def plain(value):
+    """A database value as the API's JSON holds it."""
     if isinstance(value, datetime.datetime):
-        return value.astimezone(datetime.UTC).isoformat().replace("+00:00", "Z")  # the export's precision
+        # isoformat keeps the export's own sub-second precision.
+        return value.astimezone(datetime.UTC).isoformat().replace("+00:00", "Z")
     if isinstance(value, datetime.date):
         return value.isoformat()
     if isinstance(value, decimal.Decimal):
@@ -51,6 +56,7 @@ def plain(value):
 
 
 def seconds(value) -> int:
+    """A timestamp as Unix seconds. An empty value is 0."""
     if value in (None, ""):
         return 0
     if isinstance(value, datetime.datetime):
@@ -63,14 +69,32 @@ class FakeZendesk:
 
     def __init__(self, source, port: int = 0, host: str = "127.0.0.1"):
         self.tables = {}
-        for table in (
-            {t for t, *_ in LISTS.values()} | {t for t, _ in CURSOR_EXPORTS.values()} | {"zendesk_ticket_comments"}
-        ):
+        list_tables = {table for table, *_ in LISTS.values()}
+        export_tables = {table for table, _ in CURSOR_EXPORTS.values()}
+        for table in (list_tables | export_tables | {"zendesk_ticket_comments"}) - {"zendesk_user_fields"}:
             rows = source.rows(f"SELECT * FROM {table} ORDER BY ctid")
-            self.tables[table] = [{k: plain(v) for k, v in row.items() if not k.startswith("_")} for row in rows]
-        self.limited = 0  # the next requests that get 429
+            self.tables[table] = [
+                {column: plain(value) for column, value in row.items() if not column.startswith("_")} for row in rows
+            ]
+        # The export has no user field definitions. They are built from the keys users hold, in the shape
+        # Zendesk lists them.
+        keys = sorted(
+            {key for user in self.tables["zendesk_incremental_users"] for key in (user.get("user_fields") or {})}
+        )
+        self.tables["zendesk_user_fields"] = [
+            {
+                "id": 900 + position,
+                "key": key,
+                "type": "text",
+                "title": key.replace("_", " ").title(),
+                "active": True,
+                "position": position,
+            }
+            for position, key in enumerate(keys)
+        ]
+        self.limited = 0  # How many of the next requests get 429.
         self.retry_after = 1
-        self.broken = 0  # the next requests that get 500
+        self.broken = 0  # How many of the next requests get 500.
         self.requests = []
         fake = self
 
@@ -88,12 +112,10 @@ class FakeZendesk:
     def stop(self):
         self.server.shutdown()
 
-    # ---------------------------------------------------------------------
-
     def handle(self, request):
         url = urlparse(request.path)
         path = url.path.removeprefix("/api/v2/")
-        query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+        query = {name: values[-1] for name, values in parse_qs(url.query).items()}
         self.requests.append(path)
         expected = "Basic " + base64.b64encode(f"{EMAIL}/token:{TOKEN}".encode()).decode()
         if request.headers.get("Authorization") != expected:
@@ -106,7 +128,7 @@ class FakeZendesk:
             return self.reply(request, 429, {"error": "TooManyRequests"}, {"Retry-After": str(self.retry_after)})
         if path in ("tickets/count.json", "users/count.json"):
             table = CURSOR_EXPORTS[f"incremental/{path.split('/')[0]}/cursor.json"][0]
-            return self.reply(request, 200, {"count": {"value": len({r["id"] for r in self.tables[table]})}})
+            return self.reply(request, 200, {"count": {"value": len({row["id"] for row in self.tables[table]})}})
         if path in LISTS:
             return self.reply(request, 200, self.list_page(path, query))
         if path in CURSOR_EXPORTS:
@@ -116,27 +138,27 @@ class FakeZendesk:
         return self.reply(request, 404, {"error": "InvalidEndpoint"})
 
     def reply(self, request, status: int, body: dict, headers: dict | None = None):
-        data = json.dumps(body).encode()
+        payload = json.dumps(body).encode()
         request.send_response(status)
         request.send_header("Content-Type", "application/json")
         for key, value in (headers or {}).items():
             request.send_header(key, value)
         request.end_headers()
-        request.wfile.write(data)
+        request.wfile.write(payload)
 
     def list_page(self, path: str, query: dict) -> dict:
         table, key, since = LISTS[path]
         rows = self.tables[table]
         if since and query.get("start_time"):
-            rows = [r for r in rows if seconds(r.get(since)) >= int(query["start_time"])]
+            rows = [row for row in rows if seconds(row.get(since)) >= int(query["start_time"])]
         size = int(query.get("page[size]", 100))
         start = int(query.get("page[after]", 0))
-        page, more = rows[start : start + size], start + size < len(rows)
+        page, has_more = rows[start : start + size], start + size < len(rows)
         params = {"page[size]": size, "page[after]": start + size}
         return {
             key: page,
-            "meta": {"has_more": more, "after_cursor": str(start + size) if more else None},
-            "links": {"next": f"{self.url}/api/v2/{path}?{urlencode(params)}" if more else None},
+            "meta": {"has_more": has_more, "after_cursor": str(start + size) if has_more else None},
+            "links": {"next": f"{self.url}/api/v2/{path}?{urlencode(params)}" if has_more else None},
         }
 
     def cursor_page(self, path: str, query: dict) -> dict:
@@ -149,24 +171,34 @@ class FakeZendesk:
         return {key: page, "after_cursor": str(end), "end_of_stream": end >= len(rows), "count": len(page)}
 
     def events_page(self, query: dict) -> dict:
-        comments = sorted(self.tables["zendesk_ticket_comments"], key=lambda c: (seconds(c["created_at"]), c["id"]))
+        comments = sorted(
+            self.tables["zendesk_ticket_comments"], key=lambda comment: (seconds(comment["created_at"]), comment["id"])
+        )
         start = int(query.get("start_time") or 0)
         size = int(query.get("per_page", 1000))
-        rest = [c for c in comments if seconds(c["created_at"]) >= start]
-        page = rest[:size]
-        if page:  # the rest of the last second too
+        remaining = [comment for comment in comments if seconds(comment["created_at"]) >= start]
+        page = remaining[:size]
+        if page:
+            # The page also takes the rest of its last second.
             last = seconds(page[-1]["created_at"])
-            page += [c for c in rest[size:] if seconds(c["created_at"]) == last]
+            page += [comment for comment in remaining[size:] if seconds(comment["created_at"]) == last]
         end = seconds(page[-1]["created_at"]) if page else start
         events = [
             {
-                "id": c["id"] + 1,
-                "ticket_id": c["ticket_id"],
-                "timestamp": seconds(c["created_at"]),
-                "created_at": c["created_at"],
+                "id": comment["id"] + 1,
+                "ticket_id": comment["ticket_id"],
+                "timestamp": seconds(comment["created_at"]),
+                "created_at": comment["created_at"],
                 "event_type": "Audit",
-                "child_events": [{**{k: v for k, v in c.items() if k != "ticket_id"}, "event_type": "Comment"}],
+                "child_events": [
+                    {**{key: value for key, value in comment.items() if key != "ticket_id"}, "event_type": "Comment"}
+                ],
             }
-            for c in page
+            for comment in page
         ]
-        return {"ticket_events": events, "end_time": end, "end_of_stream": len(page) >= len(rest), "count": len(page)}
+        return {
+            "ticket_events": events,
+            "end_time": end,
+            "end_of_stream": len(page) >= len(remaining),
+            "count": len(page),
+        }

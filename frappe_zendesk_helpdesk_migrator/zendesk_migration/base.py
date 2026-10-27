@@ -16,17 +16,19 @@ INSERT_MAX_ROWS = 1000
 
 
 def insert_ignore(doctype: str, fields: list[str], values: list[list]):
-    """INSERT IGNORE the rows in as few statements as fit, as frappe.db.bulk_insert(ignore_duplicates=True)
-    does, but rendered with the driver's own escaping: the query builder's object per value cost about a
-    quarter of a ticket load."""
+    """INSERT IGNORE the rows in as few statements as fit, as frappe.db.bulk_insert(ignore_duplicates=True) does.
+
+    The rows are rendered with the driver's own escaping. The query builder creates an object per value,
+    which costs about a quarter of the time of a ticket load.
+    """
     from pymysql.converters import escape_item
 
     if not values:
         return
-    head = "INSERT IGNORE INTO `tab{}` ({}) VALUES ".format(doctype, ", ".join(f"`{f}`" for f in fields))
+    head = "INSERT IGNORE INTO `tab{}` ({}) VALUES ".format(doctype, ", ".join(f"`{field}`" for field in fields))
     chunk, size = [], 0
     for row in values:
-        rendered = "(" + ",".join(escape_item(_sql_value(v), "utf8mb4") for v in row) + ")"
+        rendered = "(" + ",".join(escape_item(_sql_value(value), "utf8mb4") for value in row) + ")"
         if chunk and (len(chunk) >= INSERT_MAX_ROWS or size + len(rendered) > INSERT_MAX_BYTES):
             frappe.db.sql(head + ",".join(chunk))  # nosemgrep
             chunk, size = [], 0
@@ -36,8 +38,11 @@ def insert_ignore(doctype: str, fields: list[str], values: list[list]):
 
 
 def _sql_value(value):
-    """A value as frappe.db.bulk_insert's query builder renders it (same functions), so either path stores
-    the same: datetimes with microseconds, times without, mappings and lists as JSON text."""
+    """Convert a value as frappe.db.bulk_insert's query builder does, with the same functions.
+
+    Either path stores the same data. Datetimes keep their microseconds, times drop them, and mappings
+    and lists become JSON text.
+    """
     import datetime
 
     from frappe.query_builder.terms import format_time, format_timedelta
@@ -90,7 +95,7 @@ class ZendeskMigrationBase:
     @staticmethod
     def deterministic_name(kind: str, *parts) -> str:
         """Stable document name for a migrated row, so re-runs hit the same name instead of adding a copy."""
-        digest = hashlib.sha1("|".join(str(p) for p in parts).encode()).hexdigest()[:16]
+        digest = hashlib.sha1("|".join(str(part) for part in parts).encode()).hexdigest()[:16]
         return f"zd-{kind}-{digest}"
 
     def _pg_page(
@@ -106,10 +111,10 @@ class ZendeskMigrationBase:
     ) -> list:
         """Fetch one page of a Postgres query, ordered by *keys*.
 
-        Callers page as before, with *start* growing by *limit* on each call. The first page (or
-        any start this object has not reached itself) skips with OFFSET; every later page
-        continues after the last key of the page before (keyset pagination), so a page costs the
-        same at any depth and no row is skipped or repeated.
+        Callers pass a *start* that grows by *limit* on each call. The first page, or any start this
+        object has not reached itself, skips rows with OFFSET. Every later page continues after the last
+        key of the page before (keyset pagination). A page then costs the same at any depth, and no row
+        is skipped or repeated.
 
         *select* is a psycopg2 ``sql.Composable`` such as ``SELECT * FROM {table}``; *conditions*
         are extra ``sql.Composable`` WHERE terms with their values in *params*.
@@ -120,15 +125,15 @@ class ZendeskMigrationBase:
         params = list(params or [])
         after = self._keyset_after.get((query_id, start)) if start else None
         if after is not None:
-            key_cols = sql.SQL(", ").join(sql.Identifier(k) for k in keys)
+            key_columns = sql.SQL(", ").join(sql.Identifier(key) for key in keys)
             conditions.append(
-                sql.SQL("({}) > ({})").format(key_cols, sql.SQL(", ").join(sql.Placeholder() * len(keys)))
+                sql.SQL("({}) > ({})").format(key_columns, sql.SQL(", ").join(sql.Placeholder() * len(keys)))
             )
             params.extend(after)
         query = select
         if conditions:
             query += sql.SQL(" WHERE ") + sql.SQL(" AND ").join(conditions)
-        query += sql.SQL(" ORDER BY ") + sql.SQL(", ").join(sql.Identifier(k) for k in keys)
+        query += sql.SQL(" ORDER BY ") + sql.SQL(", ").join(sql.Identifier(key) for key in keys)
         if after is None and start:
             query += sql.SQL(" OFFSET %s")
             params.append(start)
@@ -141,12 +146,15 @@ class ZendeskMigrationBase:
             rows = cursor.fetchall()
         if rows and limit:
             last = rows[-1]
-            values = [last[k] for k in keys] if isinstance(last, dict) else list(last[: len(keys)])
+            values = [last[key] for key in keys] if isinstance(last, dict) else list(last[: len(keys)])
             self._keyset_after[(query_id, start + limit)] = values
         return rows
 
-    def _get_hash(self, length=10):
-        """Get hash from pool, regenerating pool if needed. Avoids expensive per-record hash generation."""
+    def _get_hash(self):
+        """Take a record name from a pool of hashes, refilling the pool when it is empty.
+
+        Generating the hashes in bulk is cheaper than one per record.
+        """
         if not hasattr(self, "_hash_pool_size"):
             return make_autoname("hash")
         if not self._hash_pool:
@@ -154,7 +162,7 @@ class ZendeskMigrationBase:
         return self._hash_pool.pop()
 
     def get_config(self) -> dict[str, Any]:
-        """Reads config.toml from site root or bench root."""
+        """Read config.toml from the site root or the bench root."""
         config = read_config()
         if config is None:
             frappe.throw(frappe._("config.toml not found in site or bench root."))
@@ -166,41 +174,42 @@ class ZendeskMigrationBase:
 
         try:
             return connect(readonly=False)
-        except Exception as e:
-            frappe.throw(frappe._("Failed to connect to the export: {0}").format(str(e)))
+        except Exception as error:
+            frappe.throw(frappe._("Failed to connect to the export: {0}").format(str(error)))
 
     def run(self):
-        """Template method: runs migration then flushes the error CSV."""
+        """Run the migration, then flush the error CSV."""
         self.migrate()
         self.error_csv.force_flush()
 
     def migrate(self):
-        """Override in subclasses to implement migration logic."""
+        """Implemented by each subclass."""
         raise NotImplementedError
 
     def bulk_insert(self, batch: list[dict[str, Any]], doctype: str | None = None):
-        """Tries a bulk insert for the batch; falls back to per-record inserts on failure."""
+        """Insert the batch in bulk. If that fails, insert the records one by one."""
         if self.dry_run:
             return
         all_fields = set()
         for record in batch:
-            all_fields.update(k for k in record.keys() if k != "doctype")
-        fields = sorted(list(all_fields))
+            all_fields.update(key for key in record.keys() if key != "doctype")
+        fields = sorted(all_fields)
         values = [[record.get(field) for field in fields] for record in batch]
         try:
             insert_ignore(doctype or self.doctype, fields, values)
         except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
-            # The database rolled the whole transaction back: inserting row by row now would commit
-            # this batch without the rows inserted before it. The caller retries the page.
+            # The database rolled the whole transaction back. Inserting row by row now would commit this
+            # batch without the rows inserted before it, so the caller retries the page instead.
             raise
-        except Exception as e:
-            self._logger.error("Bulk insert failed for batch. Error: %s. Falling back to individual inserts.", str(e))
-            # Batch failed — retry each record individually to isolate failures
+        except Exception as error:
+            self._logger.error(
+                "Bulk insert failed for batch. Error: %s. Falling back to individual inserts.", str(error)
+            )
             for record in batch:
                 self._insert_record(record, doctype=doctype or self.doctype)
 
     def _insert_record(self, record: dict, doctype: str | None = None):
-        """Insert a single record via frappe.get_doc().insert() and log any error to the error CSV."""
+        """Insert a single record with frappe.get_doc().insert() and log any error to the error CSV."""
         if self.dry_run:
             return
         record_id = record.get("name", "__newname")
@@ -208,8 +217,8 @@ class ZendeskMigrationBase:
             doc = frappe.get_doc({**record, "doctype": doctype or self.doctype})
             doc.flags.name_set = True
             doc.insert(ignore_permissions=True, ignore_if_duplicate=True)
-        except Exception as e:
-            error_msg = str(e)
+        except Exception as error:
+            error_msg = str(error)
             self._logger.error("[%s] Failed to insert record '%s': %s", doctype or self.doctype, record_id, error_msg)
             self.error_csv.add_row([record_id, error_msg, json.dumps(record, default=str)])
 
@@ -220,9 +229,8 @@ class ZendeskMigrationBase:
     def _get_table_indexes(self, doctype: str) -> list[dict]:
         """Return all non-PRIMARY indexes on *tab{doctype}* as a list of dicts.
 
-        Each dict has the keys ``key_name``, ``non_unique``, ``index_type``,
-        and ``columns`` (a list of ``(seq, column_name, sub_part)`` tuples
-        sorted by sequence position).
+        Each dict has the keys ``key_name``, ``non_unique``, ``index_type`` and ``columns``. ``columns``
+        is a list of ``(seq, column_name, sub_part)`` tuples sorted by sequence position.
         """
         table = f"tab{doctype}"
         rows = frappe.db.sql(f"SHOW INDEX FROM `{table}`", as_dict=True)  # nosemgrep
@@ -239,8 +247,8 @@ class ZendeskMigrationBase:
                     "columns": [],
                 }
             index_map[key_name]["columns"].append((row["Seq_in_index"], row["Column_name"], row.get("Sub_part")))
-        for idx in index_map.values():
-            idx["columns"].sort(key=lambda c: c[0])
+        for index in index_map.values():
+            index["columns"].sort(key=lambda column: column[0])
         return list(index_map.values())
 
     def _drop_doctype_indexes(self, doctype: str) -> list[dict]:
@@ -253,59 +261,59 @@ class ZendeskMigrationBase:
         if not indexes:
             return indexes
         table = f"tab{doctype}"
-        for idx in indexes:
-            frappe.db.sql(f"DROP INDEX `{idx['key_name']}` ON `{table}`")  # nosemgrep
-            self._logger.info("Dropped index '%s' on `%s`", idx["key_name"], table)
+        for index in indexes:
+            frappe.db.sql(f"DROP INDEX `{index['key_name']}` ON `{table}`")  # nosemgrep
+            self._logger.info("Dropped index '%s' on `%s`", index["key_name"], table)
         frappe.db.commit()  # nosemgrep
         return indexes
 
     def _restore_doctype_indexes(self, doctype: str, indexes: list[dict]) -> None:
         """Recreate indexes previously returned by :meth:`_drop_doctype_indexes`.
 
-        Raises after trying every index if any could not be recreated: a missing unique index lets
-        later writes break the table's constraints silently.
+        Raises after trying every index if any could not be recreated, because a missing unique index
+        lets later writes break the table's constraints silently.
         """
         if not indexes:
             return
         failed = []
         table = f"tab{doctype}"
-        for idx in indexes:
-            cols = ", ".join(f"`{col}`({sub_part})" if sub_part else f"`{col}`" for _, col, sub_part in idx["columns"])
-            index_type = idx["index_type"]
+        for index in indexes:
+            columns = ", ".join(
+                f"`{column}`({sub_part})" if sub_part else f"`{column}`" for _, column, sub_part in index["columns"]
+            )
+            index_type = index["index_type"]
             if index_type == "FULLTEXT":
-                ddl = f"CREATE FULLTEXT INDEX `{idx['key_name']}` ON `{table}` ({cols})"
+                ddl = f"CREATE FULLTEXT INDEX `{index['key_name']}` ON `{table}` ({columns})"
             elif index_type == "SPATIAL":
-                ddl = f"CREATE SPATIAL INDEX `{idx['key_name']}` ON `{table}` ({cols})"
+                ddl = f"CREATE SPATIAL INDEX `{index['key_name']}` ON `{table}` ({columns})"
             else:
-                unique = "UNIQUE " if not idx["non_unique"] else ""
-                ddl = f"CREATE {unique}INDEX `{idx['key_name']}` USING {index_type} ON `{table}` ({cols})"
+                unique = "UNIQUE " if not index["non_unique"] else ""
+                ddl = f"CREATE {unique}INDEX `{index['key_name']}` USING {index_type} ON `{table}` ({columns})"
             try:
                 frappe.db.sql(ddl)  # nosemgrep
-                self._logger.info("Restored index '%s' on `%s`", idx["key_name"], table)
-            except Exception as e:
-                self._logger.error("Failed to restore index '%s' on `%s`: %s", idx["key_name"], table, e)
-                failed.append(idx["key_name"])
+                self._logger.info("Restored index '%s' on `%s`", index["key_name"], table)
+            except Exception as error:
+                self._logger.error("Failed to restore index '%s' on `%s`: %s", index["key_name"], table, error)
+                failed.append(index["key_name"])
         frappe.db.commit()  # nosemgrep
         if failed:
             raise RuntimeError(f"Could not restore indexes {failed} on `{table}`; fix the data and recreate them")
 
     @contextmanager
     def managed_indexes(self, *doctypes: str):
-        """Context manager that drops indexes for *doctypes* on enter and
-        restores them on exit — whether the block completes normally or raises.
+        """Drop the indexes of *doctypes* on enter and restore them on exit, even when the block raises.
 
         Usage::
 
             with self.managed_indexes(self.doctype, "HD Agent"):
-                # heavy bulk inserts here
-                ...
+                ...  # bulk inserts
         """
         dropped: dict[str, list[dict]] = {}
         for doctype in doctypes:
             try:
                 dropped[doctype] = self._drop_doctype_indexes(doctype)
-            except Exception as e:
-                self._logger.error("Failed to drop indexes for '%s': %s", doctype, e)
+            except Exception as error:
+                self._logger.error("Failed to drop indexes for '%s': %s", doctype, error)
                 dropped[doctype] = []
         try:
             yield
@@ -313,40 +321,3 @@ class ZendeskMigrationBase:
             for doctype, indexes in dropped.items():
                 if indexes:
                     self._restore_doctype_indexes(doctype, indexes)
-
-    def add_tag(self, doctype: str, name: str, tag: str):
-        from frappe.utils import unique
-
-        tl = frappe.get_doc(doctype, name).get_tags()
-        if tag not in tl:
-            tl.append(tag)
-            if not frappe.db.exists("Tag", tag):
-                frappe.get_doc({"doctype": "Tag", "name": tag}).insert(ignore_permissions=True)
-            if not tl:
-                tags = ""
-            else:
-                tl = unique(x for x in tl if x)
-                tags = ",".join(tl)
-            try:
-                frappe.db.set_value(doctype, name, "_user_tags", tags, update_modified=False)
-                doc = frappe.get_lazy_doc(doctype, name)
-                new_tags = {tag.strip() for tag in tags.split(",") if tag}
-                existing_tags = [
-                    tag.tag
-                    for tag in frappe.get_all(
-                        "Tag Link", filters={"document_type": doc.doctype, "document_name": doc.name}, fields=["tag"]
-                    )
-                ]
-                added_tags = set(new_tags) - set(existing_tags)
-                for tag in added_tags:
-                    frappe.get_doc(
-                        {
-                            "doctype": "Tag Link",
-                            "document_type": doc.doctype,
-                            "document_name": doc.name,
-                            "title": doc.get_title()[:140] or "",
-                            "tag": tag,
-                        }
-                    ).insert(ignore_permissions=True)
-            except Exception:
-                pass

@@ -1,4 +1,4 @@
-"""The connector page's API, for System Managers: each method one action of connector/."""
+"""The connector page's API for System Managers. Each method is one action of connector/."""
 
 import functools
 import os
@@ -12,7 +12,7 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
 
 
 def has_app_permission() -> bool:
-    """Whether the app switcher shows the migration page: to System Managers, as only they can open it."""
+    """Whether the app switcher shows the migration page. Only System Managers see it, as only they can open it."""
     return "System Manager" in frappe.get_roles()
 
 
@@ -21,8 +21,10 @@ def _guard():
 
 
 def surfaced(fn):
-    """Show a refusal (a ValidationError such as ConnectorError) on the page as its message: raised as it
-    is, the page would only see that the server failed."""
+    """Show a refusal, such as a ConnectorError, on the page as its message.
+
+    Raised on its own, a ValidationError would only tell the page that the server failed.
+    """
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -47,8 +49,8 @@ def get_state() -> dict:
         "site": {
             "name": frappe.local.site,
             "apps": [
-                {"name": a, "version": getattr(frappe.get_module(a), "__version__", "")}
-                for a in frappe.get_installed_apps()
+                {"name": app, "version": getattr(frappe.get_module(app), "__version__", "")}
+                for app in frappe.get_installed_apps()
             ],
             "extended": targets.extended(),
         },
@@ -61,6 +63,7 @@ def get_state() -> dict:
         "reset": runs.view(runs.latest("Reset")),
         "pull": runs.view(runs.latest("Pull")),
         "pull_file": os.path.exists(pull.pull_path()),
+        "data_pulled": doc.source == conf.ZENDESK and pull.data_pulled(),
         "labels": conf.LABELS,
         "scheduler_off": frappe.utils.scheduler.is_scheduler_inactive(),
     }
@@ -69,7 +72,7 @@ def get_state() -> dict:
 @frappe.whitelist(methods=["POST"])
 @surfaced
 def save_settings(values: dict | str) -> dict:
-    """Save the connection, storage, API and run options; an empty secret keeps the stored one."""
+    """Save the connection, storage, API and run options. An empty secret keeps the stored one."""
     _guard()
     return conf.save(frappe.parse_json(values))
 
@@ -110,7 +113,7 @@ def save_tables(tables: dict | str) -> list[dict]:
 @frappe.whitelist(methods=["POST"])
 @surfaced
 def refresh_mapping() -> list[dict]:
-    """Suggest every mapping section again from the export; rows the user mapped are kept."""
+    """Suggest every mapping section again from the export. Rows the user mapped are kept."""
     _guard()
     return mapping.refresh()
 
@@ -127,7 +130,7 @@ def get_section(name: str) -> dict:
 @frappe.whitelist(methods=["POST"])
 @surfaced
 def save_section(name: str, values: dict | str) -> dict:
-    """Set rows of a section: source -> value ("" for none)."""
+    """Set rows of a section from *values* (source -> value, "" for none)."""
     _guard()
     return mapping.save_section(name, frappe.parse_json(values))
 
@@ -135,7 +138,7 @@ def save_section(name: str, values: dict | str) -> dict:
 @frappe.whitelist(methods=["POST"])
 @surfaced
 def lock_mapping() -> None:
-    """Lock the mapping; refused while a table is missing or a row unresolved."""
+    """Lock the mapping. This is refused while a table is missing or a row is unresolved."""
     _guard()
     mapping.lock()
 
@@ -143,7 +146,7 @@ def lock_mapping() -> None:
 @frappe.whitelist(methods=["POST"])
 @surfaced
 def unlock_mapping() -> None:
-    """Unlock the mapping; plans that have not run are dropped."""
+    """Unlock the mapping and drop the plans that have not run."""
     _guard()
     mapping.unlock()
 
@@ -192,7 +195,7 @@ def get_run(name: str) -> dict:
 @frappe.whitelist(methods=["POST"])
 @surfaced
 def start_reset(confirm: str) -> dict:
-    """Delete what the migration wrote; *confirm* is the site's name."""
+    """Delete what the migration wrote. *confirm* must be the site's name."""
     _guard()
     return reset.start(confirm)
 
@@ -225,16 +228,29 @@ def download_report(name: str) -> None:
 
 @frappe.whitelist(methods=["POST"])
 @surfaced
-def start_pull() -> dict:
-    """Pull the Zendesk account into the site, each stream from where the last pull left it."""
+def start_pull(scope: str = pull.DATA) -> dict:
+    """Pull the Zendesk account into the site.
+
+    The fields come first ("fields"). Once the mapping is locked, the data follows ("data"). Each stream starts
+    where the last pull that read it left off.
+    """
     _guard()
-    return pull.start()
+    return pull.start(scope)
+
+
+@frappe.whitelist(methods=["GET"])
+@frappe.read_only()
+@surfaced
+def get_storage() -> dict:
+    """What pulling the account's data roughly needs on this site's disk, and what the disk has."""
+    _guard()
+    return pull.storage()
 
 
 @frappe.whitelist(methods=["POST"])
 @surfaced
 def pause_run(name: str) -> dict:
-    """Pause a run: a pull after its page, a migration after its step, a reset after its batch."""
+    """Pause a run. A pull pauses after its page, a migration after its step and a reset after its batch."""
     _guard()
     jobs.pause(name)
     return runs.view(frappe.get_doc(runs.RUN, name))
@@ -261,7 +277,7 @@ def get_files() -> list[dict]:
 @frappe.whitelist(methods=["POST"])
 @surfaced
 def delete_files(names: list | str) -> list[dict]:
-    """Delete the files *names* (pulled files, or the pull file), all or none."""
+    """Delete the files *names*, which are pulled files or the pull file. Either all are deleted or none."""
     _guard()
     pull.delete_files(frappe.parse_json(names))
     return pull.files()

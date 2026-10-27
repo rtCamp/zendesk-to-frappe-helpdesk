@@ -10,9 +10,9 @@ METHOD = "frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.post_load.ru
 def run_post_load():
     """Refresh what Helpdesk caches about tickets.
 
-    Helpdesk caches each document's attachment list for an hour (get_attachments); a conversation
-    viewed before its File rows were loaded would keep showing none. Ticket search needs nothing: it
-    reads MariaDB, whose full-text indexes update on insert.
+    Helpdesk's get_attachments caches each document's attachment list for an hour, so a conversation
+    viewed before its File rows were loaded would keep showing none. Ticket search needs nothing, because
+    it reads MariaDB, whose full-text indexes update on insert.
     """
     logger = get_logger()
     try:

@@ -8,15 +8,14 @@ import frappe
 from frappe.commands import get_site, pass_context
 from rich.logging import RichHandler
 
-from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
-
-# An email a User can be named by: no spaces, one "@", a dot in the domain. A user whose email is not one is
-# left out and listed by the plan, never repaired by guess.
+# An email a User can be named by has no spaces, one "@", and a dot in the domain. A user whose email does
+# not match is left out and listed by the plan, never repaired by guess.
 EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+EMAIL_LENGTH = 140  # a User is named by its email, and Frappe's names hold 140 characters
 
 
 def valid_email(value) -> bool:
-    return isinstance(value, str) and re.fullmatch(EMAIL_PATTERN, value) is not None
+    return isinstance(value, str) and len(value) <= EMAIL_LENGTH and re.fullmatch(EMAIL_PATTERN, value) is not None
 
 
 def name_parts(name: str | None) -> tuple[str, str]:
@@ -27,20 +26,11 @@ def name_parts(name: str | None) -> tuple[str, str]:
 
 def email_ok(column: str) -> str:
     """SQL condition: *column* holds an email valid_email() accepts."""
-    return f"coalesce({column} ~ '{EMAIL_PATTERN}', false)"
+    return f"coalesce({column} ~ '{EMAIL_PATTERN}' AND length({column}) <= {EMAIL_LENGTH}, false)"
 
 
 def init_site_context(function):
-    """
-    This function is a decorator that initializes and connects to a Frappe site,
-    executes the decorated function, and then commits any changes and destroys the site instance.
-
-    Parameters:
-    function (function): The function to be decorated.
-
-    Returns:
-    wrap_function (function): The decorated function.
-    """
+    """Run the decorated click command connected to the --site site, then destroy the site context."""
 
     @pass_context
     @wraps(function)
@@ -52,8 +42,6 @@ def init_site_context(function):
 
             frappe.init(site=site)
             frappe.connect()
-            # optimize_mariadb_for_migration()
-
         except Exception:
             print("Please specify --site sitename")
 
@@ -80,9 +68,8 @@ ERROR_COUNTER = ErrorCounter()
 
 def get_logger(force=False) -> logging.Logger:
     """Get or create the Zendesk migration logger."""
-    log_level = "INFO"
     logging.basicConfig(
-        level=log_level,
+        level="INFO",
         format="%(message)s",
         datefmt="[%X]",
         handlers=[RichHandler(rich_tracebacks=False, markup=False)],
@@ -93,9 +80,52 @@ def get_logger(force=False) -> logging.Logger:
     return custom_logger
 
 
-def sanitize_group_name(name: str) -> str:
-    """Strip characters that Frappe does not support in document names (apostrophes, quotes)."""
-    return name.replace("'", "").replace('"', "")
+NAME_LENGTH = 140  # characters in a Frappe document name or Data field
+
+
+def clip(text, length: int = NAME_LENGTH) -> str:
+    """Display text cut to a Data field's length: an export's titles and samples can be longer."""
+    text = str(text)
+    return text if len(text) <= length else text[: length - 1] + "\u2026"
+
+
+def team_names(groups) -> dict[str, str]:
+    """Zendesk group id -> the name of its HD Team, from the export's (id, name) rows of groups.
+
+    A name loses the quotes Frappe refuses, keeps one line and 140 characters, and is never blank. MariaDB
+    compares names ignoring case and accents, and treats all emoji as equal. A group whose name compares
+    equal to an earlier group's gets " (2)", " (3)" and so on, so two groups never become one team. Groups
+    are numbered in id order, so every step and every run names them alike.
+    """
+    teams, taken = {}, set()
+    groups = sorted(((str(group_id), name) for group_id, name in groups), key=lambda group: (len(group[0]), group[0]))
+    cleaned = {
+        group_id: " ".join(str(name or "").replace("'", "").replace('"', "").split())[:NAME_LENGTH]
+        for group_id, name in groups
+    }
+    keys = collation_keys([*cleaned.values()])
+    for group_id, _name in groups:
+        name = cleaned[group_id] or f"Group {group_id}"
+        candidate, number = name, 1
+        while (keys.get(candidate) or collation_keys([candidate])[candidate]) in taken:
+            number += 1
+            candidate = f"{name[: NAME_LENGTH - len(f' ({number})')]} ({number})"
+        taken.add(keys.get(candidate) or collation_keys([candidate])[candidate])
+        teams[group_id] = candidate
+    return teams
+
+
+def collation_keys(names) -> dict[str, bytes]:
+    """Each name -> its weight as the site's names compare (utf8mb4_unicode_ci): equal weights, equal names."""
+    names = list(dict.fromkeys(names))
+    keys = {}
+    for offset in range(0, len(names), 1000):
+        chunk = names[offset : offset + 1000]
+        rows = frappe.db.sql(
+            "SELECT " + ", ".join(["WEIGHT_STRING(CAST(%s AS CHAR) COLLATE utf8mb4_unicode_ci)"] * len(chunk)), chunk
+        )
+        keys.update(zip(chunk, rows[0], strict=True))
+    return keys
 
 
 def ticket_type_title(value: str) -> str:
@@ -112,7 +142,7 @@ def ensure_ticket_type(title: str, dry_run: bool = False) -> str:
 
 def read_config() -> dict | None:
     """config.toml from the site, else the bench, else the app, with the Zendesk Migration Settings laid
-    over it section by section; None when there is neither."""
+    over it section by section. None when there is neither."""
     from frappe_zendesk_helpdesk_migrator.connector.settings import config
 
     paths = [
@@ -123,8 +153,8 @@ def read_config() -> dict | None:
     found = next((path for path in paths if os.path.exists(path)), None)
     toml = {}
     if found:
-        with open(found, "rb") as f:  # nosemgrep
-            toml = tomllib.load(f)
+        with open(found, "rb") as config_file:  # nosemgrep
+            toml = tomllib.load(config_file)
     saved = config()
     if not (found or saved):
         return None
@@ -132,8 +162,8 @@ def read_config() -> dict | None:
 
 
 def guard_destructive():
-    """Commands that delete migrated data run only on sites listed under clean_sites in [migration]
-    of config.toml, so they cannot run on a live site by mistake."""
+    """Stop a command that deletes migrated data unless the site is listed under clean_sites in [migration]
+    of config.toml, so it cannot run on a live site by mistake."""
     import click
 
     site = frappe.local.site

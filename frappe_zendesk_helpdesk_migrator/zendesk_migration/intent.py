@@ -9,14 +9,16 @@ from .profile import active_profile
 
 
 def intent_title(key: str) -> str:
-    """ "intent__software__sync_issue" -> "Software / Sync Issue"."""
-    parts = [p.replace("_", " ").strip() for p in key.removeprefix("intent__").split("__")]
-    return " / ".join(p.title() for p in parts if p) or key
+    """Title of an intent key: "intent__software__sync_issue" -> "Software / Sync Issue"."""
+    parts = [part.replace("_", " ").strip() for part in key.removeprefix("intent__").split("__")]
+    return " / ".join(part.title() for part in parts if part) or key
 
 
 def intent_records(keys, taken=()) -> list[dict]:
-    """Intents named by their Zendesk key. Titles are unique, so a title already used (in `taken` or
-    earlier in `keys`) carries its key."""
+    """Intent records named by their Zendesk key.
+
+    Titles must be unique. A title already in `taken`, or used earlier in `keys`, gets the key appended.
+    """
     records, seen = [], set(taken)
     for key in keys:
         title = intent_title(key)
@@ -28,12 +30,10 @@ def intent_records(keys, taken=()) -> list[dict]:
 
 
 class IntentMigration(ZendeskMigrationBase):
-    """helpdesk_extended's intents, sub-intents and sentiments; nothing without the app."""
+    """Create helpdesk_extended's intents, sub-intents and sentiments. Does nothing without the app."""
 
     def __init__(self, **kwargs):
-        self._hash_pool = []
-
-        self._hash_pool_size = 50000  # Adjust pool size as needed to balance memory and performance
+        # The records come from the profile, so no export table is read.
         kwargs.setdefault("collection_name", "test")
         super().__init__(targets.INTENT, **kwargs)
 
@@ -52,7 +52,7 @@ class IntentMigration(ZendeskMigrationBase):
         fields = ["name"] + ([title] if frappe.get_meta(doctype).has_field(title) else [])
         keys = set()
         for row in frappe.get_all(doctype, fields=fields):
-            keys.update(v for v in row.values() if v)
+            keys.update(value for value in row.values() if value)
         return keys
 
     def _insert_missing(self, doctype: str, records: list[dict]):
@@ -75,7 +75,7 @@ class IntentMigration(ZendeskMigrationBase):
         self._logger.info("Migration of %s completed.", doctype)
 
     def migrate_sub_intent(self):
-        # Named by their Zendesk key, like intents, so triage rows can link to them by key.
+        # Sub-intents are named by their Zendesk key, like intents, so triage rows can link to them by key.
         self._insert_missing(
             targets.SUB_INTENT,
             [{"name": key, targets.TITLE_FIELD: label} for key, label in active_profile().sub_intents.items()],
@@ -91,7 +91,7 @@ class IntentMigration(ZendeskMigrationBase):
         )
 
 
-SENTIMENT_MAP: dict[str, str] = {
+SENTIMENT_MAP: dict[str, tuple[str, str]] = {
     "sentiment__very_positive": ("Very Positive", "😄"),
     "sentiment__neutral": ("Neutral", "😐"),
     "sentiment__positive": ("Positive", "🙂"),

@@ -25,6 +25,7 @@ declare module 'vue' {
     StepConnect: typeof import('./src/components/StepConnect.vue')['default']
     StepMapping: typeof import('./src/components/StepMapping.vue')['default']
     StepNav: typeof import('./src/components/StepNav.vue')['default']
+    StepPull: typeof import('./src/components/StepPull.vue')['default']
     StepReview: typeof import('./src/components/StepReview.vue')['default']
     StepRun: typeof import('./src/components/StepRun.vue')['default']
     StepTables: typeof import('./src/components/StepTables.vue')['default']

@@ -1,13 +1,14 @@
-"""Attachments copied into the site's own storage.
+"""Copy ticket attachments into the site's own storage.
 
-With no attachments.file_url in the profile (the default), the ticket step writes no attachment Files: this
-step downloads each attachment of a migrated comment from Zendesk and saves it as a File document, so
-whatever storage the site uses holds it (its disk, an S3 or Azure app, Frappe Cloud's). A profile with
-attachments.file_url links to files the team placed there itself, and this step has nothing to do.
+When the profile sets no attachments.file_url, which is the default, the ticket step writes no attachment
+Files. This step then downloads each attachment of a migrated comment from Zendesk and saves it as a File
+document, so whatever storage the site uses holds it: its disk, an S3 or Azure app, or Frappe Cloud's. When
+the profile sets attachments.file_url, the Files link to copies the team placed there, and this step has
+nothing to do.
 
 A File is named by its attachment id, as the linked ones are, so a re-run downloads only what is missing.
-A download that fails is an error naming the attachment and its ticket, never a silent gap. The Zendesk
-API sign-in, when configured, is sent only to the account's own hosts.
+A failed download is logged as an error that names the attachment and its ticket. The Zendesk API
+credentials, when configured, are sent only to the account's own hosts.
 """
 
 import mimetypes
@@ -20,15 +21,15 @@ from psycopg2 import sql
 from .base import ZendeskMigrationBase
 from .profile import active_profile
 
-PAGE = 200  # comments with attachments per page
-WORKERS = 8  # downloads at a time
-TIMEOUT = 60  # seconds per download
+PAGE = 200  # Comments with attachments per page
+WORKERS = 8  # Downloads at a time
+TIMEOUT = 60  # Seconds per download
 
 
 class AttachmentMigration(ZendeskMigrationBase):
     def __init__(self, **kwargs):
         kwargs.setdefault("collection_name", "zendesk_ticket_comments")
-        # One File per attachment, on its comment; True adds a copy on the ticket (Desk's sidebar list).
+        # Each attachment gets one File on its comment. True also adds a copy on the ticket, for Desk's sidebar.
         kwargs.setdefault("ticket_file_copies", False)
         kwargs.setdefault("workers", WORKERS)
         super().__init__("File", **kwargs)
@@ -54,7 +55,7 @@ class AttachmentMigration(ZendeskMigrationBase):
         self._logger.info("Attachments: %s copied into the site's storage, %s failed.", copied, failed)
 
     def page(self, after) -> list[tuple]:
-        """The next comments that have attachments, by id: (id, ticket_id, public, attachments)."""
+        """The next comments that have attachments, by id, as (id, ticket_id, public, attachments) rows."""
         query = sql.SQL(
             """SELECT DISTINCT ON (id) id, ticket_id, public, attachments FROM {}
             WHERE (%s IS NULL OR id > %s) AND jsonb_typeof(attachments) = 'array' AND attachments <> '[]'::jsonb
@@ -89,15 +90,20 @@ class AttachmentMigration(ZendeskMigrationBase):
             for doctype in ("Communication", "HD Ticket Comment")
             for name in frappe.get_all(
                 doctype,
-                {"name": ["in", [i["docname"] for i in items if i["doctype"] == doctype] or [""]]},
+                {"name": ["in", [item["docname"] for item in items if item["doctype"] == doctype] or [""]]},
                 pluck="name",
             )
         }
-        present = set(frappe.get_all("File", {"name": ["in", [i["name"] for i in items] or [""]]}, pluck="name"))
-        return [i for i in items if (i["doctype"], i["docname"]) in migrated and i["name"] not in present]
+        present = set(frappe.get_all("File", {"name": ["in", [item["name"] for item in items] or [""]]}, pluck="name"))
+        return [
+            item for item in items if (item["doctype"], item["docname"]) in migrated and item["name"] not in present
+        ]
 
     def download(self, item: dict) -> bytes | Exception:
-        """The attachment's bytes, or the reason there are none. Runs in a worker thread: no database."""
+        """The attachment's bytes, or the reason there are none.
+
+        Runs in a worker thread, so it must not touch the database.
+        """
         import requests
 
         if not item["url"]:
@@ -107,11 +113,14 @@ class AttachmentMigration(ZendeskMigrationBase):
                 if response.status_code != 200:
                     return ValueError(f"Zendesk answered HTTP {response.status_code}")
                 return response.content
-        except requests.RequestException as e:
-            return e
+        except requests.RequestException as error:
+            return error
 
     def auth_for(self, url: str):
-        """The Zendesk API sign-in for the account's own hosts, when configured; never for another host."""
+        """The Zendesk API credentials for a URL on the account's own hosts, when configured.
+
+        Returns None for any other host.
+        """
         zendesk = self.config.get("zendesk") or {}
         if not (zendesk.get("email") and zendesk.get("token")):
             return None
@@ -121,8 +130,10 @@ class AttachmentMigration(ZendeskMigrationBase):
         return None
 
     def save(self, item: dict, content: bytes) -> int:
-        """Save one attachment as a File on its comment (and on its ticket with ticket_file_copies), through
-        Frappe, so the site's storage takes it. Returns the Files saved."""
+        """Save one attachment as a File on its comment through Frappe, so the site's storage takes it.
+
+        With ticket_file_copies, a copy is listed on its ticket too. Returns the number of Files saved.
+        """
         frappe.db.savepoint("attachment")
         try:
             file = frappe.get_doc(
@@ -136,11 +147,14 @@ class AttachmentMigration(ZendeskMigrationBase):
                 }
             ).insert(ignore_permissions=True, set_name=item["name"])
             if self.ticket_file_copies:
-                # The same stored file, listed on the ticket too: a row like the comment's, as linked Files are
-                # written (an insert would rename it, its name being taken in the folder).
+                # The copy points at the same stored file and is written as a row like the comment's, as linked
+                # Files are. An insert would rename it, because its name is already taken in the folder.
                 copy = frappe.get_doc(
                     {
-                        **{f: file.get(f) for f in ("file_name", "file_url", "file_size", "content_hash", "folder")},
+                        **{
+                            field: file.get(field)
+                            for field in ("file_name", "file_url", "file_size", "content_hash", "folder")
+                        },
                         "doctype": "File",
                         "file_type": mimetypes.guess_type(item["file_name"])[0],
                         "attached_to_doctype": "HD Ticket",
@@ -154,9 +168,9 @@ class AttachmentMigration(ZendeskMigrationBase):
                 )
                 copy.name = self.deterministic_name("file", item["key"], "HD Ticket")
                 copy.db_insert()
-        except Exception as e:
+        except Exception as error:
             frappe.db.rollback(save_point="attachment")
-            self.fail(item, e)
+            self.fail(item, error)
             return 0
         return 2 if self.ticket_file_copies else 1
 

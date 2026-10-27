@@ -1,7 +1,9 @@
-"""Pulls (connector/pull.py) from a Zendesk API served from the dummy export (tests/zendesk_fake.py), and
-the job lifecycle they share with migrations (connector/jobs.py): handovers, waits, pauses, newer
-attempts, failures and resumes. The proof that a pull is right: the migration of a pulled file writes
-exactly what the migration of the export writes (the baseline)."""
+"""Pulls (connector/pull.py) from a Zendesk API served from the dummy export (tests/zendesk_fake.py).
+
+Also covers the job lifecycle that pulls share with migrations (connector/jobs.py): handovers, waits,
+pauses, newer attempts, failures and resumes. A pull is right when the migration of the pulled file
+writes exactly what the migration of the export writes, which is the baseline.
+"""
 
 import json
 import os
@@ -9,6 +11,7 @@ from unittest.mock import patch
 
 import duckdb
 import frappe
+from frappe.tests import UnitTestCase
 
 from frappe_zendesk_helpdesk_migrator.connector import jobs, pull, runs
 from frappe_zendesk_helpdesk_migrator.connector import settings as conf
@@ -19,11 +22,14 @@ from .fingerprint import baseline_path, differences, migrate_and_fingerprint
 from .utils import DUMMY_PROFILE, StepTestCase
 from .zendesk_fake import EMAIL, TOKEN, FakeZendesk
 
-PULL_FILE = "pull-test.duckdb"  # never the site's own pull file
+PULL_FILE = "pull-test.duckdb"  # Never the site's own pull file.
+# setUp patches require_mapping out so the tests can pull data without a locked mapping. One test checks
+# the real guard.
+REQUIRE_MAPPING = pull.require_mapping
 
 
 def run_inline(method, **kwargs):
-    """frappe.enqueue for tests: a run's job runs in place."""
+    """Stand-in for frappe.enqueue that runs a pull's job in place."""
     if method == jobs.METHODS["Pull"][0]:
         pull.pull_job(kwargs["name"], kwargs["attempt"])
 
@@ -33,7 +39,7 @@ class PullTestCase(StepTestCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.fake = FakeZendesk(cls.src)
-        cls.saved = frappe.get_single(conf.SETTINGS).as_dict()
+        cls.saved_settings = frappe.get_single(conf.SETTINGS).as_dict()
         cls.runs_before = set(frappe.get_all(jobs.RUN, pluck="name"))
 
     @classmethod
@@ -49,7 +55,7 @@ class PullTestCase(StepTestCase):
             "pull_metric_events",
             "pull_email_notifications",
         ):
-            settings.set(field, cls.saved.get(field))
+            settings.set(field, cls.saved_settings.get(field))
         settings.save()
         frappe.db.commit()
         super().tearDownClass()
@@ -59,9 +65,10 @@ class PullTestCase(StepTestCase):
             patch.object(staging, "PULL_FILE", PULL_FILE),
             patch.object(frappe, "enqueue", side_effect=run_inline),
             patch.object(zendesk_api.time, "sleep", lambda seconds: None),
+            patch.object(pull, "require_mapping", lambda: None),
         ]
-        for p in self.patches:
-            p.start()
+        for active_patch in self.patches:
+            active_patch.start()
         settings = frappe.get_single(conf.SETTINGS)
         settings.update(
             {
@@ -79,8 +86,8 @@ class PullTestCase(StepTestCase):
         self.fake.limited, self.fake.retry_after, self.fake.broken = 0, 1, 0
 
     def tearDown(self):
-        for p in self.patches:
-            p.stop()
+        for active_patch in self.patches:
+            active_patch.stop()
         made = set(frappe.get_all(jobs.RUN, pluck="name")) - self.runs_before
         for name in made:
             run = frappe.get_doc(jobs.RUN, name)
@@ -104,34 +111,34 @@ class PullTestCase(StepTestCase):
 
     def staged(self, table: str) -> list:
         with duckdb.connect(staging.path_of(conf.settings().staging_file), read_only=True) as db:
-            return [r[0] for r in db.execute(f'SELECT id FROM "{table}" ORDER BY id').fetchall()]
+            return [row[0] for row in db.execute(f'SELECT id FROM "{table}" ORDER BY id').fetchall()]
 
     def exported(self, table: str) -> list:
-        return [r["id"] for r in self.src.rows(f"SELECT DISTINCT id FROM {table} ORDER BY id")]
+        return [row["id"] for row in self.src.rows(f"SELECT DISTINCT id FROM {table} ORDER BY id")]
 
 
 class TestPull(PullTestCase):
     def test_a_pull_stages_every_record_once_and_the_file_becomes_the_export(self):
-        self.fake.limited = 2  # two 429s, waited out
+        self.fake.limited = 2  # Two 429 responses, waited out.
         run = pull.start()
         done = runs.view(frappe.get_doc(jobs.RUN, run["name"]))
         self.assertEqual(done["status"], "Succeeded", done.get("error"))
-        self.assertEqual({s["status"] for s in done["steps"]}, {"Succeeded"})
+        self.assertEqual({step["status"] for step in done["steps"]}, {"Succeeded"})
         for table in ("zendesk_incremental_tickets", "zendesk_incremental_users", "zendesk_ticket_comments"):
             self.assertEqual(self.staged(table), self.exported(table), table)
-        tickets = next(s for s in done["steps"] if s["step"] == "tickets")
+        tickets = next(step for step in done["steps"] if step["step"] == "tickets")
         self.assertEqual(tickets["planned"], len(self.exported("zendesk_incremental_tickets")))
         self.assertEqual(conf.settings().staging_file, done["staging_file"])
-        # Read from disk, not stored: a file past 2 GB overflowed the field it once was.
+        # The size is read from disk rather than stored in a field, which would overflow past 2 GB.
         self.assertEqual(done["file_size"], os.path.getsize(staging.path_of(done["staging_file"])))
-        self.assertTrue(any("Sealed" in n["content"] for n in done["timeline"]))
+        self.assertTrue(any("Sealed" in note["content"] for note in done["timeline"]))
 
     def test_the_migration_of_a_pull_writes_what_the_migration_of_the_export_writes(self):
         path = baseline_path()
         if not os.path.exists(path):
             self.skipTest(f"no baseline for this target yet: {os.path.basename(path)}")
-        with open(path) as f:
-            baseline = json.load(f)
+        with open(path) as baseline_file:
+            baseline = json.load(baseline_file)
         pull.start()
         use_profile(DUMMY_PROFILE)
         errors, actual = migrate_and_fingerprint(self.src, baseline["volatile"])
@@ -141,16 +148,142 @@ class TestPull(PullTestCase):
     def test_a_second_pull_fetches_only_what_changed(self):
         pull.start()
         again = pull.start()
-        steps = {s["step"]: s for s in runs.view(frappe.get_doc(jobs.RUN, again["name"]))["steps"]}
+        steps = {step["step"]: step for step in runs.view(frappe.get_doc(jobs.RUN, again["name"]))["steps"]}
         self.assertEqual(steps["tickets"]["ok"], 0)
         self.assertEqual(steps["users"]["ok"], 0)
-        self.assertGreater(steps["groups"]["ok"], 0)  # lists are read whole every time
+        self.assertGreater(steps["groups"]["ok"], 0)  # Lists are read whole every time.
         self.assertEqual(self.staged("zendesk_groups"), self.exported("zendesk_groups"))
+
+
+class TestFieldsThenData(PullTestCase):
+    """A Zendesk account is pulled in two parts: its fields first, for the mapping, then its data."""
+
+    def test_a_fields_pull_reads_no_data_and_the_data_waits_for_the_mapping(self):
+        done = runs.view(frappe.get_doc(jobs.RUN, pull.start(pull.FIELDS)["name"]))
+        self.assertEqual(done["status"], "Succeeded", done.get("error"))
+        self.assertEqual(
+            [step["step"] for step in done["steps"]],
+            [stream.entity for stream in pull.streams.STREAMS if stream.entity in pull.streams.FIELDS] + [pull.SEAL],
+        )
+        self.assertFalse(any(path.startswith("incremental/") for path in self.fake.requests))
+        self.assertFalse(pull.data_pulled())
+        keys = {
+            key for user in self.fake.tables["zendesk_incremental_users"] for key in (user.get("user_fields") or {})
+        }
+        with duckdb.connect(staging.path_of(conf.settings().staging_file), read_only=True) as db:
+            self.assertEqual({row[0] for row in db.execute("SELECT key FROM zendesk_user_fields").fetchall()}, keys)
+        with (
+            patch.object(conf, "settings", return_value=frappe._dict(mapping_locked=0)),
+            self.assertRaisesRegex(conf.ConnectorError, "Lock the mapping"),
+        ):
+            REQUIRE_MAPPING()
+
+    def test_each_stream_continues_from_the_last_pull_that_read_it(self):
+        pull.start(pull.FIELDS)
+        pull.start(pull.DATA)
+        self.assertTrue(pull.data_pulled())
+        tickets = pull.saved_cursors()["tickets"]
+        pull.start(pull.FIELDS)  # Reads no tickets, so the data's cursors stay.
+        self.assertEqual(pull.saved_cursors()["tickets"], tickets)
+        steps = {step.step: step for step in frappe.get_doc(jobs.RUN, pull.start(pull.DATA)["name"]).steps}
+        self.assertEqual((steps["tickets"].ok, steps["users"].ok), (0, 0))
+
+    def test_the_mapping_is_decided_from_the_fields_alone(self):
+        from frappe_zendesk_helpdesk_migrator.connector import mapping
+
+        pull.start(pull.FIELDS)
+        saved = [
+            frappe.get_doc(mapping.MAPPING, name).as_dict() for name in frappe.get_all(mapping.MAPPING, pluck="name")
+        ]
+        locked = conf.settings().mapping_locked
+        tables = [
+            {field: row.get(field) for field in ("entity", "source_table", "row_count", "status")}
+            for row in conf.settings().tables
+        ]
+        frappe.db.set_single_value(conf.SETTINGS, "mapping_locked", 0)
+        frappe.db.delete(mapping.MAPPING)
+        frappe.db.delete("Zendesk Migration Mapping Row")
+        try:
+            conf.detect_tables()
+            mapping.refresh()
+            rows = {
+                section: {row.source: row for row in section_rows}
+                for section, section_rows in mapping.section_rows().items()
+            }
+            # Zendesk's own values and the account's custom statuses are offered before any ticket or user is pulled.
+            self.assertTrue({"new", "open", "pending", "hold", "solved", "closed"} <= set(rows["status"]))
+            self.assertEqual(set(rows["priority"]), {"low", "normal", "high", "urgent"})
+            self.assertTrue({"end-user", "agent", "admin"} <= set(rows["role"]))
+            # Every active field waits for a decision. User fields come from their definitions.
+            active = {
+                str(ticket_field["id"])
+                for ticket_field in self.fake.tables["zendesk_ticket_fields"]
+                if ticket_field.get("active")
+            }
+            self.assertTrue(all(row.required for source, row in rows["custom_fields"].items() if source in active))
+            self.assertTrue(rows["user_fields"] and all(row.required for row in rows["user_fields"].values()))
+        finally:
+            frappe.db.delete(mapping.MAPPING)
+            frappe.db.delete("Zendesk Migration Mapping Row")
+            for doc in saved:
+                frappe.get_doc(doc).db_insert()
+                for row in doc.get("rows") or []:
+                    frappe.get_doc(row).db_insert()
+            settings = conf.settings()
+            settings.tables = []
+            for row in tables:
+                settings.append("tables", row)
+            settings.mapping_locked = locked
+            settings.save()
+            frappe.db.commit()
+
+    def test_the_disk_a_data_pull_needs(self):
+        storage = pull.storage()
+        tickets = len(set(self.exported("zendesk_incremental_tickets")))
+        users = len(set(self.exported("zendesk_incremental_users")))
+        self.assertEqual((storage["tickets"], storage["users"]), (tickets, users))
+        self.assertEqual(
+            storage["needed"], 2 * (pull.FILE_BYTES + tickets * pull.TICKET_BYTES + users * pull.USER_BYTES)
+        )
+        self.assertGreater(storage["free"], 0)
+
+
+class TestMappingCheckedAfterTheData(UnitTestCase):
+    """After a data pull the mapping is suggested again from the data, and locked again when nothing new waits."""
+
+    def check(self, problems):
+        from frappe_zendesk_helpdesk_migrator.connector import mapping
+
+        run = frappe._dict(name="RUN-1")
+        with (
+            patch.object(conf, "settings", return_value=frappe._dict(mapping_locked=1)),
+            patch.object(mapping, "unlock") as unlock,
+            patch.object(conf, "detect_tables"),
+            patch.object(mapping, "refresh") as refresh,
+            patch.object(mapping, "blockers", return_value=problems),
+            patch.object(mapping, "lock") as lock,
+            patch.object(jobs, "note") as note,
+            patch.object(frappe.db, "commit"),
+        ):
+            pull.check_mapping(run)
+        unlock.assert_called_once()
+        refresh.assert_called_once()
+        return lock, note
+
+    def test_nothing_new_locks_it_again(self):
+        lock, note = self.check([])
+        lock.assert_called_once()
+        note.assert_not_called()
+
+    def test_new_values_leave_it_unlocked_and_say_so(self):
+        lock, note = self.check(["Status: 1 unresolved"])
+        lock.assert_not_called()
+        self.assertIn("Status: 1 unresolved", note.call_args.args[1])
 
 
 class TestRunsOutliveTheirJobs(PullTestCase):
     def test_handovers_continue_from_the_saved_cursor(self):
-        with patch.object(jobs.Lease, "due", lambda lease: True):  # hand over after every page
+        with patch.object(jobs.Lease, "due", lambda lease: True):  # Hand over after every page.
             name = pull.start()["name"]
             done = self.until_done(name)
         self.assertEqual(done["status"], "Succeeded", done.get("error"))
@@ -163,7 +296,7 @@ class TestRunsOutliveTheirJobs(PullTestCase):
         run = frappe.get_doc(jobs.RUN, name)
         self.assertEqual(run.status, "Running")
         self.assertTrue(run.resume_at and run.wait_reason)
-        jobs.watchdog()  # not yet
+        jobs.watchdog()  # The wait is not over yet.
         self.assertEqual(frappe.db.get_value(jobs.RUN, name, "attempt"), 1)
         self.assertEqual(self.until_done(name)["status"], "Succeeded")
 
@@ -175,7 +308,7 @@ class TestRunsOutliveTheirJobs(PullTestCase):
         run = frappe.get_doc(jobs.RUN, name)
         self.assertEqual(run.status, "Needs attention")
         self.assertIn("refused the sign-in", run.error)
-        jobs.watchdog()  # leaves it alone
+        jobs.watchdog()  # Leaves it alone.
         self.assertEqual(frappe.db.get_value(jobs.RUN, name, "status"), "Needs attention")
         settings.reload()
         settings.zendesk_token = TOKEN
@@ -184,14 +317,14 @@ class TestRunsOutliveTheirJobs(PullTestCase):
         self.assertEqual(frappe.db.get_value(jobs.RUN, name, "status"), "Succeeded")
 
     def test_a_failure_partway_resumes_without_losing_or_repeating_records(self):
-        real, pages = staging.Writer.write, []
+        original_write, pages = staging.Writer.write, []
 
         def fail_on_the_third_comment_page(writer, table, columns, rows):
             if table == "zendesk_ticket_comments":
                 pages.append(len(rows))
                 if len(pages) == 3:
                     raise RuntimeError("worker lost")
-            return real(writer, table, columns, rows)
+            return original_write(writer, table, columns, rows)
 
         with patch.object(staging.Writer, "write", fail_on_the_third_comment_page), self.assertRaises(RuntimeError):
             pull.start()
@@ -204,7 +337,7 @@ class TestRunsOutliveTheirJobs(PullTestCase):
         self.assertEqual(self.staged("zendesk_ticket_comments"), self.exported("zendesk_ticket_comments"))
 
     def test_a_newer_attempt_stops_the_older_one_before_it_writes(self):
-        with patch.object(frappe, "enqueue"):  # queued, not run
+        with patch.object(frappe, "enqueue"):  # Queued, not run.
             name = pull.start()["name"]
         old = jobs.Lease(name, 1)
         run = frappe.get_doc(jobs.RUN, name)
@@ -214,7 +347,7 @@ class TestRunsOutliveTheirJobs(PullTestCase):
             old.check()
 
     def test_transient_errors_wait_and_then_need_attention(self):
-        self.fake.broken = 10**6  # Zendesk keeps failing
+        self.fake.broken = 10**6  # Zendesk keeps failing.
         name = pull.start()["name"]
         for failures in range(1, jobs.MAX_FAILURES):
             run = frappe.get_doc(jobs.RUN, name)
@@ -231,7 +364,7 @@ class TestRunsOutliveTheirJobs(PullTestCase):
     def test_a_pause_asked_for_during_a_wait_is_kept(self):
         self.fake.limited, self.fake.retry_after = 1, 600
         name = pull.start()["name"]
-        frappe.db.set_value(jobs.RUN, name, "pause_requested", 1)  # the job had already stopped to wait
+        frappe.db.set_value(jobs.RUN, name, "pause_requested", 1)  # The job had already stopped to wait.
         jobs.watchdog()
         self.assertEqual(frappe.db.get_value(jobs.RUN, name, "status"), "Paused")
         jobs.resume(name)
@@ -240,13 +373,13 @@ class TestRunsOutliveTheirJobs(PullTestCase):
     def test_the_queues_time_limit_hands_over(self):
         from rq.timeouts import JobTimeoutException
 
-        real, cut = pull.pull_stream, []
+        original_pull_stream, timed_out = pull.pull_stream, []
 
         def cut_once(*args):
-            if not cut:
-                cut.append(1)
+            if not timed_out:
+                timed_out.append(1)
                 raise JobTimeoutException("limit")
-            return real(*args)
+            return original_pull_stream(*args)
 
         with patch.object(pull, "pull_stream", cut_once):
             name = pull.start()["name"]
@@ -261,7 +394,7 @@ class TestRunsOutliveTheirJobs(PullTestCase):
         settings.reload()
         settings.zendesk_token = TOKEN
         settings.save()
-        with patch.object(frappe, "enqueue"):  # queued, not run
+        with patch.object(frappe, "enqueue"):  # Queued, not run.
             pull.start()
         with self.assertRaises(frappe.ValidationError):
             jobs.resume(stuck)
@@ -273,7 +406,7 @@ class TestRunsOutliveTheirJobs(PullTestCase):
         frappe.db.commit()
         pull.pull_job(name, 1)
         self.assertEqual(frappe.db.get_value(jobs.RUN, name, "status"), "Paused")
-        jobs.watchdog()  # a paused run is the person's to resume
+        jobs.watchdog()  # Only a person resumes a paused run.
         self.assertEqual(frappe.db.get_value(jobs.RUN, name, "status"), "Paused")
         jobs.resume(name)
         self.assertEqual(frappe.db.get_value(jobs.RUN, name, "status"), "Succeeded")
@@ -281,15 +414,16 @@ class TestRunsOutliveTheirJobs(PullTestCase):
     def test_files_are_deleted_only_on_request_and_never_while_read(self):
         first = frappe.get_doc(jobs.RUN, pull.start()["name"]).staging_file
         second = frappe.get_doc(jobs.RUN, pull.start()["name"]).staging_file
-        self.assertTrue(os.path.exists(staging.path_of(first)))  # the newer pull kept it
+        self.assertTrue(os.path.exists(staging.path_of(first)))  # The newer pull kept it.
         pull.delete_files([first])
         self.assertFalse(os.path.exists(staging.path_of(first)))
         self.assertTrue(frappe.db.get_value(jobs.RUN, {"staging_file": first}, "file_deleted_by"))
         with patch.object(jobs, "busy", return_value=True):
-            for name in (second, PULL_FILE):  # the active file and the pull file, while a run may read them
+            # The active file and the pull file, while a run may read them.
+            for name in (second, PULL_FILE):
                 with self.assertRaises(conf.ConnectorError):
                     pull.delete_files([name])
-        with self.assertRaises(conf.ConnectorError):  # all or none: an unknown name deletes nothing
+        with self.assertRaises(conf.ConnectorError):  # All or none, so an unknown name deletes nothing.
             pull.delete_files([second, "export-nothing.duckdb"])
         self.assertTrue(os.path.exists(staging.path_of(second)))
         pull.delete_files([second])
@@ -299,15 +433,15 @@ class TestRunsOutliveTheirJobs(PullTestCase):
         pull.start()
         pull.delete_files([PULL_FILE])
         again = runs.view(frappe.get_doc(jobs.RUN, pull.start()["name"]))
-        tickets = next(s for s in again["steps"] if s["step"] == "tickets")
+        tickets = next(step for step in again["steps"] if step["step"] == "tickets")
         self.assertEqual(tickets["ok"], len(self.exported("zendesk_incremental_tickets")))
-        self.assertTrue(any("starts again" in n["content"] for n in again["timeline"]))
+        self.assertTrue(any("starts again" in note["content"] for note in again["timeline"]))
         self.assertEqual(self.staged("zendesk_ticket_comments"), self.exported("zendesk_ticket_comments"))
 
     def test_a_pull_file_of_another_account_needs_attention(self):
         pull.start()
         settings = frappe.get_single(conf.SETTINGS)
-        settings.zendesk_url = self.fake.url.replace("127.0.0.1", "localhost")  # the same fake, another name
+        settings.zendesk_url = self.fake.url.replace("127.0.0.1", "localhost")  # The same fake, another name.
         settings.save()
         name = pull.start()["name"]
         run = frappe.get_doc(jobs.RUN, name)
@@ -319,7 +453,7 @@ class TestRunsOutliveTheirJobs(PullTestCase):
 
         pull.start()
         conn = duck.connect(staging.path_of(conf.settings().staging_file))
-        self.assertTrue(os.path.isdir(conn.spill))  # DuckDB would not create it, and a spill would fail
+        self.assertTrue(os.path.isdir(conn.spill))  # DuckDB does not create it, so a spill would fail.
         conn.close()
         self.assertFalse(os.path.exists(os.path.dirname(conn.spill)))
 
@@ -329,9 +463,19 @@ class TestRunsOutliveTheirJobs(PullTestCase):
         rows = [{"ticket_id": 1, "email_id": "a"}, {"ticket_id": 2, "email_id": "b"}]
         with staging.Writer(path) as writer:
             writer.write("notifications", columns, rows)
-            writer.write("notifications", columns, rows[:1])  # a page written again
+            writer.write("notifications", columns, rows[:1])  # A page written again.
         target = staging.path_of("export-test-keyless.duckdb")
         try:
             self.assertEqual(staging.seal(path, target), {"notifications": 2})
         finally:
             staging.delete("export-test-keyless.duckdb")
+
+
+class TestRetry(UnitTestCase):
+    """A retried request asks for a smaller first page, whichever way the stream pages."""
+
+    def test_both_page_sizes_halve_down_to_the_minimum(self):
+        client = zendesk_api.Client("https://acme.zendesk.test", EMAIL, TOKEN, sleep=lambda seconds: None)
+        params = {"per_page": 1000, "page[size]": 150}
+        client.retry(0, "HTTP 503", params)
+        self.assertEqual(params, {"per_page": 500, "page[size]": zendesk_api.MIN_PAGE})

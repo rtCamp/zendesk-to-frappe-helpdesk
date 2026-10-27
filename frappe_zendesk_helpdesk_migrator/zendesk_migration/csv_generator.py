@@ -5,9 +5,7 @@ from frappe.utils import get_site_path
 
 
 class CSVGenerator:
-    """
-    A class to generate CSV files from array data using pandas with buffering.
-    """
+    """Write rows to a CSV file, buffering them and appending in batches."""
 
     def __init__(
         self,
@@ -18,15 +16,15 @@ class CSVGenerator:
         buffer_size: int = 500,
         delete_old_file: bool = False,
     ):
-        """
-        Initialize the CSV generator with column names and file details.
+        """Set up the CSV file and write its header row if the file does not exist yet.
 
         Args:
-            columns: List of column names
-            filename: Name of the CSV file
-            output_dir: Directory to save the file
-            encoding: File encoding (default: utf-8)
-            buffer_size: Number of rows to buffer before writing (default: 500)
+            columns: Column names
+            filename: Name of the CSV file. ".csv" is added when missing.
+            output_dir: Directory to save the file in. Defaults to the site directory.
+            encoding: File encoding
+            buffer_size: Number of rows to buffer before writing
+            delete_old_file: Delete an existing file of the same name first
         """
         self.columns = columns
         self.filename = filename
@@ -34,19 +32,10 @@ class CSVGenerator:
         self.encoding = encoding
         self.buffer_size = buffer_size
         self.buffer = []
-        self.df = None
         self.filepath = self._setup_csv_file(delete_old_file)
-        self._create_dataframe()
-
-    def _create_dataframe(self):
-        """Create pandas DataFrame from columns."""
-        try:
-            self.df = pd.DataFrame([], columns=self.columns)
-        except ValueError as e:
-            raise ValueError(f"Error creating DataFrame: {e}")
 
     def _setup_csv_file(self, delete_old_file) -> str:
-        """Setup the CSV file path and create directory if needed."""
+        """Build the CSV file path, creating the directory and the header row when needed."""
         os.makedirs(self.output_dir, exist_ok=True)
 
         if not self.filename.endswith(".csv"):
@@ -66,9 +55,7 @@ class CSVGenerator:
         return filepath
 
     def add_row(self, row: list):
-        """
-        Add a single row to the buffer.
-        """
+        """Add a single row to the buffer, writing the buffer out when it is full."""
         if len(row) != len(self.columns):
             raise ValueError(f"Row length ({len(row)}) doesn't match columns length ({len(self.columns)})")
 
@@ -77,15 +64,8 @@ class CSVGenerator:
         if len(self.buffer) >= self.buffer_size:
             self._flush_buffer()
 
-    def add_rows(self, rows: list[list]):
-        """
-        Add multiple rows to the buffer.
-        """
-        for row in rows:
-            self.add_row(row)
-
     def _flush_buffer(self):
-        """Write buffered data to CSV file and clear buffer."""
+        """Append the buffered rows to the CSV file and clear the buffer."""
         if not self.buffer:
             return
 
@@ -98,45 +78,7 @@ class CSVGenerator:
         self.buffer.clear()
 
     def force_flush(self):
-        """
-        Force flush the buffer regardless of size.
-        Useful for ensuring all data is written when done.
-        """
+        """Write out the buffered rows regardless of the buffer size."""
         if self.buffer:
             print(f"Force flushing {len(self.buffer)} remaining rows...")
             self._flush_buffer()
-
-    def get_buffer_status(self) -> dict:
-        """
-        Get current buffer status.
-        """
-        return {
-            "buffer_size": self.buffer_size,
-            "current_buffer_count": len(self.buffer),
-            "remaining_capacity": self.buffer_size - len(self.buffer),
-            "buffer_full": len(self.buffer) >= self.buffer_size,
-        }
-
-    def append_to_csv(self, data: list[list]):
-        """
-        Append data to the buffer (maintains compatibility with existing code).
-        """
-        self.add_rows(data)
-
-    def finalize(self):
-        """
-        Finalize the CSV by flushing any remaining buffered data.
-        Call this when you're done adding data.
-        """
-        self.force_flush()
-        print(f"CSV generation completed: {self.filepath}")
-
-    def delete_csv(self):
-        """
-        Delete the generated CSV file.
-        """
-        if os.path.exists(self.filepath):
-            os.remove(self.filepath)
-            print(f"Deleted CSV file: {self.filepath}")
-        else:
-            print(f"CSV file not found: {self.filepath}")

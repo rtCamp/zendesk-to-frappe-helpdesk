@@ -22,8 +22,8 @@ class TestSourceIndex(StepTestCase):
         self.assertEqual(self.run_step(SourceIndexMigration), 0)
         self.assertEqual(self.run_step(SourceIndexMigration), 0)
         existing = {
-            r["indexname"]
-            for r in self.src.rows("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()")
+            row["indexname"]
+            for row in self.src.rows("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()")
         }
         # Every entity the dummy export has gets its indexes.
         self.assertEqual(len(self.expected), sum(len(sets) for sets in SOURCE_INDEXES.values()))
@@ -43,18 +43,21 @@ class TestKeysetPaging(StepTestCase):
             if len(page) < 7:
                 break
             start += 7
-        self.assertEqual(seen, [r["id"] for r in self.src.rows("SELECT id FROM {tickets} ORDER BY id")])
+        self.assertEqual(seen, [row["id"] for row in self.src.rows("SELECT id FROM {tickets} ORDER BY id")])
 
     def test_first_page_honours_start_as_an_offset(self):
         migration = SourceIndexMigration()
         select = sql.SQL("SELECT id FROM {}").format(sql.Identifier("zendesk_incremental_tickets"))
-        ids = [r["id"] for r in self.src.rows("SELECT id FROM {tickets} ORDER BY id")]
+        ids = [row["id"] for row in self.src.rows("SELECT id FROM {tickets} ORDER BY id")]
         self.assertEqual([row[0] for row in migration._pg_page("tickets", select, 10, 5)], ids[10:15])
 
     def test_customer_pages_hold_each_latest_end_user_once(self):
-        """Duplicate user ids and emails (Airbyte appends) must not repeat or drop a customer across pages,
-        and an address a user no longer has is no one's."""
-        size = 7  # small pages: many boundaries fall between rows of one user id
+        """Duplicate user ids and emails must not repeat or drop a customer across pages.
+
+        Airbyte appends rows, so one user id can have several rows. An address a user no longer has belongs
+        to no one.
+        """
+        size = 7  # Small pages, so many boundaries fall between rows of one user id.
         migration = CustomerMigration()
         emails, start = [], 0
         while True:

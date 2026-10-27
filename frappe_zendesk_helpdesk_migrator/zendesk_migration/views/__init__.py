@@ -10,7 +10,6 @@ from .migrate import ViewsMigration
 @init_site_context
 def views(ctx):
     """Commands for views migration."""
-    pass
 
 
 @views.command("run")

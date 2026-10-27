@@ -19,9 +19,6 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.source import duck
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import STANDARD_TABLES
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import get_logger, read_config
 
-# Source tables, under the names the migrator's commands use by default.
-DEFAULT_TABLES = STANDARD_TABLES
-
 DROPDOWN_TYPES = ("tagger", "multiselect")
 PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 # A file name ends in an extension: a dot and 1 to 5 letters or digits.
@@ -41,14 +38,14 @@ def connect_source():
 class Discovery:
     def __init__(self, conn, tables: dict | None = None):
         self.conn = conn
-        self.tables = {**DEFAULT_TABLES, **(tables or {})}
+        self.tables = {**STANDARD_TABLES, **(tables or {})}
         self.present = self._present_tables()
         self.timings: dict[str, float] = {}
 
     # Helpers -----------------------------------------------------------------
 
     def _present_tables(self) -> set[str]:
-        """The entities whose table this session can read (a table, or a view source/adapter.py made)."""
+        """Return the entities whose table this session can read, as a table or a view from source/adapter.py."""
         with self.conn.cursor() as cur:
             if duck.is_duck(cur):
                 names = duck.visible_tables(cur, list(self.tables.values()))
@@ -64,7 +61,7 @@ class Discovery:
         """Run *query* with {table} names filled in from the table map."""
         from psycopg2 import sql
 
-        composed = sql.SQL(query).format(**{k: sql.Identifier(v) for k, v in self.tables.items()})
+        composed = sql.SQL(query).format(**{key: sql.Identifier(table) for key, table in self.tables.items()})
         with self.conn.cursor() as cur:
             cur.execute(composed, params)
             return cur.fetchall()
@@ -95,8 +92,8 @@ class Discovery:
             GROUP BY GROUPING SETS ((status), (custom_status_id), (via->>'channel'), ())"""
         )
         out = {"statuses": {}, "custom_status_ids": {}, "channels": {}}
-        # GROUPING() sets a bit for each column the row's set does not group by: 3 = status only,
-        # 5 = custom_status_id only, 6 = channel only, 7 = the total.
+        # GROUPING() sets a bit for each column the row's grouping set leaves out. 3 is status only,
+        # 5 is custom_status_id only, 6 is channel only, and 7 is the total.
         sections = {3: ("statuses", 1), 5: ("custom_status_ids", 2), 6: ("channels", 3)}
         for row in rows:
             grouping, count = row[0], row[4]
@@ -114,29 +111,33 @@ class Discovery:
         )
         return [
             {
-                "id": str(fid),
-                "type": ftype,
+                "id": str(field_id),
+                "type": field_type,
                 "key": key,
                 "title": title,
                 "active": bool(active),
-                "options": [o.get("value") for o in options or [] if o.get("value") is not None],
-                "labels": {o.get("value"): o.get("name") for o in options or [] if o.get("value") is not None},
+                "options": [option.get("value") for option in options or [] if option.get("value") is not None],
+                "labels": {
+                    option.get("value"): option.get("name")
+                    for option in options or []
+                    if option.get("value") is not None
+                },
                 "custom_statuses": [
                     {
-                        "id": str(s.get("id")),
-                        "category": s.get("status_category"),
-                        "label": s.get("agent_label"),
-                        "active": s.get("active", True),
+                        "id": str(status.get("id")),
+                        "category": status.get("status_category"),
+                        "label": status.get("agent_label"),
+                        "active": status.get("active", True),
                     }
-                    for s in custom_statuses or []
+                    for status in custom_statuses or []
                 ],
             }
-            for fid, ftype, key, title, active, options, custom_statuses in rows
+            for field_id, field_type, key, title, active, options, custom_statuses in rows
         ]
 
     def field_usage(self, fields: list[dict]) -> dict:
-        """Per custom field, how many tickets set it; per drop-down value, how many tickets use it."""
-        dropdowns = [f["id"] for f in fields if f["type"] in DROPDOWN_TYPES]
+        """Count, per custom field, the tickets that set it, and per drop-down value, the tickets that use it."""
+        dropdowns = [ticket_field["id"] for ticket_field in fields if ticket_field["type"] in DROPDOWN_TYPES]
         rows = self.rows(
             """SELECT f.value->>'id', CASE WHEN f.value->>'id' = ANY(%s) THEN f.value->>'value' END, count(*)
             FROM {tickets}, jsonb_array_elements(coalesce(custom_fields, '[]'::jsonb)) AS f(value)
@@ -145,8 +146,8 @@ class Discovery:
             (dropdowns,),
         )
         out: dict[str, dict] = {}
-        for fid, value, count in rows:
-            entry = out.setdefault(fid, {"tickets": 0, "values": {}})
+        for field_id, value, count in rows:
+            entry = out.setdefault(field_id, {"tickets": 0, "values": {}})
             entry["tickets"] += count
             if value is not None:
                 entry["values"][value] = count
@@ -161,10 +162,20 @@ class Discovery:
                 GROUP BY k.key"""
             )
         )
-        return {"roles": roles, "user_fields": fields}
+        definitions = (
+            {
+                key: {"title": title, "type": kind, "active": active is not False}
+                for key, title, kind, active in self.rows(
+                    "SELECT key, title, type, active FROM {user_field_definitions} WHERE key IS NOT NULL ORDER BY position, id"
+                )
+            }
+            if "user_field_definitions" in self.present
+            else {}
+        )
+        return {"roles": roles, "user_fields": fields, "user_field_definitions": definitions}
 
     def attachments(self) -> dict:
-        """Attachment totals, content types, and the attachments whose file name has no extension."""
+        """Count attachments by content type, and list those whose file name has no extension."""
         rows = self.rows(
             """SELECT a.value->>'content_type', count(*), sum(coalesce((a.value->>'size')::bigint, 0)),
                 array_agg(json_build_array(a.value->>'id', a.value->>'file_name')) FILTER (
@@ -174,15 +185,20 @@ class Discovery:
             GROUP BY 1""",
             (EXTENSION_RE,),
         )
-        content_types, broken, total, size = {}, [], 0, 0
+        content_types, missing_extension, total, size = {}, [], 0, 0
         for content_type, count, type_size, without_extension in rows:
             content_types[content_type or ""] = count
             total += count
             size += type_size or 0
             for attachment_id, file_name in without_extension or []:
-                broken.append({"id": attachment_id, "file_name": file_name, "content_type": content_type})
-        broken.sort(key=lambda a: int(a["id"]))
-        return {"total": total, "bytes": int(size), "content_types": content_types, "without_extension": broken}
+                missing_extension.append({"id": attachment_id, "file_name": file_name, "content_type": content_type})
+        missing_extension.sort(key=lambda attachment: int(attachment["id"]))
+        return {
+            "total": total,
+            "bytes": int(size),
+            "content_types": content_types,
+            "without_extension": missing_extension,
+        }
 
     def brands(self) -> list[dict]:
         if "brands" not in self.present:
@@ -193,7 +209,7 @@ class Discovery:
         )
         return [
             {
-                "id": str(bid),
+                "id": str(brand_id),
                 "name": name,
                 "subdomain": subdomain,
                 "host_mapping": host_mapping,
@@ -201,16 +217,15 @@ class Discovery:
                 "default": bool(default),
                 "deleted": bool(deleted),
             }
-            for bid, name, subdomain, host_mapping, active, default, deleted in rows
+            for brand_id, name, subdomain, host_mapping, active, default, deleted in rows
         ]
 
     def rules(self) -> dict:
-        """What triggers, automations, macros and views refer to: condition fields, requester fields,
-        placeholders, custom status ids and view columns."""
-        condition_fields, placeholders = (
-            Counter(),
-            {"triggers": Counter(), "automations": Counter(), "macros": Counter()},
-        )
+        """Count what triggers, automations, macros and views refer to.
+
+        That is condition fields, requester fields, placeholders, custom status ids and view columns."""
+        condition_fields = Counter()
+        placeholders = {"triggers": Counter(), "automations": Counter(), "macros": Counter()}
         status_ids, view_columns = Counter(), Counter()
 
         def conditions_of(value):
@@ -234,7 +249,8 @@ class Discovery:
                         status_ids[str(action.get("value"))] += 1
                     if (action.get("field") or "").startswith("requester.custom_fields."):
                         condition_fields[action["field"]] += 1
-                    placeholders[key].update(PLACEHOLDER_RE.findall(json.dumps(action.get("value"))))
+                    found = PLACEHOLDER_RE.findall(json.dumps(action.get("value")))
+                    placeholders[key].update(placeholder for placeholder in found if placeholder.strip())
         if "views" in self.present:
             for (execution,) in self.rows("SELECT execution FROM {views}"):
                 for column in (execution or {}).get("columns") or []:
@@ -289,15 +305,17 @@ def write_inventory(inventory: dict, path: str | None = None) -> str:
 def summary(inventory: dict) -> str:
     tickets, attachments = inventory["tickets"], inventory["attachments"]
     lines = [
-        "Tables: " + ", ".join(f"{k} {v}" for k, v in inventory["tables"].items() if v is not None),
-        "Missing tables: " + (", ".join(k for k, v in inventory["tables"].items() if v is None) or "none"),
+        "Tables: " + ", ".join(f"{table} {count}" for table, count in inventory["tables"].items() if count is not None),
+        "Missing tables: "
+        + (", ".join(table for table, count in inventory["tables"].items() if count is None) or "none"),
         f"Tickets: {tickets.get('total', 0)}, ids {tickets.get('id_range')}; statuses {tickets['statuses']}",
         f"Channels: {tickets['channels']}",
         f"Users: {inventory['users']['roles']}; user fields {sorted(inventory['users']['user_fields'])}",
         f"Attachments: {attachments['total']} ({attachments['bytes'] / 1e9:.2f} GB), "
         f"{len(attachments['without_extension'])} without a file extension",
-        "Brands: " + (", ".join(b["subdomain"] or b["name"] for b in inventory["brands"]) or "none in the export"),
-        "Seconds: " + ", ".join(f"{k} {v}" for k, v in inventory["seconds"].items()),
+        "Brands: "
+        + (", ".join(brand["subdomain"] or brand["name"] for brand in inventory["brands"]) or "none in the export"),
+        "Seconds: " + ", ".join(f"{section} {seconds}" for section, seconds in inventory["seconds"].items()),
     ]
     get_logger().info("Inventory:\n  " + "\n  ".join(lines))
     return "\n".join(lines)

@@ -1,6 +1,9 @@
-"""Client profiles and the target: the loader and schema, the code free of client data and of any one
-client's name, helpdesk_extended detection, and the baseline: a full migration with the dummy test
-profile writes what it wrote when the baseline was recorded."""
+"""Client profiles and the target.
+
+Covers the profile loader and schema, code free of client data and of any client's name, helpdesk_extended
+detection, and the baseline. A full migration with the dummy profile must write what it wrote when the
+baseline was recorded.
+"""
 
 import json
 import os
@@ -23,7 +26,7 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import (
 )
 
 from .fingerprint import baseline_path, differences, migrate_and_fingerprint
-from .utils import DUMMY_PROFILE, StepTestCase, count
+from .utils import DUMMY_PROFILE, StepTestCase
 
 FILE_URL = "/private/files/zendesk/{id}/{file_name}"
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,11 +44,17 @@ def write_profile(data) -> str:
 
 
 def app_files(include_tests=True):
-    """Every text file the app ships: code, profiles, README and tests, but not the fixtures generated
-    from the dummy export."""
-    yield from (os.path.join(REPO_DIR, f) for f in ("README.md", "pyproject.toml", "config.toml.sample"))
+    """Every text file the app ships: code, profiles, README and tests.
+
+    The fixtures generated from the dummy export are left out.
+    """
+    yield from (os.path.join(REPO_DIR, name) for name in ("README.md", "pyproject.toml", "config.toml.sample"))
     for folder, dirs, files in os.walk(APP_DIR):
-        dirs[:] = [d for d in dirs if d != "__pycache__" and os.path.join(folder, d) != FIXTURES_DIR]
+        dirs[:] = [
+            subfolder
+            for subfolder in dirs
+            if subfolder != "__pycache__" and os.path.join(folder, subfolder) != FIXTURES_DIR
+        ]
         if not include_tests and os.path.basename(folder) == "tests":
             continue
         for name in files:
@@ -69,10 +78,10 @@ class TestProfileLoading(UnitTestCase):
         use_profile(DUMMY)
 
     def test_only_the_defaults_ship_and_a_profile_is_laid_over_them(self):
-        self.assertEqual(sorted(f for f in os.listdir(PROFILES_DIR) if f.endswith(".yaml")), ["default.yaml"])
+        self.assertEqual(sorted(name for name in os.listdir(PROFILES_DIR) if name.endswith(".yaml")), ["default.yaml"])
         default = load_profile("default")
         self.assertEqual((default.name, DUMMY.name), ("default", "dummy"))
-        # A mapping the profile does not set comes from the defaults; one it sets is merged key by key.
+        # A mapping the profile does not set comes from the defaults. One it sets is merged key by key.
         self.assertEqual(DUMMY.get("users", "unknown_author"), "Administrator")
         self.assertEqual(DUMMY.get("teams", "assignment_rule"), default.get("teams", "assignment_rule"))
         self.assertEqual(DUMMY.get("attachments", "file_url"), FILE_URL)
@@ -136,8 +145,10 @@ class TestProfileSettings(UnitTestCase):
         self.assertEqual(default.status_map, STATUS_MAP)
         for status_id, standard in DUMMY.get("statuses", "custom").items():
             self.assertEqual(DUMMY.status_map[status_id], STATUS_MAP[standard])
-        solved = next(i for i, s in DUMMY.get("statuses", "custom").items() if s == "solved")
-        # Zendesk's order, not the site's: Helpdesk ranks its stock Closed before Solved.
+        solved = next(
+            status_id for status_id, standard in DUMMY.get("statuses", "custom").items() if standard == "solved"
+        )
+        # The range follows Zendesk's order, not the site's, because Helpdesk ranks its stock Closed before Solved.
         self.assertEqual(DUMMY.status_range("less_than", solved), ["New", "Open", "Pending", "Hold"])
         self.assertEqual(DUMMY.status_range("greater_than_equal", "solved"), ["Solved", "Closed"])
         self.assertEqual(DUMMY.status_range("less_than", "new"), [])
@@ -149,12 +160,15 @@ class TestProfileSettings(UnitTestCase):
         condition, condition_json = HDTeam.assign_condition(None, "Sales")
         self.assertEqual((rule["condition"], rule["condition_json"]), (condition, condition_json))
         self.assertEqual(rule["name"], "Sales - Support Rotation")
+        long_rule = load_profile("default").assignment_rule("T" * 140)
+        self.assertEqual((len(long_rule["name"]), long_rule["name"][-20:]), (140, "TT - Support Rotation"[-20:]))
+        self.assertIn("T" * 140, long_rule["condition"])
 
     def test_attachment_settings(self):
         default = load_profile("default")
         self.assertEqual(default.attachment_url_prefixes, ())
         hosts = DUMMY.get("zendesk", "hosts")
-        self.assertEqual(DUMMY.attachment_url_prefixes, tuple(f"https://{h}/attachments/" for h in hosts))
+        self.assertEqual(DUMMY.attachment_url_prefixes, tuple(f"https://{host}/attachments/" for host in hosts))
         self.assertEqual(DUMMY.attachment_url(42, "a.png"), "/private/files/zendesk/42/a.png")
         self.assertEqual(len(DUMMY.attachment_file_names), 171)
         self.assertEqual(default.attachment_file_names, {})
@@ -162,7 +176,7 @@ class TestProfileSettings(UnitTestCase):
     def test_ticket_field_targets(self):
         category = DUMMY.category_field
         self.assertEqual(DUMMY.ticket_field_target(category), "ticket_type")
-        self.assertIsNone(DUMMY.ticket_field_target("1"))  # not migrated
+        self.assertIsNone(DUMMY.ticket_field_target("1"))  # Field 1 is not migrated.
         self.assertIsNone(load_profile("default").ticket_field_target(category))
         mapped = profile_from_data({"name": "t", "ticket_fields": {"fields": {"20": "custom_region"}}}, "test")
         self.assertEqual(mapped.ticket_field_target(20), "custom_region")
@@ -172,8 +186,8 @@ class TestCodeHoldsNoClientData(UnitTestCase):
     """Every client value comes from the client's profile, never from the code."""
 
     def client_values(self) -> set[str]:
-        with open(DUMMY_PROFILE) as f:
-            dummy = yaml.safe_load(f)
+        with open(DUMMY_PROFILE) as profile_file:
+            dummy = yaml.safe_load(profile_file)
         values = set()
 
         def walk(node):
@@ -193,34 +207,34 @@ class TestCodeHoldsNoClientData(UnitTestCase):
         values.update(set(dummy["rules"]["skip_conditions"]) - {"current_via_id"})
         generic = {"custom", "hosts", "category", "subcategories", "custom_columns", "intents", "sub_intents"}
         generic |= {"file_names", "ticket_type", "open", "pending", "solved", "payout", "other"}
-        return {v for v in values - generic if len(v) > 3}
+        return {value for value in values - generic if len(value) > 3}
 
     def test_no_client_value_appears_in_the_code(self):
         values = self.client_values()
         self.assertGreater(len(values), 450)
-        pattern = re.compile("|".join(re.escape(v) for v in sorted(values, key=len, reverse=True)))
+        pattern = re.compile("|".join(re.escape(value) for value in sorted(values, key=len, reverse=True)))
         found = {}
         for path in app_files(include_tests=False):
-            with open(path) as f:
-                hits = set(pattern.findall(f.read()))
+            with open(path) as app_file:
+                hits = set(pattern.findall(app_file.read()))
             if hits:
                 found[os.path.relpath(path, REPO_DIR)] = sorted(hits)[:10]
         self.assertEqual(found, {})
 
     def test_no_client_is_named_anywhere(self):
-        """The migrator is general purpose: no former client's name in its code, profiles, README or tests."""
-        name = "".join(("a", "p", "e", "x"))  # spelled out, so this file does not match itself
+        """The migrator is general purpose, so no client's name appears in its code, profiles, README or tests."""
+        name = "".join(("a", "p", "e", "x"))  # Spelled out, so this file does not match itself.
         found = {}
         for path in app_files():
-            with open(path) as f:
-                lines = [i for i, line in enumerate(f, start=1) if name in line.lower()]
+            with open(path) as app_file:
+                lines = [number for number, line in enumerate(app_file, start=1) if name in line.lower()]
             if lines:
                 found[os.path.relpath(path, REPO_DIR)] = lines[:10]
         self.assertEqual(found, {})
 
 
 class TestTargets(UnitTestCase):
-    """stock Helpdesk, with or without helpdesk_extended."""
+    """Target detection: stock Helpdesk, with or without helpdesk_extended."""
 
     def tearDown(self):
         targets.reset()
@@ -240,8 +254,8 @@ class TestTargets(UnitTestCase):
         for path in app_files(include_tests=False):
             if path.endswith(("targets.py", ".md")):
                 continue
-            with open(path) as f:
-                hits = pattern.findall(f.read())
+            with open(path) as app_file:
+                hits = pattern.findall(app_file.read())
             if hits:
                 found[os.path.relpath(path, REPO_DIR)] = hits[:5]
         self.assertEqual(found, {})
@@ -293,7 +307,7 @@ class TestTicketStepReadsTheProfile(UnitTestCase):
         self.assertEqual(TicketMigration.resolve_policies(acme, "stop", "unassigned"), ("stop", "unassigned"))
 
     def test_without_a_file_url_tickets_leave_attachments_to_the_copy_step(self):
-        """No attachments.file_url: the ticket step writes no File rows; the attachments step copies them."""
+        """Without attachments.file_url the ticket step writes no File rows, and the attachments step copies them."""
         from .test_logic import ticket_migration
 
         comment = {
@@ -337,8 +351,10 @@ class TestTicketStepReadsTheProfile(UnitTestCase):
 
 
 class TestOtherStepsReadTheProfile(UnitTestCase):
-    """Settings the dummy export does not reach: no created view shows the custom column, and every
-    author is in the users export."""
+    """Settings the dummy export does not reach.
+
+    No migrated view shows the custom column, and every author is in the users export.
+    """
 
     def tearDown(self):
         use_profile(DUMMY)
@@ -368,15 +384,18 @@ class TestOtherStepsReadTheProfile(UnitTestCase):
 
 
 class TestDummyProfileBaseline(StepTestCase):
-    """Every step on the dummy export with the dummy profile, against this target's baseline
-    (fixtures/dummy_baseline_stock.json, or _extended.json with helpdesk_extended)."""
+    """Every step on the dummy export with the dummy profile, compared with this target's baseline.
+
+    The baseline is fixtures/dummy_baseline_stock.json, or fixtures/dummy_baseline_extended.json with
+    helpdesk_extended.
+    """
 
     def test_full_migration_matches_the_baseline(self):
         path = baseline_path()
         if not os.path.exists(path):
             self.skipTest(f"no baseline for this target yet: record {os.path.basename(path)} (tests/fingerprint.py)")
-        with open(path) as f:
-            baseline = json.load(f)
+        with open(path) as baseline_file:
+            baseline = json.load(baseline_file)
         use_profile(DUMMY_PROFILE)
         errors, actual = migrate_and_fingerprint(self.src, baseline["volatile"])
         self.assertEqual(errors, baseline["errors"])
@@ -385,20 +404,22 @@ class TestDummyProfileBaseline(StepTestCase):
 
 class TestProfilePath(UnitTestCase):
     def test_a_relative_path_is_found_from_the_bench_too(self):
-        """config.toml gives "sites/<site>/acme.yaml", while bench runs in the sites folder."""
+        """config.toml gives a path such as "sites/<site>/acme.yaml", while bench runs in the sites folder."""
         import frappe.utils
 
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import profile_path
 
         bench = frappe.utils.get_bench_path()
-        ref = os.path.join("sites", "apps.txt")
-        self.assertEqual(profile_path(ref), os.path.join(bench, ref))
+        relative_path = os.path.join("sites", "apps.txt")
+        self.assertEqual(profile_path(relative_path), os.path.join(bench, relative_path))
         self.assertEqual(profile_path("/abs/acme.yaml"), "/abs/acme.yaml")
 
 
 class TestDefaultProfile(StepTestCase):
-    """The same export with the defaults and a file URL alone: no client mappings or repairs, and
-    Helpdesk's own rule shape."""
+    """The same export with only the defaults and a file URL.
+
+    No client mappings or repairs apply, and team rules take Helpdesk's own shape.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -427,8 +448,8 @@ class TestDefaultProfile(StepTestCase):
     def test_no_category_types_or_intents(self):
         self.assertFalse(frappe.db.exists("HD Ticket Type", "Payout"))
         if targets.extended():
-            # No intent list in the profile: only the intents triage rows link to are created.
-            used = set(frappe.get_all(targets.TRIAGE, pluck=targets.TRIAGE_FIELDS["intent"], distinct=True)) - {
+            # The profile has no intent list, so only the intents that tickets link to are created.
+            used = set(frappe.get_all("HD Ticket", pluck=targets.TRIAGE_FIELDS["intent"], distinct=True)) - {
                 None,
                 "",
             }

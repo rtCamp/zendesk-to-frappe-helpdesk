@@ -5,11 +5,15 @@ from frappe.model.document import Document
 
 
 def _data(value) -> dict:
+    """A JSON field's value as a dict or list. An empty value gives an empty dict."""
     return json.loads(value) if isinstance(value, str) and value else (value or {})
 
 
 class ZendeskMigrationRun(Document):
-    """A migration run, from its plan to its reconciliation, or a reset (connector/runs.py, connector/reset.py)."""
+    """A migration run from its plan to its reconciliation, a pull, or a reset.
+
+    See connector/runs.py, connector/pull.py and connector/reset.py.
+    """
 
     def before_save(self):
         for field in ("plan", "profile", "reconciliation"):

@@ -1,5 +1,8 @@
-"""helpdesk_extended's rule contract (its README, sections 1 and 2), written down independently of the
-migrator's translation code: every condition and action the migration writes must follow it."""
+"""helpdesk_extended's rule contract, from sections 1 and 2 of its README.
+
+It is written independently of the migrator's translation code. Every condition and action the migration
+writes must follow it.
+"""
 
 import re
 
@@ -9,11 +12,15 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
 
 OPERATORS = {"==", "!=", "like", "not like", "in", "not in", "is", "<", ">", "<=", ">=", "between"}
 CHANGE_OPERATORS = {"changed", "not_changed", "changed_from", "changed_to", "not_changed_from", "not_changed_to"}
-HOURS = {"==", "<", ">", "<=", ">="}
-HOURS_KEYS = {"_hours_since_created", "_hours_since_update", "_hours_since_requester_update"}
-HOURS_KEYS |= {"_hours_since_assignee_update"}
+HOURS_OPERATORS = {"==", "<", ">", "<=", ">="}
+HOURS_KEYS = {
+    "_hours_since_created",
+    "_hours_since_update",
+    "_hours_since_requester_update",
+    "_hours_since_assignee_update",
+}
 
-# Virtual Ticket keys: context -> operators.
+# Virtual ticket keys, as key -> context -> allowed operators.
 VIRTUAL = {
     "_ticket_event": {"trigger": {"is"}},
     "_assignee": {"trigger": {"is", "==", "!="} | CHANGE_OPERATORS, "automation": {"is", "==", "!="}},
@@ -38,8 +45,14 @@ ASSIGNEE_SENTINELS = {
 CURRENT_USER_VALUES = {"(agent)", "(end-user)"}
 
 ACTION_SPECIALS = {"_add_tags", "_remove_tags", "_assignee", "_add_comment", "_autoreply"}
-ACTION_FORBIDDEN = {"customer", "_assign", targets.SOLVED_ON, targets.DIRECT_CLOSED_ON, targets.STATUS_CHANGED_ON}
-ACTION_FORBIDDEN |= {"hdx_created_pass_pending"}
+ACTION_FORBIDDEN = {
+    "customer",
+    "_assign",
+    targets.SOLVED_ON,
+    targets.DIRECT_CLOSED_ON,
+    targets.STATUS_CHANGED_ON,
+    "hdx_created_pass_pending",
+}
 NOTIFY_USER_VALUES = {"Requester", "Requester CC", "Requester CCs", "Assigned Agent", "Current User", "All Agents"}
 ASSIGNEE_ACTION_SENTINELS = {
     "trigger": {"(current_user)", "(requester)", "-", ""},
@@ -58,7 +71,7 @@ def condition_problems(tree, context: str) -> list[str]:
         if item in ("and", "or"):
             continue
         if _is_leaf(item):
-            problems += [f"{item}: {p}" for p in leaf_problems(item, context)]
+            problems += [f"{item}: {problem}" for problem in leaf_problems(item, context)]
         elif isinstance(item, list) and context == "trigger":
             problems += condition_problems(item, context)
         else:
@@ -67,6 +80,7 @@ def condition_problems(tree, context: str) -> list[str]:
 
 
 def leaf_problems(leaf, context: str) -> list[str]:
+    """Problems with one [category, field, operator, value] condition."""
     category, field, operator, value = leaf
     if operator not in OPERATORS | CHANGE_OPERATORS:
         return [f"operator {operator!r}"]
@@ -78,8 +92,6 @@ def leaf_problems(leaf, context: str) -> list[str]:
         return [] if context == "trigger" and value in CURRENT_USER_VALUES else [f"current user {value!r}"]
     if category == "Requester":
         return [] if frappe.get_meta("HD Customer").has_field(field) else [f"customer field {field}"]
-    if category == "AI Triage":
-        return [] if frappe.get_meta(targets.TRIAGE).has_field(field) else [f"triage field {field}"]
     if category != "Ticket":
         return [f"category {category!r}"]
 
@@ -95,11 +107,14 @@ def leaf_problems(leaf, context: str) -> list[str]:
                 return [f"assignee sentinel {value!r} in a {context}"]
         return []
     if field in HOURS_KEYS or field.startswith("_hours_since_status_"):
-        if context != "automation" or operator not in HOURS:
+        if context != "automation" or operator not in HOURS_OPERATORS:
             return [f"{field} {operator} in a {context}"]
         if field.startswith("_hours_since_status_"):
             status = field.removeprefix("_hours_since_status_")
-            known = {re.sub(r"[^A-Za-z0-9_]", "_", s) for s in frappe.get_all("HD Ticket Status", pluck="name")}
+            known = {
+                re.sub(r"[^A-Za-z0-9_]", "_", status_name)
+                for status_name in frappe.get_all("HD Ticket Status", pluck="name")
+            }
             if status not in known:
                 return [f"no status {status}"]
         return []
@@ -114,50 +129,51 @@ def leaf_problems(leaf, context: str) -> list[str]:
 
 
 def action_problems(row: dict, context: str) -> list[str]:
-    category, sub, value = row["category"], row["sub_category"], row["value"]
+    """Problems with one action row."""
+    category, sub_category, value = row["category"], row["sub_category"], row["value"]
     if category == "Notify By":
-        if sub == "user_email":
+        if sub_category == "user_email":
             ok = value in NOTIFY_USER_VALUES or (value and "@" in value)
-        elif sub == "team_email":
+        elif sub_category == "team_email":
             ok = value == "_assigned_team" or frappe.db.exists("HD Team", value)
         else:
             ok = False
-        return [] if ok else [f"notify {sub} {value!r}"]
+        return [] if ok else [f"notify {sub_category} {value!r}"]
     if category == "Requester":
-        return [] if frappe.get_meta("HD Customer").has_field(sub) else [f"customer field {sub}"]
+        return [] if frappe.get_meta("HD Customer").has_field(sub_category) else [f"customer field {sub_category}"]
     if category != "Ticket":
         return [f"category {category!r}"]
-    if sub == "_assignee":
+    if sub_category == "_assignee":
         if value in ASSIGNEE_ACTION_SENTINELS[context] or frappe.db.exists("User", value):
             return []
         return [f"assignee {value!r} in a {context}"]
-    if sub in ACTION_SPECIALS:
+    if sub_category in ACTION_SPECIALS:
         return []
-    if sub in ACTION_FORBIDDEN:
-        return [f"actions may not set {sub}"]
-    df = frappe.get_meta("HD Ticket").get_field(sub)
+    if sub_category in ACTION_FORBIDDEN:
+        return [f"actions may not set {sub_category}"]
+    df = frappe.get_meta("HD Ticket").get_field(sub_category)
     if not df:
-        return [f"no HD Ticket field {sub}"]
+        return [f"no HD Ticket field {sub_category}"]
     if df.fieldtype == "Link" and value and not frappe.db.exists(df.options, value):
-        return [f"{sub}: no {df.options} {value!r}"]
+        return [f"{sub_category}: no {df.options} {value!r}"]
     if df.fieldtype == "Check" and str(value) not in ("0", "1"):
-        return [f"Check field {sub} set to {value!r}"]
+        return [f"Check field {sub_category} set to {value!r}"]
     return []
 
 
 def rule_problems(doctype: str, context: str, names) -> dict[str, list[str]]:
     """Contract problems of the rules *names* of *doctype*, by rule name."""
-    fields = targets.ACTION_FIELDS
-    rule = targets.RULE_FIELDS
+    action_fields = targets.ACTION_FIELDS
+    rule_fields = targets.RULE_FIELDS
     problems = {}
     for name in names:
         doc = frappe.get_doc(doctype, name)
         found = []
         for key in ("meet_all", "meet_any"):
-            tree = frappe.parse_json(doc.get(rule[key]) or "[]")
+            tree = frappe.parse_json(doc.get(rule_fields[key]) or "[]")
             found += condition_problems(tree, context)
-        for action in doc.get(rule["actions"]):
-            row = {k: action.get(fields[k]) for k in ("category", "sub_category", "value")}
+        for action in doc.get(rule_fields["actions"]):
+            row = {key: action.get(action_fields[key]) for key in ("category", "sub_category", "value")}
             found += action_problems(row, context)
         if found:
             problems[name] = found

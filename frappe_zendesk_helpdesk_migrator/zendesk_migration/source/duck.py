@@ -24,7 +24,7 @@ from psycopg2 import sql
 
 CATALOG = "export"
 
-# One connection's share of the bench: a migration opens several beside the site's own work.
+# One connection's share of the machine. A migration opens several connections beside the site's own work.
 SETTINGS = {"memory_limit": "1GB", "threads": "2", "TimeZone": "UTC"}
 
 MACROS = (
@@ -33,7 +33,7 @@ MACROS = (
     "CREATE TEMP MACRO json_build_array(a, b) AS json_array(a, b)",
     "CREATE TEMP MACRO btrim(x) AS trim(x)",
     # Set-returning functions, read as `fn(...) AS alias(value)`. Where PostgreSQL raises on a value of the
-    # wrong JSON kind these return no rows; the steps' queries never pass one.
+    # wrong JSON kind, these return no rows. The steps' queries never pass such a value.
     "CREATE TEMP MACRO jsonb_array_elements(x) AS TABLE "
     "SELECT unnest(CASE WHEN json_type(x) = 'ARRAY' THEN CAST(x AS JSON[]) END) AS value",
     "CREATE TEMP MACRO jsonb_array_elements_text(x) AS TABLE SELECT json_extract_string(e, '$') AS value "
@@ -43,7 +43,7 @@ MACROS = (
 )
 
 # Applied with every string literal set aside as \x00<n>\x00 (LITERAL, HIDDEN), so no literal's text is ever
-# read as SQL.
+# read as SQL. LIT matches one such set-aside literal.
 LIT = r"\x00\d+\x00"
 REWRITES = (
     (re.compile(r"::\s*jsonb\b", re.IGNORECASE), "::JSON"),
@@ -52,8 +52,8 @@ REWRITES = (
     (re.compile(rf"convert_from\(decode\(({LIT}), {LIT}\), {LIT}\)"), r"decode(from_hex(\1))"),
     # PostgreSQL's ~ and !~ find the pattern anywhere in the value, DuckDB's match the whole value.
     (re.compile(rf"(!?~) (%s|{LIT})"), r"\1 ('(?s).*(?:' || \2 || ').*')"),
-    # A JSON path binds looser in DuckDB than in PostgreSQL (`x->>'id' = ANY(...)` would compare 'id'), so
-    # each is read as a whole.
+    # A JSON path operator binds more loosely in DuckDB than in PostgreSQL, so `x->>'id' = ANY(...)` would
+    # compare 'id'. Each path is therefore wrapped in parentheses.
     (
         re.compile(
             rf'((?<![\w."])(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)(?:\.(?:"(?:[^"]|"")+"|[A-Za-z_]\w*))*(?:\s*->>?\s*(?:{LIT}|\d+))+)'
@@ -76,8 +76,9 @@ def connect(path: str) -> "Connection":
 
 
 def qualified(cur, table: str) -> sql.Identifier:
-    """*table* by its full name, which a temporary view of that name does not shadow: the file's table,
-    else this session's temporary one."""
+    """Return *table* by its full name, which a temporary view of that name does not shadow.
+
+    The file's table is preferred, else this session's temporary table."""
     cur.execute(
         "SELECT table_catalog FROM information_schema.tables WHERE table_name = %s AND table_schema = 'main' "
         "AND table_catalog IN ('temp', %s) ORDER BY table_catalog = %s DESC",
@@ -100,7 +101,7 @@ def literal(value) -> str:
 
 
 def render(query) -> str:
-    """A psycopg2 `sql` object as text, as psycopg2 would send it, without a PostgreSQL connection."""
+    """Render a psycopg2 `sql` object as text, as psycopg2 would send it, without a PostgreSQL connection."""
     if isinstance(query, str):
         return query
     if isinstance(query, sql.Composed):
@@ -117,8 +118,10 @@ def render(query) -> str:
 
 
 def translate(query, with_params: bool) -> str:
-    """*query* as DuckDB reads it: rendered, its literals set aside, the rewrites applied to the rest, the
-    literals put back, then psycopg2's placeholders turned into DuckDB's."""
+    """Translate *query* into DuckDB's SQL.
+
+    The query is rendered and its literals are set aside. The rewrites apply to the rest, the literals are
+    put back, and psycopg2's placeholders become DuckDB's."""
     literals = []
 
     def hide(match):
@@ -129,7 +132,7 @@ def translate(query, with_params: bool) -> str:
     for pattern, replacement in REWRITES:
         text = pattern.sub(replacement, text)
     text = HIDDEN.sub(lambda match: literals[int(match.group(1))], text)
-    if not with_params:  # psycopg2 reads % only when there are parameters, and then everywhere
+    if not with_params:  # psycopg2 treats % as special only when parameters are given, then everywhere.
         return text
 
     def swap(match):
@@ -142,11 +145,12 @@ def translate(query, with_params: bool) -> str:
 
 
 def arguments(params):
+    """Return *params* as DuckDB takes them, with tuples turned into lists."""
     if params is None:
         return None
     if isinstance(params, dict):
-        return {k: list(v) if isinstance(v, tuple) else v for k, v in params.items()}
-    return [list(v) if isinstance(v, tuple) else v for v in params]
+        return {key: list(value) if isinstance(value, tuple) else value for key, value in params.items()}
+    return [list(value) if isinstance(value, tuple) else value for value in params]
 
 
 def parse_json(value):
@@ -158,23 +162,27 @@ def parse_json_list(value):
 
 
 def converters(description) -> list:
-    """Per column, how a value becomes what psycopg2 returns: JSON parsed, anything else as it is."""
+    """Return, per column, the function that turns a value into what psycopg2 returns, or None to keep it.
+
+    JSON columns are parsed, and any other column is kept as it is."""
     kinds = {"JSON": parse_json, "JSON[]": parse_json_list}
     return [kinds.get(str(column[1])) for column in description]
 
 
 class Connection:
-    """psycopg2's connection, as far as the migrator uses one: cursors, and transactions that a read-only
-    export never needs (commit and rollback do nothing)."""
+    """The part of psycopg2's connection the migrator uses: cursors and transactions.
+
+    A read-only export never needs a transaction, so commit and rollback do nothing."""
 
     def __init__(self, path: str):
         self.path = path
         self.db = duckdb.connect()
         for name, value in SETTINGS.items():
             self.db.execute(f"SET {name} = {literal(value)}")
-        # Its own spill folder: connections sharing one remove each other's spill files when they close.
+        # Each connection gets its own spill folder, because connections sharing one remove each other's spill
+        # files when they close.
         self.spill = os.path.join(f"{path}.tmp", f"{os.getpid()}-{uuid.uuid4().hex[:8]}")
-        os.makedirs(self.spill, exist_ok=True)  # DuckDB creates only the last folder of the path
+        os.makedirs(self.spill, exist_ok=True)  # DuckDB creates only the last folder of the path.
         self.db.execute(f"SET temp_directory = {literal(self.spill)}")
         self.db.execute(f"ATTACH {literal(path)} AS {CATALOG} (READ_ONLY)")
         self.db.execute(f"USE {CATALOG}")
@@ -201,7 +209,7 @@ class Connection:
         if not self.closed:
             self.db.close()
             shutil.rmtree(self.spill, ignore_errors=True)
-            with contextlib.suppress(OSError):  # the shared parent, once no connection spills there
+            with contextlib.suppress(OSError):  # The shared parent goes once no connection spills there.
                 os.rmdir(os.path.dirname(self.spill))
             self.closed = 1
 
@@ -229,7 +237,12 @@ class Cursor:
         if self.description:
             convert = converters(self.description)
             if any(convert):
-                rows = [tuple(f(v) if f else v for f, v in zip(convert, row, strict=True)) for row in rows]
+                rows = [
+                    tuple(
+                        converter(value) if converter else value for converter, value in zip(convert, row, strict=True)
+                    )
+                    for row in rows
+                ]
             if self.as_dicts:
                 names = [column[0] for column in self.description]
                 rows = [dict(zip(names, row, strict=True)) for row in rows]
@@ -267,7 +280,9 @@ class Cursor:
 
 
 def table_columns(cur, table: str) -> list[str]:
-    """The columns of *table* as this session sees it (a temporary view first), in order; [] for none."""
+    """Return the columns of *table* as this session sees it, in order, or [] when there is no such table.
+
+    A temporary view of that name takes precedence over the file's table."""
     cur.execute(
         "SELECT table_catalog, column_name FROM information_schema.columns WHERE table_name = %s "
         "AND table_schema = 'main' AND table_catalog IN ('temp', %s) "
@@ -279,7 +294,7 @@ def table_columns(cur, table: str) -> list[str]:
 
 
 def visible_tables(cur, names: list[str]) -> set[str]:
-    """Which of *names* this session can read: the file's tables and its own temporary views."""
+    """Return which of *names* this session can read, among the file's tables and its own temporary views."""
     cur.execute(
         "SELECT DISTINCT table_name FROM information_schema.tables WHERE table_schema = 'main' "
         "AND table_catalog IN ('temp', %s) AND table_name = ANY(%s)",

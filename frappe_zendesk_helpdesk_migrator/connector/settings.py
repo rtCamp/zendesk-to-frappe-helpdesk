@@ -1,5 +1,7 @@
-"""Zendesk Migration Settings: the source (a PostgreSQL export, or the Zendesk account a pull reads), its
-connection, the Zendesk API, run options and tables."""
+"""Zendesk Migration Settings hold the source, its connection, the Zendesk API, the run options and the tables.
+
+The source is a PostgreSQL export, or the Zendesk account that a pull reads.
+"""
 
 import os
 
@@ -9,13 +11,13 @@ from frappe.utils.password import get_decrypted_password
 from psycopg2 import sql
 
 from frappe_zendesk_helpdesk_migrator.zendesk_migration import targets
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.source import duck
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.source import duck, streams
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.adapter import ENTITIES, connect
 
 SETTINGS = "Zendesk Migration Settings"
 POSTGRES, ZENDESK = "PostgreSQL export", "Zendesk account"
 
-# config.toml section -> {its key: the Settings field}. The migration reads these as it reads config.toml.
+# config.toml section -> {key in that section: Settings field}. The migration reads these as it reads config.toml.
 CONFIG = {
     "postgres": {
         "host": "host",
@@ -47,6 +49,7 @@ LABELS = {
     "groups": "Groups",
     "group_memberships": "Group memberships",
     "ticket_fields": "Ticket fields",
+    "user_field_definitions": "User field definitions",
     "tags": "Tags",
     "views": "Views",
     "trigger_categories": "Trigger categories",
@@ -70,9 +73,11 @@ def settings():
 
 
 def config() -> dict:
-    """The config sections the Settings fill in (utils.read_config lays them over config.toml's). With the
-    Zendesk account as the source, the export is the pulled data ([staging]); with a PostgreSQL export,
-    nothing until a host is saved."""
+    """The config sections that the Settings fill in. utils.read_config lays them over config.toml's sections.
+
+    With the Zendesk account as the source, the export is the pulled data ([staging]). With a PostgreSQL export,
+    the result is empty until a host is saved.
+    """
     values = frappe.db.get_singles_dict(SETTINGS, cast=True)
     pulled = values.get("source") == ZENDESK
     if not (pulled or values.get("host")):
@@ -96,8 +101,11 @@ def zendesk_account() -> dict:
 
 
 def read() -> dict:
-    """The settings in effect: the connection as the migration reads it (these Settings over config.toml),
-    and the run options. Secrets never leave the server; `<secret>_set` says whether one is there."""
+    """The settings in effect: the connection as the migration reads it, and the run options.
+
+    The connection is these Settings laid over config.toml. Secrets never leave the server, and `<secret>_set`
+    says whether one is stored.
+    """
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import read_config
 
     effective = read_config() or {}
@@ -133,8 +141,10 @@ def require_unlocked():
 
 
 def test_connection() -> dict:
-    """Connect to the export as it is (no mapping) and say what it is; with the Zendesk account as the
-    source, sign in to it and count what a pull would read."""
+    """Connect to the export as it is, without the mapping, and describe it.
+
+    With the Zendesk account as the source, sign in to the account and count what a pull would read instead.
+    """
     if settings().source == ZENDESK:
         return test_zendesk()
     try:
@@ -169,7 +179,7 @@ def test_zendesk() -> dict:
 
     try:
         api = client()
-        # Read here, not with api.count(), which takes a refused sign-in for "no count".
+        # Read the count directly, because api.count() treats a refused sign-in as "no count".
         tickets = api.get("tickets/count.json")["count"]["value"]
     except (ZendeskError, KeyError, TypeError) as e:
         return {"ok": False, "error": str(e).strip()}
@@ -184,7 +194,7 @@ def source_tables() -> list[str]:
             cur.execute(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY 1"
             )
-            return [r[0] for r in cur.fetchall()]
+            return [row[0] for row in cur.fetchall()]
     finally:
         conn.close()
 
@@ -195,13 +205,15 @@ def source_tables() -> list[str]:
 
 
 def entities() -> list[str]:
-    """The kinds of Zendesk data this site takes: the rules' only with helpdesk_extended."""
-    return [e for e in ENTITIES if targets.extended() or e not in RULE_ENTITIES]
+    """The kinds of Zendesk data this site takes. The rule entities need helpdesk_extended."""
+    return [entity for entity in ENTITIES if targets.extended() or entity not in RULE_ENTITIES]
 
 
 def table_status(entity: str, table: str, present: set) -> str:
     if table and table in present:
         return "Detected" if table == ENTITIES[entity].table else "Selected"
+    if settings().source == ZENDESK and entity not in streams.FIELDS:
+        return "To be pulled"  # The data pull brings this table once the mapping is locked.
     return "Not found" if (table or ENTITIES[entity].needed) else "Not mapped"
 
 
@@ -216,16 +228,16 @@ def set_tables(chosen: dict) -> list[dict]:
         with conn.cursor() as cur:
             for entity in entities():
                 table = chosen.get(entity) or ""
-                rows = None
+                row_count = None
                 if table in present:
                     cur.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)))
-                    rows = cur.fetchone()[0]
+                    row_count = cur.fetchone()[0]
                 doc.append(
                     "tables",
                     {
                         "entity": entity,
                         "source_table": table,
-                        "row_count": rows,
+                        "row_count": row_count,
                         "status": table_status(entity, table, present),
                     },
                 )
@@ -236,12 +248,16 @@ def set_tables(chosen: dict) -> list[dict]:
 
 
 def detect_tables() -> list[dict]:
-    """Each kind of data in the table chosen for it, or else the one under the standard name, while the
-    export has that table; otherwise none."""
+    """Set each kind of data to the table chosen for it, else to the table with the standard name.
+
+    A table counts only while the export has it. A kind of data with neither table gets none.
+    """
     present = set(source_tables())
     chosen = {row.entity: row.source_table for row in settings().tables}
-    candidates = {e: (chosen.get(e), ENTITIES[e].table) for e in entities()}
-    return set_tables({e: next((t for t in tables if t in present), "") for e, tables in candidates.items()})
+    candidates = {entity: (chosen.get(entity), ENTITIES[entity].table) for entity in entities()}
+    return set_tables(
+        {entity: next((table for table in options if table in present), "") for entity, options in candidates.items()}
+    )
 
 
 def tables() -> list[dict]:
@@ -261,5 +277,5 @@ def tables() -> list[dict]:
 
 
 def mapped_tables() -> dict:
-    """entity -> the export's table ("" for none), as saved."""
+    """Entity -> the export's table ("" for none), as saved."""
     return {row.entity: row.source_table or "" for row in settings().tables}

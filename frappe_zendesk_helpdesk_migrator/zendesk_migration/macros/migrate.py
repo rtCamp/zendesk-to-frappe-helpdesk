@@ -1,5 +1,5 @@
+import json
 import re
-from collections import Counter, defaultdict
 
 import frappe
 from frappe.utils import convert_utc_to_system_timezone, get_datetime
@@ -8,7 +8,7 @@ from rich.progress import Progress
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.profile import active_profile
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import (
     ensure_ticket_type,
-    sanitize_group_name,
+    team_names,
     valid_email,
 )
 
@@ -18,7 +18,7 @@ from ..base import ZendeskMigrationBase
 MACRO = targets.MACRO_FIELDS
 MACRO_ACTION = targets.MACRO_ACTION_FIELDS
 
-# Zendesk action field → macro action field
+# Zendesk action field -> macro action field.
 ACTION_FIELD_MAP = {
     "status": "status",
     "priority": "priority",
@@ -26,23 +26,16 @@ ACTION_FIELD_MAP = {
     "group_id": "agent_group",
     "assignee_id": "_assignee",
     "type": "ticket_type",
-    # Zendesk's "add tags" is current_tags; "set tags" replaces every tag.
+    # Zendesk's "add tags" action is current_tags. Its "set tags" action replaces every tag.
     "current_tags": "_add_tags",
     "set_tags": "_set_tags",
     "remove_tags": "_remove_tags",
     "follower": "_add_follower",
 }
 
-# Zendesk value → Helpdesk value mappings, keyed by the Zendesk field as macro_action looks it up;
-# statuses and priorities come from the profile (value_map).
-
 
 class MacroActionSkipped(Exception):
     pass
-
-
-# Triage fields a macro may set (helpdesk_extended README: the confidences are read-only).
-TRIAGE_MACRO_FIELDS = {"intent", "sub_intent", "sentiment", "language", "priority", "summary"}
 
 
 def macro_name(zendesk_id) -> str:
@@ -51,15 +44,22 @@ def macro_name(zendesk_id) -> str:
 
 
 def migrated_macro_ids(ids) -> set[str]:
-    """Which Zendesk macro ids the site already has: by name, or by the "[Zendesk ID: n]" that macros
-    migrated before they had stable names carry in their description."""
-    ids = {str(i) for i in ids}
-    names = {macro_name(i): i for i in ids}
-    found = {names[n] for n in frappe.get_all(targets.MACRO, {"name": ["in", list(names) or [""]]}, pluck="name")}
+    """The Zendesk macro ids the site already has.
+
+    A macro is found by its document name, or by the "[Zendesk ID: n]" marker in its description.
+    """
+    ids = {str(macro_id) for macro_id in ids}
+    id_by_name = {macro_name(macro_id): macro_id for macro_id in ids}
+    found = {
+        id_by_name[name]
+        for name in frappe.get_all(targets.MACRO, {"name": ["in", list(id_by_name) or [""]]}, pluck="name")
+    }
     for description in frappe.get_all(
         targets.MACRO, {MACRO["description"]: ["like", "%[Zendesk ID: %"]}, pluck=MACRO["description"]
     ):
-        found.update(i for i in re.findall(r"\[Zendesk ID: (\d+)\]", description or "") if i in ids)
+        found.update(
+            macro_id for macro_id in re.findall(r"\[Zendesk ID: (\d+)\]", description or "") if macro_id in ids
+        )
     return found
 
 
@@ -74,14 +74,14 @@ def value_map(field: str) -> dict | None:
     return None
 
 
-# Fields to skip (logged but not mapped)
+# Zendesk action fields that are skipped and reported.
 SKIP_FIELDS = {
     "comment_value",
     "comment_value_html",
     "custom_status_id",
 }
 
-# Jinja variable replacements: zendesk pattern → frappe replacement
+# Zendesk placeholder pattern -> Helpdesk Jinja variable.
 JINJA_MAP = [
     (r"\{\{\s*ticket\.requester\.first_name\s*\}\}", "{{ requester.first_name }}"),
     (r"\{\{\s*ticket\.requester\.last_name\s*\}\}", "{{ requester.last_name }}"),
@@ -103,12 +103,16 @@ JINJA_MAP = [
     (r"\{\{\s*satisfaction\.current_comment\s*\}\}", "{{ ticket.feedback_extra }}"),
 ]
 
-# Catch-all for unmapped Zendesk Jinja variables
+# Any placeholder, to find the ones JINJA_MAP does not cover.
 UNMAPPED_JINJA_RE = re.compile(r"\{\{[^}]+\}\}")
 
 
 def convert_jinja_variables(html):
-    """Replace Zendesk Jinja variables with Frappe equivalents."""
+    """Replace Zendesk placeholders with Helpdesk Jinja variables.
+
+    Returns (html, replaced count, unmapped count, unmapped placeholders). An unmapped placeholder is
+    wrapped in an HTML comment.
+    """
     if not html:
         return html, 0, 0, []
 
@@ -122,13 +126,13 @@ def convert_jinja_variables(html):
 
     def _mark_unmapped(match):
         nonlocal unmapped
-        # Skip if it's already a mapped Frappe variable (spacing: "{{ var }}")
-        val = match.group(0)
-        if val.startswith("{{ ") and val.endswith(" }}"):
-            return val
+        token = match.group(0)
+        # JINJA_MAP writes its variables with inner spaces ("{{ name }}"), so such a token counts as mapped.
+        if token.startswith("{{ ") and token.endswith(" }}"):
+            return token
         unmapped += 1
-        unmapped_tokens.append(val)
-        return f"<!-- UNMAPPED: {val} -->"
+        unmapped_tokens.append(token)
+        return f"<!-- UNMAPPED: {token} -->"
 
     html = UNMAPPED_JINJA_RE.sub(_mark_unmapped, html)
 
@@ -136,7 +140,7 @@ def convert_jinja_variables(html):
 
 
 def _preview(value, limit=150):
-    """Compact value for human-readable diagnostics."""
+    """A value as one short line of text, for diagnostics."""
     if value is None:
         return "None"
     text = str(value).replace("\n", " ").strip()
@@ -146,55 +150,27 @@ def _preview(value, limit=150):
 
 
 def parse_restriction(restriction):
-    """Convert a Zendesk restriction to the macro's available_for value."""
+    """Return (available_for, restriction ids) of a Zendesk restriction. The ids are False for a global macro."""
     if restriction is None:
         return "Global", False
-    rtype = restriction.get("type")
-    id = str(restriction.get("id"))
-    ids = restriction.get("ids", [])
-    ids = [str(i) for i in ids]
-    ids = list(dict.fromkeys([*ids, id]))  # Combine and deduplicate, keeping the order
+    restriction_type = restriction.get("type")
+    restriction_id = str(restriction.get("id"))
+    ids = [str(item) for item in restriction.get("ids", [])]
+    ids = list(dict.fromkeys([*ids, restriction_id]))  # both id and ids, deduplicated, in order
 
-    if rtype == "User":
+    if restriction_type == "User":
         return "Personal", ids
-    if rtype == "Group":
+    if restriction_type == "Group":
         return "Team", ids
     return "Global", False
-
-
-PARENT_FIELDS = [
-    "name",
-    "creation",
-    "modified",
-    "modified_by",
-    "owner",
-    "docstatus",
-    *(MACRO[k] for k in ("title", "description", "available_for", "has_response", "response_type", "response")),
-]
-CHILD_FIELDS = [
-    "name",
-    "creation",
-    "modified",
-    "modified_by",
-    "owner",
-    "docstatus",
-    "parent",
-    "parentfield",
-    "parenttype",
-    "idx",
-    *MACRO_ACTION.values(),
-]
 
 
 class MacrosMigration(ZendeskMigrationBase):
     def __init__(self, **kwargs):
         kwargs.setdefault("collection_name", "zendesk_macros")
         kwargs.setdefault("group_collection_name", "zendesk_groups")
-        kwargs.setdefault("group_id_map", {})
-        kwargs.setdefault("user_id_map", {})
         kwargs.setdefault("user_collection_name", "zendesk_incremental_users")
         kwargs.setdefault("ticket_fields_collection_name", "zendesk_ticket_fields")
-        self._hash_pool_size = 50000  # Pre-generate a pool of hashes to use for record names, to avoid expensive generation during migration
         super().__init__(targets.MACRO, **kwargs)
         self._prefetch_group_ids()
         self._prefetch_users()
@@ -203,7 +179,7 @@ class MacrosMigration(ZendeskMigrationBase):
     def _prefetch_ticket_field_keys(self):
         with self.postgres_conn.cursor() as cursor:
             self.ticket_fields = custom_fields.definitions(cursor, self.ticket_fields_collection_name)
-        self.ticket_field_keys = {fid: f["key"] for fid, f in self.ticket_fields.items()}
+        self.ticket_field_keys = {field_id: field["key"] for field_id, field in self.ticket_fields.items()}
 
     def _prefetch_group_ids(self):
         self._logger.info("Prefetching group IDs for macro team mapping...")
@@ -211,11 +187,14 @@ class MacrosMigration(ZendeskMigrationBase):
 
         with self.postgres_conn.cursor() as cursor:
             cursor.execute(sql.SQL("SELECT id, name FROM {}").format(sql.Identifier(self.group_collection_name)))
-            self.group_id_map = {str(row[0]): sanitize_group_name(row[1]) for row in cursor.fetchall()}
+            self.group_id_map = team_names(cursor.fetchall())
 
     def macro_action(self, field: str, value) -> tuple[str, str]:
-        """(field, value) of the macro action row for one Zendesk macro action, in the format of
-        helpdesk_extended's macros (README, data contract section 3); raises MacroActionSkipped."""
+        """Return (field, value) of the macro action row for one Zendesk macro action.
+
+        The row follows helpdesk_extended's macro format (its README, data contract section 3). Raises
+        MacroActionSkipped when the action has no equivalent.
+        """
         action_field, action_value = self._macro_action(field, value)
         if action_field == "ticket_type":
             ensure_ticket_type(action_value, self.dry_run)
@@ -229,8 +208,8 @@ class MacrosMigration(ZendeskMigrationBase):
             raise MacroActionSkipped("Skipped because field is not mapped in ACTION_FIELD_MAP.")
         text = str(value) if value is not None else ""
         if field in ("current_tags", "set_tags", "remove_tags"):
-            # One row per field, the tags comma-separated.
-            return action_field, ",".join(t for t in text.split() if t)
+            # One row per field, with the tags comma-separated.
+            return action_field, ",".join(tag for tag in text.split() if tag)
         if field == "group_id":
             group = self.group_id_map.get(text)
             if not group:
@@ -266,13 +245,13 @@ class MacrosMigration(ZendeskMigrationBase):
         if triage_field:
             if not targets.extended():
                 raise MacroActionSkipped(f"Skipped because AI triage needs helpdesk_extended: {targets.SKIP_REASON}.")
-            if triage_field not in TRIAGE_MACRO_FIELDS:
+            if triage_field not in targets.TRIAGE_SETTABLE:
                 raise MacroActionSkipped(f"Skipped because macros cannot set the triage {triage_field}.")
             try:
                 mapped = RuleTranslator._triage_value(triage_field, value)
             except Untranslatable as e:
                 raise MacroActionSkipped(f"Skipped because {e}.") from e
-            return f"_triage__{triage_field}", mapped
+            return triage_field, mapped
         target = profile.ticket_field_target(field_id)
         if target == "ticket_type":
             return "ticket_type", profile.ticket_type(value)
@@ -281,7 +260,7 @@ class MacrosMigration(ZendeskMigrationBase):
         raise MacroActionSkipped(f"Skipped because custom field {field_id} is not migrated.")
 
     def _prefetch_users(self):
-        """Prefetch users to minimize source database calls during migration."""
+        """Load every user's email once, so the migration makes no per-macro source queries."""
         self._logger.info("Prefetching user IDs for macro owner...")
         from psycopg2 import sql
 
@@ -290,14 +269,11 @@ class MacrosMigration(ZendeskMigrationBase):
             self.user_id_map = {str(row[0]): row[1] if valid_email(row[1]) else None for row in cursor.fetchall()}
 
     def get_data(self, start: int | None = None, limit: int | None = None):
-        _start = start if start is not None else self.start
-        _limit = limit if limit is not None else self.limit
-
-        yield from self._get_data_postgres(_start, _limit)
+        yield from self._get_data_postgres(
+            self.start if start is None else start, self.limit if limit is None else limit
+        )
 
     def _get_data_postgres(self, start: int, limit: int | None):
-        import json as _json
-
         from psycopg2 import sql
         from psycopg2.extras import RealDictCursor
 
@@ -307,11 +283,11 @@ class MacrosMigration(ZendeskMigrationBase):
         for macro in rows:
             for field in ("actions", "restriction"):
                 if isinstance(macro.get(field), str):
-                    macro[field] = _json.loads(macro[field])
+                    macro[field] = json.loads(macro[field])
             yield macro
 
     def transform_macro(self, macro):
-        """Transform one Zendesk macro JSON row into the macro and its action rows.
+        """Transform one Zendesk macro row into the macro and its action rows.
 
         Returns:
             parent: Dict for the macro
@@ -321,8 +297,10 @@ class MacrosMigration(ZendeskMigrationBase):
         zendesk_id = macro["id"]
         title = (macro.get("title") or macro.get("raw_title") or "Untitled")[:140]
         enabled = macro.get("active", True)
-        creation = convert_utc_to_system_timezone(get_datetime(_v)) if (_v := macro.get("created_at")) else None
-        modified = convert_utc_to_system_timezone(get_datetime(_v)) if (_v := macro.get("updated_at")) else None
+        created_at = macro.get("created_at")
+        updated_at = macro.get("updated_at")
+        creation = convert_utc_to_system_timezone(get_datetime(created_at)) if created_at else None
+        modified = convert_utc_to_system_timezone(get_datetime(updated_at)) if updated_at else None
         description = macro.get("description") or ""
         if description:
             description += "\n"
@@ -332,7 +310,7 @@ class MacrosMigration(ZendeskMigrationBase):
 
         actions = []
         response_html = None
-        response_type = "Communication"  # default: public
+        response_type = "Communication"  # a public reply
         stats = {"mapped": 0, "skipped": 0}
         skipped_actions = []
 
@@ -340,7 +318,7 @@ class MacrosMigration(ZendeskMigrationBase):
             field = action.get("field", "")
             value = action.get("value")
 
-            # Prefer HTML response over plain text when both are present
+            # The HTML response wins over the plain-text one when both are present.
             if field == "comment_value_html":
                 response_html = value
                 stats["mapped"] += 1
@@ -415,31 +393,25 @@ class MacrosMigration(ZendeskMigrationBase):
         )
 
     def migrate(self):
+        """Main migration entry point."""
         if not targets.extended():
             self._logger.info("Macros skipped: %s.", targets.SKIP_REASON)
             return
-        """Main migration entry point."""
 
         self._logger.info("Migrating macros from collection...")
         page_size = self.limit or 1000
         current_start = self.start
-        from psycopg2 import sql as _sql
+        from psycopg2 import sql
 
-        with self.postgres_conn.cursor() as _cur:
-            _cur.execute(_sql.SQL("SELECT COUNT(*) FROM {}").format(_sql.Identifier(self.collection_name)))
-            collection_total = _cur.fetchone()[0]
+        with self.postgres_conn.cursor() as cursor:
+            cursor.execute(sql.SQL("SELECT COUNT(*) FROM {}").format(sql.Identifier(self.collection_name)))
+            collection_total = cursor.fetchone()[0]
         total = max(0, collection_total - self.start)
 
         if self.dry_run:
             self._logger.info("Performing a dry run. No changes will be made to the database.")
 
         self._logger.info("Starting migration of macros. Count {0}".format(total))
-
-        skipped_by_field = Counter()
-        skipped_reason_by_field = defaultdict(Counter)
-        skipped_details = []
-        unmapped_jinja_tokens_counter = Counter()
-        unmapped_jinja_examples = defaultdict(list)
 
         with Progress() as progress:
             task = progress.add_task("[cyan]Migrating macros...", total=total)
@@ -450,23 +422,23 @@ class MacrosMigration(ZendeskMigrationBase):
                 macros = list(self.get_data(start=current_start, limit=page_size))
                 if not macros:
                     break
-                migrated = migrated_macro_ids(m.get("id") for m in macros)
+                migrated = migrated_macro_ids(macro.get("id") for macro in macros)
                 for macro in macros:
                     if str(macro.get("id")) in migrated:
                         continue
-                    parent, actions, stats = self.transform_macro(macro)
+                    parent, actions, _stats = self.transform_macro(macro)
 
                     name = macro_name(macro.get("id"))
                     now = frappe.utils.now()
                     admin = frappe.session.user
                     restriction_ids = parent.pop("restriction_ids", [])
 
-                    rtype = parent.get(MACRO["available_for"])
-                    if rtype == "Personal":
-                        # Personal macros are restricted by owner, so we set the restriction ID to the owner's user ID
-                        owner = restriction_ids[0]
-                        parent["owner"] = self.user_id_map.get(owner, admin)
-                    elif rtype == "Team":
+                    available_for = parent.get(MACRO["available_for"])
+                    if available_for == "Personal":
+                        # A personal macro belongs to the user its restriction names.
+                        owner_id = restriction_ids[0]
+                        parent["owner"] = self.user_id_map.get(owner_id, admin)
+                    elif available_for == "Team":
                         for group_id in restriction_ids:
                             group_name = self.group_id_map.get(group_id)
                             if group_name:
@@ -514,24 +486,6 @@ class MacrosMigration(ZendeskMigrationBase):
                                 **action,
                             }
                         )
-
-                    for skipped in stats["skipped_actions"]:
-                        skipped_by_field[skipped["field"]] += 1
-                        skipped_reason_by_field[skipped["field"]][skipped["reason"]] += 1
-                        skipped_details.append(
-                            {
-                                "macro_id": stats["macro_id"],
-                                "macro_title": stats["macro_title"],
-                                "field": skipped["field"],
-                                "value_preview": skipped["value_preview"],
-                                "reason": skipped["reason"],
-                            }
-                        )
-                    for token in stats["unmapped_jinja_tokens"]:
-                        unmapped_jinja_tokens_counter[token] += 1
-                        example = f"{stats['macro_id']}::{stats['macro_title']}"
-                        if example not in unmapped_jinja_examples[token]:
-                            unmapped_jinja_examples[token].append(example)
 
                 if macro_batch:
                     self.bulk_insert(macro_batch)

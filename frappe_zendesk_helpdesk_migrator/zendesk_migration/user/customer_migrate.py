@@ -1,4 +1,4 @@
-from frappe import _dict, db, get_doc, session
+from frappe import _dict, db, session
 from frappe.utils import convert_utc_to_system_timezone, get_datetime
 from rich.progress import Progress
 
@@ -10,8 +10,10 @@ from .constant import CUSTOMER, DIRECT_FIELD_MAP
 
 
 def latest_row(alias: str) -> str:
-    """SQL condition: *alias* is the current row of its user in the incremental users export, the last
-    updated (load order breaks ties). Uses the index on id."""
+    """SQL condition that *alias* is its user's current row in the incremental users export.
+
+    The current row is the last updated one, with load order (ctid) breaking ties. The query uses the index on id.
+    """
     return f"""NOT EXISTS (
         SELECT 1 FROM {{table}} m WHERE m.id = {alias}.id
         AND (coalesce(m.updated_at, '-infinity'), m.ctid) > (coalesce({alias}.updated_at, '-infinity'), {alias}.ctid)
@@ -19,9 +21,12 @@ def latest_row(alias: str) -> str:
 
 
 def latest_end_user() -> str:
-    """SQL condition: *u* is the user an email becomes a customer for: among users whose current row has a
-    role mapped to Customer and that email, the highest id. An address a user no longer has is not a
-    customer. Written so that it can be paged by (id, email) with the indexes on id and (email, id)."""
+    """SQL condition that *u* is the user an email becomes a customer for.
+
+    That user has the highest id among the users whose current row has the email and a role mapped to Customer.
+    An address a user no longer has makes no customer. The query can be paged by (id, email) with the indexes
+    on id and (email, id).
+    """
     profile = active_profile()
     return f"""{profile.role_in((CUSTOMER,), "u.role")} AND {email_ok("u.email")} AND {latest_row("u")} AND NOT EXISTS (
     SELECT 1 FROM {{table}} n
@@ -30,8 +35,10 @@ def latest_end_user() -> str:
 
 
 def unmapped_roles(cursor, table: str, profile) -> str:
-    """The roles in the users *table* the profile maps to nothing, as a message ("" when there are none):
-    no user becomes an agent or a customer by guess."""
+    """The roles in the users *table* that the profile maps to nothing, as a message, or "" when there are none.
+
+    No user becomes an agent or a customer by guess.
+    """
     from psycopg2 import sql
 
     cursor.execute(sql.SQL("SELECT DISTINCT coalesce(role, '') FROM {}").format(sql.Identifier(table)))
@@ -45,18 +52,15 @@ CUSTOMER_ROLE = "HD Customer"
 class CustomerMigration(ZendeskMigrationBase):
     def __init__(self, **kwargs):
         kwargs.setdefault("collection_name", "zendesk_incremental_users")
-        kwargs.setdefault("zendesk_group_map", {})
-        kwargs.setdefault("zendesk_user_email_map", {})
         kwargs.setdefault("migrate_unsubscribe", False)
 
         super().__init__("User", **kwargs)
         self._hash_pool_size = 50000
 
     def get_data(self, start: int | None = None, limit: int | None = None):
-        _start = start if start is not None else self.start
-        _limit = limit if limit is not None else self.limit
-
-        yield from self._get_data_postgres(_start, _limit)
+        yield from self._get_data_postgres(
+            self.start if start is None else start, self.limit if limit is None else limit
+        )
 
     def _get_data_postgres(self, start: int = 0, limit: int | None = 1000):
         from psycopg2 import sql
@@ -83,13 +87,13 @@ class CustomerMigration(ZendeskMigrationBase):
             }
 
     def _duplicate_customer_names(self) -> set[str]:
-        """The names, as customers would carry them, that another migrated customer or an existing one
-        also carries, as HD Customer's unique index compares them.
+        """Customer names that another migrated or existing customer also has, as HD Customer's unique index
+        compares them.
 
-        MariaDB compares them, in a temporary table whose column is HD Customer.customer_name's own: its
-        collation takes more names as one than lower-casing would (accents, trailing spaces, and every
-        emoji compare equal), so only the index's own comparison finds every name two people share. (A
-        UNION would compare the same way and keep one name of each such group: UNION ALL keeps them all.)
+        MariaDB compares them in a temporary table whose column is HD Customer.customer_name's own. Its
+        collation treats more names as equal than lower-casing would: accents, trailing spaces and every emoji
+        compare equal. So only the index's own comparison finds every name two people share. The query uses
+        UNION ALL because UNION would compare the same way and keep only one name of each such group.
         """
         from psycopg2 import sql
 
@@ -100,23 +104,25 @@ class CustomerMigration(ZendeskMigrationBase):
         with self.postgres_conn.cursor() as cursor:
             cursor.execute(query)
             names = [row[0] for row in cursor.fetchall()]
-        # The session's own table, emptied for each use and gone when the session ends (Frappe refuses a
-        # DROP, as a statement that may commit, once the transaction has written).
-        db.commit()  # nothing to keep: a CREATE is refused in a transaction with writes
+        # A temporary table belongs to the session. It is emptied for each use and dropped when the session
+        # ends. Frappe refuses a DROP once the transaction has written, because the statement may commit.
+        # Frappe also refuses a CREATE in a transaction with writes, so commit first.
+        db.commit()
         db.sql(
             "CREATE TEMPORARY TABLE IF NOT EXISTS zdm_names (INDEX (name)) "
             "SELECT customer_name AS name FROM `tabHD Customer` LIMIT 0"
         )
         db.sql("DELETE FROM zdm_names")
-        for i in range(0, len(names), 1000):
-            chunk = names[i : i + 1000]
+        for offset in range(0, len(names), 1000):
+            chunk = names[offset : offset + 1000]
             db.sql(f"INSERT INTO zdm_names (name) VALUES {', '.join(['(%s)'] * len(chunk))}", chunk)  # nosemgrep
         shared = db.sql(
             """SELECT z.name FROM zdm_names z
             JOIN (SELECT name FROM zdm_names GROUP BY name HAVING count(*) > 1) d ON d.name = z.name
             UNION ALL SELECT z.name FROM zdm_names z JOIN `tabHD Customer` c ON c.customer_name = z.name"""
         )
-        db.commit()  # the table's rows are throwaway; left uncommitted they would block the step's index DDL
+        # The rows are throwaway, but left uncommitted they would block the step's index DDL.
+        db.commit()
         return {row[0] for row in shared}
 
     @staticmethod
@@ -138,27 +144,27 @@ class CustomerMigration(ZendeskMigrationBase):
     def migrate(self):
         page_size = self.limit or 1000
         current_start = self.start
-        from psycopg2 import sql as _sql
+        from psycopg2 import sql
 
-        with self.postgres_conn.cursor() as _cur:
-            unmapped = unmapped_roles(_cur, self.collection_name, active_profile())
+        with self.postgres_conn.cursor() as cursor:
+            unmapped = unmapped_roles(cursor, self.collection_name, active_profile())
             if unmapped:
                 self._logger.error("%s Nothing was migrated.", unmapped)
                 return
             customer = active_profile().role_in((CUSTOMER,))
-            _cur.execute(
-                _sql.SQL(f"SELECT COUNT(DISTINCT email) FROM {{}} WHERE {customer} AND {email_ok('email')};").format(
-                    _sql.Identifier(self.collection_name)
+            cursor.execute(
+                sql.SQL(f"SELECT COUNT(DISTINCT email) FROM {{}} WHERE {customer} AND {email_ok('email')};").format(
+                    sql.Identifier(self.collection_name)
                 )
             )
-            collection_total = _cur.fetchone()[0]
+            collection_total = cursor.fetchone()[0]
         total = max(0, collection_total - self.start)
         if self.dry_run:
             self._logger.info("Performing a dry run. No changes will be made to the database.")
 
         self._logger.info("Starting migration of customers. Count {0}".format(total))
 
-        # Pre-fetch already-migrated emails to skip them on re-runs
+        # Records already on the site are skipped, so a second run adds no copies.
         existing_users: set[str] = set(db.get_all("User", pluck="name"))
         # Each end user is a Contact named by their email that links to their HD Customer.
         existing_contacts: set[str] = set(db.get_all("Contact", pluck="name"))
@@ -177,8 +183,6 @@ class CustomerMigration(ZendeskMigrationBase):
                 task = progress.add_task("[cyan]Migrating customers...", total=total)
 
                 while True:
-                    data = self.get_data(start=current_start, limit=page_size)
-
                     user_batch: list[dict] = []
                     customer_batch: list[dict] = []
                     contact_batch: list[dict] = []
@@ -188,7 +192,7 @@ class CustomerMigration(ZendeskMigrationBase):
                     role_batch: list[dict] = []
                     unsubscribe_batch: list[dict] = []
                     processed = 0
-                    for doc in data:
+                    for doc in self.get_data(start=current_start, limit=page_size):
                         processed += 1
                         email = doc.get("email")
                         enabled = doc.get("active", False)
@@ -199,14 +203,14 @@ class CustomerMigration(ZendeskMigrationBase):
                                 frappe_field: doc.get(zendesk_field)
                                 for zendesk_field, frappe_field in DIRECT_FIELD_MAP.items()
                             },
-                            "creation": convert_utc_to_system_timezone(get_datetime(_v))
-                            if (_v := doc.get("created_at"))
+                            "creation": convert_utc_to_system_timezone(get_datetime(created))
+                            if (created := doc.get("created_at"))
                             else None,
-                            "modified": convert_utc_to_system_timezone(get_datetime(_v))
-                            if (_v := doc.get("updated_at"))
+                            "modified": convert_utc_to_system_timezone(get_datetime(modified))
+                            if (modified := doc.get("updated_at"))
                             else None,
-                            "last_login": convert_utc_to_system_timezone(get_datetime(_v))
-                            if (_v := doc.get("last_login_at"))
+                            "last_login": convert_utc_to_system_timezone(get_datetime(last_login))
+                            if (last_login := doc.get("last_login_at"))
                             else None,
                             "doctype": self.doctype,
                             "user_type": "Website User",
@@ -220,10 +224,6 @@ class CustomerMigration(ZendeskMigrationBase):
                             "last_name": name_parts(name)[1],
                         }
                         frappe_doc = _dict(frappe_doc)
-
-                        self.zendesk_user_email_map[doc.get("id")] = (
-                            email  # Store Zendesk user ID to email mapping for later use
-                        )
 
                         if email not in existing_users:
                             user_batch.append(frappe_doc)
@@ -282,7 +282,7 @@ class CustomerMigration(ZendeskMigrationBase):
                                         **stamps,
                                     }
                                 )
-                            # Helpdesk's own link: the contact is a member of the customer.
+                            # Helpdesk links a contact to its customer as a member of the customer.
                             member_batch.append(
                                 {
                                     "doctype": "HD Customer Member",
@@ -349,7 +349,7 @@ class CustomerMigration(ZendeskMigrationBase):
         }
 
     def _prepare_notification_setting_for_user(self, user_id):
-        payload = {
+        return {
             "doctype": "Notification Settings",
             "name": user_id,
             "enabled": 1,
@@ -361,7 +361,6 @@ class CustomerMigration(ZendeskMigrationBase):
             "enable_email_share": 1,
             "enable_email_event_reminders": 1,
         }
-        return payload
 
 
 def customer_emails() -> set[str]:
@@ -369,4 +368,4 @@ def customer_emails() -> set[str]:
     rows = db.sql(  # nosemgrep
         "SELECT contact_name FROM `tabHD Customer Member` WHERE parenttype = 'HD Customer'"
     )
-    return {r[0] for r in rows}
+    return {row[0] for row in rows}

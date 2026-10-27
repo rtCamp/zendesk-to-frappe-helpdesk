@@ -1,4 +1,4 @@
-"""The migration connector page: /zendesk_migration, for System Managers.
+"""The migration connector page at /zendesk_migration, for System Managers.
 
 The page is the Vue app in frontend/, built into public/frontend and this folder's
 zendesk_migration.html by `bench build --app frappe_zendesk_helpdesk_migrator`."""

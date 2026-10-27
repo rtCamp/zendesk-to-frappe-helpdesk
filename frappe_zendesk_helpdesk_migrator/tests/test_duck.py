@@ -9,7 +9,7 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.source.duck import trans
 class TestTranslate(UnitTestCase):
     def test_placeholders_become_duckdbs_as_psycopg2_reads_them(self):
         self.assertEqual(translate("id = %s AND name LIKE 'a%%'", True), "id = ? AND name LIKE 'a%'")
-        self.assertEqual(translate("name LIKE 'a%%'", False), "name LIKE 'a%%'")  # no parameters, no %
+        self.assertEqual(translate("name LIKE 'a%%'", False), "name LIKE 'a%%'")  # Without parameters, %% stays.
         self.assertEqual(translate("id = %(id)s", True), "id = $id")
 
     def test_json_paths_are_read_whole(self):

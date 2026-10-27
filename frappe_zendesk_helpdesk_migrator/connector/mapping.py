@@ -1,9 +1,9 @@
-"""The mapping: every decision about the export's columns, fields and values, one record per section.
+"""The mapping holds every decision about the export's columns, fields and values, with one record per section.
 
-Sections come from the export. Each row is suggested by one rule: a column, field or record of the
-same name, or the built-in value the migration would use anyway; a row the user changes is theirs and
-survives a refresh. A required row with nothing to map to is Unresolved, and the mapping cannot be
-locked until none is left.
+Sections come from the export. Each row is suggested by one rule, which picks a column, field or record of the
+same name, or the built-in value the migration would use anyway. A row the user changes is theirs and survives a
+refresh. A required row with nothing to map to is Unresolved, and the mapping cannot be locked until no such row
+is left.
 """
 
 import json
@@ -31,11 +31,11 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.constant import (
     CUSTOMER,
     NOT_MIGRATED,
 )
-from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import ticket_type_title
+from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import clip, ticket_type_title
 
 MAPPING = "Zendesk Migration Mapping"
 
-# section -> (label, kind, the Helpdesk side) for the sections that are not an entity's columns.
+# Section -> (label, kind, Helpdesk target) for the sections that are not an entity's columns.
 FIXED_SECTIONS = {
     "custom_fields": ("Ticket custom fields", "Fields", "HD Ticket"),
     "view_columns": ("View columns", "Fields", "HD View"),
@@ -48,11 +48,12 @@ FIXED_SECTIONS = {
     "ticket_type": ("Ticket type", "Values", "HD Ticket Type"),
 }
 RULE_SECTIONS = ("placeholders",)
-# A field row's value: "ticket_type", an existing field ("<fieldname>" on HD Ticket, "<doctype>.<fieldname>"
-# for a user field), NEW + a doctype to create one there, or SKIP. Empty is not decided yet.
+# A field row's value is "ticket_type", an existing field, NEW followed by a doctype, or SKIP. An existing field is
+# "<fieldname>" on HD Ticket, or "<doctype>.<fieldname>" for a user field. NEW followed by a doctype creates a new
+# field on that doctype. An empty value means the row is not decided yet.
 NEW, SKIP = "new:", "skip"
 USER_FIELD_DOCTYPES = ("HD Customer", "Contact")
-# Choices whose name alone does not say what they do.
+# Labels for the choices whose name alone does not say what they do.
 ROLE_CHOICES = {
     CUSTOMER: "Customer: portal access to their own tickets",
     AGENT: "Agent: works tickets in the desk",
@@ -60,7 +61,7 @@ ROLE_CHOICES = {
     NOT_MIGRATED: "Not migrated: left out, listed in the plan",
 }
 CHOICE_LABELS = {**ROLE_CHOICES, SKIP: "No ticket type"}
-# Fields of these types can take a drop-down's values.
+# Field types that can hold a drop-down's values.
 TEXT_FIELDS = ("Data", "Select", "Link", "Small Text")
 
 
@@ -71,9 +72,13 @@ def status_of(value: str, required: bool, mine: bool) -> str:
 
 
 def sections() -> dict:
-    """section -> (label, kind, target) for this site, in the order the page lists them."""
-    columns = {e: (conf.LABELS[e], "Columns", ENTITIES[e].table) for e in conf.entities()}
-    fixed = {s: v for s, v in FIXED_SECTIONS.items() if conf.targets.extended() or s not in RULE_SECTIONS}
+    """Section -> (label, kind, target) for this site, in the order the page lists them."""
+    columns = {entity: (conf.LABELS[entity], "Columns", ENTITIES[entity].table) for entity in conf.entities()}
+    fixed = {
+        section: spec
+        for section, spec in FIXED_SECTIONS.items()
+        if conf.targets.extended() or section not in RULE_SECTIONS
+    }
     return {**columns, **fixed}
 
 
@@ -83,36 +88,44 @@ def sections() -> dict:
 
 
 def draft_profile() -> Profile:
-    """The defaults with the saved tables and columns: what reading the export needs before a plan."""
-    roles = {r.source: r.value for r in section_rows().get("role", []) if r.value}
+    """The default profile with the saved tables, columns and roles, which reading the export needs before a plan."""
+    roles = {row.source: row.value for row in section_rows().get("role", []) if row.value}
     return profile_from_data(
         {"name": frappe.local.site, "source": source_mapping(), "values": {"role": roles}}, "the connector"
     )
 
 
+# Tables read only to suggest the mapping, never by a migration step. They are left out of the profile when the
+# export has no such table.
+MAPPING_ONLY = {"user_field_definitions"}
+
+
 def source_mapping() -> dict:
-    tables = conf.mapped_tables()
+    tables = {entity: table for entity, table in conf.mapped_tables().items() if table or entity not in MAPPING_ONLY}
     rows = section_rows()
     columns = {
-        entity: {r.source: r.value or None for r in rows.get(entity, []) if r.value != r.source} for entity in tables
+        entity: {row.source: row.value or None for row in rows.get(entity, []) if row.value != row.source}
+        for entity in tables
     }
     return {
-        "tables": {e: t for e, t in tables.items() if t != ENTITIES[e].table},
-        "columns": {e: c for e, c in columns.items() if c},
+        "tables": {entity: table for entity, table in tables.items() if table != ENTITIES[entity].table},
+        "columns": {entity: renamed for entity, renamed in columns.items() if renamed},
     }
 
 
 def refresh() -> dict:
-    """Suggest every section again from the export; rows the user mapped keep their value."""
+    """Suggest every section again from the export. Rows the user mapped keep their value."""
     conf.require_unlocked()
     tables = conf.mapped_tables()
     raw = connect(adapted=False)
     try:
         with raw.cursor() as cur:
-            columns = {e: table_columns(cur, tables[e]) if tables.get(e) else [] for e in conf.entities()}
+            columns = {
+                entity: table_columns(cur, tables[entity]) if tables.get(entity) else [] for entity in conf.entities()
+            }
     finally:
         raw.close()
-    # Columns first: a column mapped before stays only while its table has it.
+    # Columns come first. A column the user mapped stays only while its table still has it.
     for entity, present in columns.items():
         save_suggestions(entity, column_rows(entity, present), choices=present)
     # The other sections read the export through its mapped tables and columns.
@@ -120,181 +133,252 @@ def refresh() -> dict:
     conn = connect()
     try:
         discovery = Discovery(conn)
-        inv = {"ticket_fields": discovery.ticket_fields(), "users": discovery.users(), "rules": discovery.rules()}
-        inv["tickets"] = discovery.tickets()
-        inv["priorities"] = dict(discovery.rows("SELECT coalesce(priority, ''), count(*) FROM {tickets} GROUP BY 1"))
-        inv["types"] = dict(discovery.rows("SELECT coalesce(type, ''), count(*) FROM {tickets} GROUP BY 1"))
-        inv["field_usage"] = discovery.field_usage(inv["ticket_fields"])
+        inventory = {
+            "ticket_fields": discovery.ticket_fields(),
+            "users": discovery.users(),
+            "rules": discovery.rules(),
+        }
+        inventory["tickets"] = discovery.tickets()
+        inventory["priorities"] = dict(
+            discovery.rows("SELECT coalesce(priority, ''), count(*) FROM {tickets} GROUP BY 1")
+        )
+        inventory["types"] = dict(discovery.rows("SELECT coalesce(type, ''), count(*) FROM {tickets} GROUP BY 1"))
+        inventory["field_usage"] = discovery.field_usage(inventory["ticket_fields"])
     finally:
         conn.close()
-    for section, rows in field_sections(inv).items():
+    inventory["has_data"] = bool(inventory["tickets"].get("total"))
+    if conf.settings().source == conf.ZENDESK:
+        add_zendesk_values(inventory)
+    for section, rows in field_sections(inventory).items():
         if section in sections():
             save_suggestions(section, rows)
-    suggested_values = ticket_type_rows(inv)
-    save_suggestions("ticket_type", suggested_values)
+    save_suggestions("ticket_type", ticket_type_rows(inventory))
     return summary()
 
 
+# The values every Zendesk account has, whatever its tickets and users use.
+ZENDESK_PRIORITIES = ("low", "normal", "high", "urgent")
+ZENDESK_TYPES = ("question", "incident", "problem", "task")
+ZENDESK_ROLES = ("end-user", "agent", "admin")
+
+
+def add_zendesk_values(inventory: dict) -> None:
+    """Add a Zendesk account's own statuses, priorities, types and roles to *inventory*.
+
+    The mapping can then offer them before the account's tickets and users are pulled. Values the data uses keep
+    their counts.
+    """
+    for key, values in (
+        ("statuses", ZENDESK_STATUS_CATEGORY),
+        ("priorities", ZENDESK_PRIORITIES),
+        ("types", ZENDESK_TYPES),
+    ):
+        target = inventory["tickets"]["statuses"] if key == "statuses" else inventory[key]
+        for value in values:
+            target.setdefault(value, 0)
+    for role in ZENDESK_ROLES:
+        inventory["users"]["roles"].setdefault(role, 0)
+
+
 def column_rows(entity: str, present: list[str]) -> list[dict]:
-    """A row per field the migration reads, on the column of the same name when the table (with the columns
-    *present*) has one. No table, nothing to map: the kind of data reads as empty."""
+    """A row per field the migration reads, set to the column of the same name when *present* has one.
+
+    An entity with no table has nothing to map, and the migration reads that kind of data as empty.
+    """
     if not present:
         return []
     spec = ENTITIES[entity]
     return [
-        {"source": f, "info": t, "required": f in spec.required, "value": f if f in present else ""}
-        for f, t in spec.fields.items()
+        {
+            "source": field,
+            "info": field_type,
+            "required": field in spec.required,
+            "value": field if field in present else "",
+        }
+        for field, field_type in spec.fields.items()
     ]
 
 
 def existing_fields(doctype: str, zendesk_type: str | None = None) -> dict[str, str]:
-    """The site's custom fields on *doctype* a value of *zendesk_type* fits: fieldname -> its label. Only
-    a client's custom fields: a Zendesk field never goes into one of Helpdesk's or helpdesk_extended's own."""
+    """The site's custom fields on *doctype* that fit a value of *zendesk_type*, as fieldname -> label.
+
+    Only the site's own custom fields qualify. A Zendesk field never goes into a field of Helpdesk or
+    helpdesk_extended.
+    """
     fits = custom_fields.compatible(zendesk_type)
     return {
-        f.fieldname: f"{f.label or f.fieldname} ({f.fieldname}, {f.fieldtype})"
-        for f in frappe.get_meta(doctype).fields
-        if f.get("is_custom_field") and f.fieldtype in fits and not f.fieldname.startswith(conf.targets.FIELD_PREFIX)
+        field.fieldname: f"{field.label or field.fieldname} ({field.fieldname}, {field.fieldtype})"
+        for field in frappe.get_meta(doctype).fields
+        if field.get("is_custom_field")
+        and field.fieldtype in fits
+        and not field.fieldname.startswith(conf.targets.FIELD_PREFIX)
     }
 
 
 def same_field(title: str, fields: dict) -> str:
-    """The field named like *title*, or the one an earlier run created for it, else ""."""
+    """The field named like *title*, or the zendesk_ field a run created for it, else ""."""
     name = frappe.scrub(title or "")
-    return next((f for f in (name, f"zendesk_{name}") if f in fields), "")
+    return next((fieldname for fieldname in (name, f"zendesk_{name}") if fieldname in fields), "")
 
 
 def row_choices(section: str, row) -> list[dict] | None:
-    """What a field row can map to, when it depends on the row: fields of a fitting type, a new field, or
-    not migrated."""
+    """What a field row can map to, when that depends on the row.
+
+    The choices are the fields of a fitting type, a new field, or not migrated. Other sections get None.
+    """
     if section == "custom_fields":
-        existing = existing_fields("HD Ticket", (row.info or "").split(",")[0])
-        ticket_type = [{"name": "ticket_type", "label": "Ticket type"}] if row.info.startswith("tagger") else []
-        targets = [{"name": f, "label": label} for f, label in existing.items()]
+        zendesk_type = (row.info or "").split(",")[0]
+        existing = existing_fields("HD Ticket", zendesk_type)
+        ticket_type = [{"name": "ticket_type", "label": "Ticket type"}] if zendesk_type == "tagger" else []
+        targets = [{"name": fieldname, "label": label} for fieldname, label in existing.items()]
         new = [{"name": f"{NEW}HD Ticket", "label": "Create a new field on HD Ticket"}]
     elif section == "user_fields":
         ticket_type = []
         targets = [
-            {"name": f"{dt}.{f}", "label": f"{dt}: {label}"}
-            for dt in USER_FIELD_DOCTYPES
-            for f, label in existing_fields(dt).items()
+            {"name": f"{doctype}.{fieldname}", "label": f"{doctype}: {label}"}
+            for doctype in USER_FIELD_DOCTYPES
+            for fieldname, label in existing_fields(doctype).items()
         ]
-        new = [{"name": f"{NEW}{dt}", "label": f"Create a new field on {dt}"} for dt in USER_FIELD_DOCTYPES]
+        new = [
+            {"name": f"{NEW}{doctype}", "label": f"Create a new field on {doctype}"} for doctype in USER_FIELD_DOCTYPES
+        ]
     else:
         return None
     return [*ticket_type, *targets, *new, {"name": SKIP, "label": "Not migrated: listed in the plan"}]
 
 
 def same_name(label: str, choices) -> str:
-    """The one choice named like *label* (a fieldname or its words), else ""."""
+    """The choice that equals *label* once scrubbed into a fieldname, else ""."""
     wanted = frappe.scrub(label or "")
     return wanted if wanted in choices else ""
 
 
-def field_sections(inv: dict) -> dict:
-    fields = {f["id"]: f for f in inv["ticket_fields"]}
+def field_sections(inventory: dict) -> dict:
+    fields = {field["id"]: field for field in inventory["ticket_fields"]}
     ticket_choices = set(target_choices("view_columns"))
     priorities = set(target_choices("priority"))
     types = set(target_choices("zendesk_type"))
-    usage = inv.get("field_usage") or {}
+    usage = inventory.get("field_usage") or {}
+    definitions = inventory["users"].get("user_field_definitions") or {}
     out = {
-        # Every field a client defined. One that tickets use must be decided: an existing field of a fitting
-        # type, a new field, or not migrated. Only a field of the same name and a fitting type is suggested.
+        # Every custom field the account defines. A field that tickets use must be decided. It goes to an existing
+        # field of a fitting type or to a new field, or it is not migrated. Only a field with the same name and a
+        # fitting type is suggested.
         "custom_fields": [
             {
-                "source": f["id"],
-                "label": f["title"],
-                "info": f["type"] if f["active"] else f"{f['type']}, inactive",
-                "count": (usage.get(f["id"]) or {}).get("tickets", 0),
-                "required": bool((usage.get(f["id"]) or {}).get("tickets")),
-                "sample": ", ".join(str(f["labels"].get(o) or o) for o in f["options"][:3]),
-                "value": same_field(f["title"], existing_fields("HD Ticket", f["type"])),
+                "source": field["id"],
+                "label": field["title"],
+                "info": field["type"] if field["active"] else f"{field['type']}, inactive",
+                "count": (usage.get(field["id"]) or {}).get("tickets", 0),
+                # Before the data is pulled, no ticket uses a field yet, so every active field is decided up front.
+                "required": bool((usage.get(field["id"]) or {}).get("tickets"))
+                or (not inventory.get("has_data", True) and field["active"]),
+                "sample": ", ".join(str(field["labels"].get(option) or option) for option in field["options"][:3]),
+                "value": same_field(field["title"], existing_fields("HD Ticket", field["type"])),
             }
-            for f in inv["ticket_fields"]
-            if custom_fields.is_custom(f)
+            for field in inventory["ticket_fields"]
+            if custom_fields.is_custom(field)
         ],
         "view_columns": [
             {
-                "source": fid,
-                "label": fields[fid]["title"],
-                "info": fields[fid]["type"],
+                "source": field_id,
+                "label": fields[field_id]["title"],
+                "info": fields[field_id]["type"],
                 "count": views,
-                "value": same_name(fields[fid]["title"], ticket_choices),
+                "value": same_name(fields[field_id]["title"], ticket_choices),
             }
-            for fid, views in sorted(inv["rules"]["view_columns"].items())
-            if fid in fields
+            for field_id, views in sorted(inventory["rules"]["view_columns"].items())
+            if field_id in fields
         ],
+        # The account's user field definitions and the keys that users hold. Before the data is pulled, every
+        # active definition is decided up front.
         "user_fields": [
             {
                 "source": key,
+                "label": (definitions.get(key) or {}).get("title") or "",
+                "info": (definitions.get(key) or {}).get("type") or "",
                 "count": users,
-                "required": users > 0,
+                "required": users > 0
+                or (not inventory.get("has_data", True) and (definitions.get(key) or {}).get("active", False)),
                 "value": next(
-                    (f"{dt}.{f}" for dt in USER_FIELD_DOCTYPES if (f := same_field(key, existing_fields(dt)))), ""
+                    (
+                        f"{doctype}.{fieldname}"
+                        for doctype in USER_FIELD_DOCTYPES
+                        if (fieldname := same_field(key, existing_fields(doctype)))
+                    ),
+                    "",
                 ),
             }
-            for key, users in sorted(inv["users"]["user_fields"].items())
+            for key, users in sorted({**dict.fromkeys(definitions, 0), **inventory["users"]["user_fields"]}.items())
         ],
-        # Zendesk's own roles are known; any other waits for a choice (never Agent by default).
+        # Zendesk's own roles have defaults. Any other role waits for a choice and is never Agent by default.
         "role": [
-            {"source": r, "count": n, "required": True, "value": defaults().role_map.get(r, "")}
-            for r, n in sorted(inv["users"]["roles"].items(), key=lambda kv: -kv[1])
-            if r
+            {"source": role, "count": users, "required": True, "value": defaults().role_map.get(role, "")}
+            for role, users in sorted(inventory["users"]["roles"].items(), key=lambda item: -item[1])
+            if role
         ],
-        "status": status_rows(inv),
-        # Zendesk's own type, the ticket type when no category field gives one: its four are known, any
-        # other value waits for a choice ("No ticket type" is one).
+        "status": status_rows(inventory),
+        # Zendesk's own ticket type gives the ticket type when no category field does. Zendesk's four types have
+        # defaults. Any other value waits for a choice, and "No ticket type" is one of the choices.
         "zendesk_type": [
             {
-                "source": t,
-                "count": n,
+                "source": value,
+                "count": tickets,
                 "required": True,
-                "value": defaults().type_map.get(t) or (t if t in types else ""),
+                "value": defaults().type_map.get(value) or (value if value in types else ""),
             }
-            for t, n in sorted(inv["types"].items(), key=lambda kv: -kv[1])
-            if t
+            for value, tickets in sorted(inventory["types"].items(), key=lambda item: -item[1])
+            if value
         ],
         "priority": [
             {
-                "source": p,
-                "count": n,
+                "source": value,
+                "count": tickets,
                 "required": True,
-                "value": defaults().priority_map.get(p) or (p if p in priorities else ""),
+                "value": defaults().priority_map.get(value) or (value if value in priorities else ""),
             }
-            for p, n in sorted(inv["priorities"].items())
-            if p
+            for value, tickets in sorted(inventory["priorities"].items())
+            if value
         ],
     }
     if conf.targets.extended():
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.rule_translation import PLACEHOLDERS
 
         used = {
-            **inv["rules"]["placeholders"].get("automations", {}),
-            **inv["rules"]["placeholders"].get("triggers", {}),
+            **inventory["rules"]["placeholders"].get("automations", {}),
+            **inventory["rules"]["placeholders"].get("triggers", {}),
         }
         out["placeholders"] = [
-            {"source": p, "count": n, "value": ""} for p, n in sorted(used.items()) if p not in PLACEHOLDERS
+            {"source": placeholder, "count": uses, "value": ""}
+            for placeholder, uses in sorted(used.items())
+            if placeholder not in PLACEHOLDERS
         ]
     return out
 
 
-def status_rows(inv: dict) -> list[dict]:
-    """Every status the tickets use (Zendesk's own get their Helpdesk status; any other value waits for
-    one), and the account's custom statuses by their category."""
-    used, choices = inv["tickets"]["statuses"], set(target_choices("status"))
+def status_rows(inventory: dict) -> list[dict]:
+    """Every status the tickets use, and the account's custom statuses by their category.
+
+    Zendesk's own statuses get their Helpdesk status. Any other value waits for a choice.
+    """
+    used, choices = inventory["tickets"]["statuses"], set(target_choices("status"))
     rows = [
         {
-            "source": s,
-            "count": n,
+            "source": value,
+            "count": tickets,
             "required": True,
-            "value": defaults().status_map[s][0] if s in ZENDESK_STATUS_CATEGORY else s if s in choices else "",
+            "value": defaults().status_map[value][0]
+            if value in ZENDESK_STATUS_CATEGORY
+            else value
+            if value in choices
+            else "",
         }
-        for s, n in sorted(used.items(), key=lambda kv: -kv[1])
-        if s
+        for value, tickets in sorted(used.items(), key=lambda item: -item[1])
+        if value
     ]
-    custom = inv["tickets"]["custom_status_ids"]
-    for f in inv["ticket_fields"]:
-        for status in f["custom_statuses"]:
+    custom = inventory["tickets"]["custom_status_ids"]
+    for field in inventory["ticket_fields"]:
+        for status in field["custom_statuses"]:
             standard = defaults().status_map.get(status["category"])
             rows.append(
                 {
@@ -309,36 +393,44 @@ def status_rows(inv: dict) -> list[dict]:
     return rows
 
 
-def ticket_type_rows(inv: dict | None = None) -> list[dict]:
-    """The values of the drop-down mapped to the ticket type, each to its option's label as a ticket type."""
-    field = next((r.source for r in section_rows().get("custom_fields", []) if r.value == "ticket_type"), None)
+def ticket_type_rows(inventory: dict | None = None) -> list[dict]:
+    """The values of the drop-down mapped to the ticket type, each set to its option's label as a ticket type."""
+    field = next((row.source for row in section_rows().get("custom_fields", []) if row.value == "ticket_type"), None)
     if not field:
         return []
-    if inv is None:
+    if inventory is None:
         use_profile(draft_profile())
         conn = connect()
         try:
             discovery = Discovery(conn)
             ticket_fields = discovery.ticket_fields()
-            inv = {"ticket_fields": ticket_fields, "field_usage": discovery.field_usage(ticket_fields)}
+            inventory = {"ticket_fields": ticket_fields, "field_usage": discovery.field_usage(ticket_fields)}
         finally:
             conn.close()
-    definition = next((f for f in inv["ticket_fields"] if f["id"] == field), {"options": [], "labels": {}})
-    used = ((inv.get("field_usage") or {}).get(field) or {}).get("values", {})
+    definition = next(
+        (candidate for candidate in inventory["ticket_fields"] if candidate["id"] == field),
+        {"options": [], "labels": {}},
+    )
+    used = ((inventory.get("field_usage") or {}).get(field) or {}).get("values", {})
     values = dict.fromkeys([*definition["options"], *sorted(used)])
     labels = definition["labels"]
-    return [{"source": v, "count": used.get(v, 0), "value": labels.get(v) or ticket_type_title(v)} for v in values]
+    return [
+        {"source": value, "count": used.get(value, 0), "value": labels.get(value) or ticket_type_title(value)}
+        for value in values
+    ]
 
 
 def save_suggestions(section: str, rows: list[dict], choices: list | None = None) -> None:
-    """Save *rows* as the section's suggestions; a row the user mapped keeps their value, while it is one
-    of *choices* (when given)."""
+    """Save *rows* as the section's suggestions.
+
+    A row the user mapped keeps their value while that value is empty or, when *choices* is given, one of them.
+    """
     label, kind, target = sections()[section]
     doc = frappe.get_doc(MAPPING, section) if frappe.db.exists(MAPPING, section) else frappe.new_doc(MAPPING)
     mine = {
-        r.source: r.value
-        for r in doc.get("rows") or []
-        if r.status == "Mapped" and (choices is None or not r.value or r.value in choices)
+        saved.source: saved.value
+        for saved in doc.get("rows") or []
+        if saved.status == "Mapped" and (choices is None or not saved.value or saved.value in choices)
     }
     doc.update({"section": section, "label": label, "kind": kind, "target": target, "source": section})
     doc.rows = []
@@ -348,6 +440,7 @@ def save_suggestions(section: str, rows: list[dict], choices: list | None = None
             "rows",
             {
                 **row,
+                **{key: clip(row[key]) for key in ("label", "info", "sample") if row.get(key)},
                 "value": value,
                 "status": status_of(value, row.get("required", False), row["source"] in mine),
             },
@@ -361,9 +454,10 @@ def save_suggestions(section: str, rows: list[dict], choices: list | None = None
 
 
 def section_rows() -> dict:
-    """section -> its rows, as saved."""
+    """Section -> its saved rows."""
     return {
-        doc.section: doc.rows for doc in (frappe.get_doc(MAPPING, n) for n in frappe.get_all(MAPPING, pluck="name"))
+        doc.section: doc.rows
+        for doc in (frappe.get_doc(MAPPING, name) for name in frappe.get_all(MAPPING, pluck="name"))
     }
 
 
@@ -373,8 +467,8 @@ def summary() -> list[dict]:
     out = []
     for section, (label, kind, target) in sections().items():
         counts = {}
-        for r in rows.get(section, []):
-            counts[r.status] = counts.get(r.status, 0) + 1
+        for row in rows.get(section, []):
+            counts[row.status] = counts.get(row.status, 0) + 1
         out.append({"section": section, "label": label, "kind": kind, "target": target, "counts": counts})
     return out
 
@@ -385,13 +479,20 @@ def target_choices(section: str) -> list:
         meta = frappe.get_meta("HD Ticket")
         return [
             "ticket_type",
-            *sorted(f.fieldname for f in meta.fields if f.fieldtype in TEXT_FIELDS and f.fieldname != "ticket_type"),
+            *sorted(
+                field.fieldname
+                for field in meta.fields
+                if field.fieldtype in TEXT_FIELDS and field.fieldname != "ticket_type"
+            ),
         ]
     if section == "role":
         return list(ROLE_CHOICES)
     if section == "status":
         return sorted(
-            {*frappe.get_all("HD Ticket Status", pluck="name"), *(n for n, _c in defaults().status_map.values())}
+            {
+                *frappe.get_all("HD Ticket Status", pluck="name"),
+                *(status for status, _category in defaults().status_map.values()),
+            }
         )
     if section == "priority":
         return sorted(frappe.get_all("HD Ticket Priority", pluck="name"))
@@ -407,7 +508,7 @@ def target_choices(section: str) -> list:
 
 
 def column_choices(entity: str) -> list[dict]:
-    """The export's columns of *entity*'s table, each with a value from its first rows."""
+    """The columns of *entity*'s table in the export, each with a sample value from its first rows."""
     table = conf.mapped_tables().get(entity)
     if not table:
         return []
@@ -425,7 +526,7 @@ def column_choices(entity: str) -> list[dict]:
                         samples[column] = value if isinstance(value, str) else json.dumps(value)
     finally:
         conn.close()
-    return [{"name": c, "sample": str(samples.get(c, ""))[:80]} for c in columns]
+    return [{"name": column, "sample": str(samples.get(column, ""))[:80]} for column in columns]
 
 
 def section(name: str) -> dict:
@@ -439,26 +540,29 @@ def section(name: str) -> dict:
         "table": conf.mapped_tables().get(name, ""),
         "rows": [
             {
-                **{k: r.get(k) for k in ("source", "label", "info", "sample", "count", "required", "value", "status")},
-                "choices": row_choices(name, r),
+                **{
+                    key: row.get(key)
+                    for key in ("source", "label", "info", "sample", "count", "required", "value", "status")
+                },
+                "choices": row_choices(name, row),
             }
-            for r in (doc.rows if doc else [])
+            for row in (doc.rows if doc else [])
         ],
         "choices": column_choices(name)
         if kind == "Columns"
-        else [{"name": c, "label": CHOICE_LABELS.get(c)} for c in target_choices(name)],
+        else [{"name": choice, "label": CHOICE_LABELS.get(choice)} for choice in target_choices(name)],
     }
 
 
 def save_section(name: str, values: dict) -> dict:
-    """Set rows of *name* (source -> value, "" for none). A changed row becomes the user's."""
+    """Set rows of section *name* from *values* (source -> value, "" for none). A changed row becomes the user's."""
     conf.require_unlocked()
     doc = frappe.get_doc(MAPPING, name)
     for row in doc.rows:
         if row.source in values and (values[row.source] or "") != (row.value or ""):
             row.value = values[row.source] or ""
             row.status = status_of(row.value, row.required, True)
-    if name == "custom_fields" and sum(r.value == "ticket_type" for r in doc.rows) > 1:
+    if name == "custom_fields" and sum(row.value == "ticket_type" for row in doc.rows) > 1:
         raise conf.ConnectorError(_("Only one drop-down field can become the ticket type."))
     doc.save()
     if name == "custom_fields":
@@ -472,13 +576,13 @@ def save_section(name: str, values: dict) -> dict:
 
 
 def blockers() -> list[str]:
-    """Why the mapping cannot be locked: missing tables, unresolved rows, sections not suggested yet."""
-    out = [f"{t['label']}: no table" for t in conf.tables() if t["status"] == "Not found"]
+    """Why the mapping cannot be locked yet: missing tables, unresolved rows and sections not suggested yet."""
+    out = [f"{table['label']}: no table" for table in conf.tables() if table["status"] == "Not found"]
     rows = section_rows()
     for name, (label, _kind, _target) in sections().items():
         if name not in rows and name != "ticket_type":
             out.append(f"{label}: not suggested yet")
-        unresolved = sum(r.status == "Unresolved" for r in rows.get(name, []))
+        unresolved = sum(row.status == "Unresolved" for row in rows.get(name, []))
         if unresolved:
             out.append(f"{label}: {unresolved} unresolved")
     return out
@@ -494,13 +598,13 @@ def lock() -> None:
 
 
 def drop_plans() -> None:
-    """Delete the plans that have not run: they describe a mapping or a site that is about to change."""
+    """Delete the plans that have not run. They describe a mapping or a site that is about to change."""
     for name in frappe.get_all("Zendesk Migration Run", {"status": ["in", ["Planned", "Approved"]]}, pluck="name"):
         frappe.delete_doc("Zendesk Migration Run", name, force=True)
 
 
 def unlock() -> None:
-    """Unlock, and drop plans made from the locked mapping that have not run."""
+    """Unlock the mapping and drop the plans made from it that have not run."""
     drop_plans()
     doc = conf.settings()
     doc.update({"mapping_locked": 0, "mapping_locked_by": None, "mapping_locked_on": None})
@@ -513,8 +617,11 @@ def unlock() -> None:
 
 
 def build_profile() -> Profile:
-    """Settings and mapping as a profile, over what the export itself says (its hosts, custom status
-    categories, AI intents, and attachment file names to repair)."""
+    """The settings and the mapping as a profile, laid over what the export itself says.
+
+    The export supplies its hosts, its custom status categories, the AI intents and the attachment file names to
+    repair.
+    """
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.discover import discover
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.init_profile import build_suggestions, site_schema
 
@@ -522,7 +629,7 @@ def build_profile() -> Profile:
     rows = section_rows()
 
     def mapped(name: str) -> dict:
-        return {r.source: r.value for r in rows.get(name, []) if r.value}
+        return {row.source: row.value for row in rows.get(name, []) if row.value}
 
     use_profile(draft_profile())
     fields = field_targets(rows)
@@ -540,7 +647,9 @@ def build_profile() -> Profile:
             "status": mapped("status"),
             "priority": mapped("priority"),
             "ticket_type": mapped("ticket_type"),
-            "type": {t: None if v == SKIP else v for t, v in mapped("zendesk_type").items()},
+            "type": {
+                zendesk_type: None if value == SKIP else value for zendesk_type, value in mapped("zendesk_type").items()
+            },
         },
         "ai": {"sub_intents": sub_intents(doc.sub_intents)},
         "attachments": {"file_url": doc.attachment_file_url or None},
@@ -559,13 +668,16 @@ def build_profile() -> Profile:
 
 
 def field_targets(rows: dict) -> dict:
-    """Where each ticket and user field goes, as the profile has it: the category field, field -> fieldname per
-    doctype, and the fields to create (named zendesk_<title>, stable from one run to the next)."""
+    """Where each ticket and user field goes, in the shape the profile uses.
+
+    The result holds the category field, field -> fieldname for each doctype, and the fields to create. A created
+    field is named zendesk_<title>, so its name stays the same from one run to the next.
+    """
     out = {"category": None, "HD Ticket": {}, "HD Customer": {}, "Contact": {}, "create": []}
     conn = connect()
     try:
         with conn.cursor() as cur:
-            labels = {fid: f["labels"] for fid, f in custom_fields.definitions(cur).items()}
+            labels = {field_id: definition["labels"] for field_id, definition in custom_fields.definitions(cur).items()}
     finally:
         conn.close()
     taken = set()
@@ -581,12 +693,16 @@ def field_targets(rows: dict) -> dict:
         return name
 
     for row in rows.get("custom_fields", []):
-        value, ztype = row.value or "", (row.info or "").split(",")[0]
+        value, zendesk_type = row.value or "", (row.info or "").split(",")[0]
         if value == "ticket_type":
             out["category"] = row.source
         elif value.startswith(NEW):
-            fieldtype = custom_fields.created_fieldtype(ztype)
-            options = "\n".join(v for v in labels.get(row.source, {}).values() if v) if fieldtype == "Select" else None
+            fieldtype = custom_fields.created_fieldtype(zendesk_type)
+            options = (
+                "\n".join(label for label in labels.get(row.source, {}).values() if label)
+                if fieldtype == "Select"
+                else None
+            )
             out["HD Ticket"][row.source] = create("HD Ticket", row.label, row.source, fieldtype, options)
         elif value and value != SKIP:
             out["HD Ticket"][row.source] = value
@@ -604,6 +720,6 @@ def field_targets(rows: dict) -> dict:
 
 
 def sub_intents(text: str | None) -> dict:
-    """ "key: title" lines as a mapping."""
+    """Parse "key: title" lines into a key -> title mapping."""
     pairs = (line.split(":", 1) for line in (text or "").splitlines() if ":" in line)
     return {key.strip(): title.strip() for key, title in pairs if key.strip()}

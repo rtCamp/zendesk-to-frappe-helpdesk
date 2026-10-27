@@ -14,7 +14,7 @@ LANGUAGE_CONFIDENCE_MAP: dict[str, float] = {
     "language_confidence__high": 0.90,
 }
 
-# Zendesk via.channel  →  via_customer_portal (bool)
+# Zendesk via.channel values that set via_customer_portal on the ticket.
 CUSTOMER_PORTAL_CHANNELS: frozenset[str] = frozenset({"web", "api"})
 
 

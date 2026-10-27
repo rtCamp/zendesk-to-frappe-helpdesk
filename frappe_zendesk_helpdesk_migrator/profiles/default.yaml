@@ -6,7 +6,7 @@ name: default
 zendesk:
   hosts: []
 
-# Tables and columns under other names than the standard ones (source/adapter.py).
+# The export's tables and columns whose names differ from the standard ones (see source/adapter.py).
 source:
   tables: {}
   columns: {}
@@ -14,8 +14,8 @@ source:
 statuses:
   custom: {}
 
-# Values that become other Helpdesk records than the built-in map gives.
-# Zendesk's own values and what each becomes; a client's mapping is laid over these, key by key.
+# Zendesk's own values and the Helpdesk record each one becomes.
+# A client's mapping is laid over these, key by key.
 values:
   role:
     end-user: Customer
@@ -68,8 +68,8 @@ ai:
 
 attachments:
   file_names: {}
-  # Empty: the run copies each attachment into the site's own storage. Set it only to link to files placed
-  # by hand, with {id} and {file_name}.
+  # When empty, the run copies each attachment into the site's own storage.
+  # Set it only to link to files placed by hand. The URL takes {id} and {file_name}.
   file_url: null
 
 users:
@@ -82,7 +82,7 @@ tickets:
 teams:
   assignment_rule:
     name: "{team} - Support Rotation"
-    # As Helpdesk words the rule it makes for a new team.
+    # Worded as Helpdesk words the rule it creates for a new team.
     condition: "status == 'Open' and agent_group == '{team}'"
     condition_json: '[["status","==","Open"],"and",["agent_group","==","{team}"]]'
     priority: 1
