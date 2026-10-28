@@ -37,17 +37,14 @@ def init_site_context(function):
     def wrap_function(context, *args, **kwargs):
         if not hasattr(context, "obj"):
             context.obj = {}
+        # Without a site the command stops: pass_context turns the missing site into a usage error.
+        site = get_site(context)
         try:
-            site = get_site(context)
-
             frappe.init(site=site)
             frappe.connect()
-        except Exception:
-            print("Please specify --site sitename")
-
-        function(context, *args, **kwargs)
-
-        frappe.destroy()
+            return function(context, *args, **kwargs)
+        finally:
+            frappe.destroy()
 
     return wrap_function
 
@@ -168,6 +165,8 @@ def guard_destructive():
 
     site = frappe.local.site
     allowed = ((read_config() or {}).get("migration") or {}).get("clean_sites") or []
+    if isinstance(allowed, str):  # one site written without the list's brackets, matched whole
+        allowed = [allowed]
     if site not in allowed:
         raise click.UsageError(
             f"{site} is not in clean_sites under [migration] in config.toml; clean commands delete data "

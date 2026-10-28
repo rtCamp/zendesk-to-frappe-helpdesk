@@ -444,9 +444,12 @@ that changed in Zendesk after it was migrated is not updated: the migration is o
 `views run` does not create a view whose conditions Helpdesk cannot express without changing which
 tickets it shows, and never drops a condition: `group_id is current_groups` (no "my teams" filter), a
 specific organization, several tags in one condition, an OR across fields or with "unassigned",
-satisfaction values other than good and bad, and hours-since-status conditions without
-`helpdesk_extended` (with it they filter on its status timestamps). Those views are listed as
-`[manual]` in the log and by `plan`, to be rebuilt by hand. Status and priority ranges ("less than
+satisfaction values other than good and bad, "hours since" conditions with "greater than" (a Frappe
+timespan reaches up to now, so it cannot hold "longer ago than"), and hours-since-status conditions
+without `helpdesk_extended` (with it they filter on its status timestamps). Those views are listed as
+`[manual]` in the log and by `plan`, to be rebuilt by hand. An "hours since" condition with "less than"
+becomes the nearest timespan that reaches up to now (today, or the last 7, 14, 30 or 90 days), with a
+warning, because a timespan counts whole days rather than hours. Status and priority ranges ("less than
 solved") are written as explicit lists in Zendesk's order, never as a comparison on Helpdesk's own status
 order. Likewise a trigger or automation with any condition or action Helpdesk cannot hold exactly is
 left out whole and listed.
@@ -708,7 +711,7 @@ Comment authors without an email get the sender `zendesk-user-<id>@invalid`.
 | Command | Purpose |
 |---|---|
 | `ticket run` | Main import. Reuses Zendesk ticket IDs as `HD Ticket` names. |
-| `ticket run-missing` | Same import but with **Frappe-assigned IDs**, for backfilling into a site where the Zendesk IDs are already taken. Writes a mapping log — `--id-map-filename`, default `zendesk_ticket_id_map.jsonl` under the site directory. |
+| `ticket run-missing` | Same import but with **Frappe-assigned IDs**, for backfilling into a site where the Zendesk IDs are already taken. Writes a mapping log — `--id-map-filename`, default `zendesk_ticket_id_map.jsonl` under the site directory. Each ticket commits with its comments before it is logged, and a ticket committed but not yet logged is found again by its source note, so a re-run never inserts it twice. Requesters get no acknowledgement email. |
 | `ticket post-load` | Refresh what a bulk load leaves stale: Helpdesk's per-document attachment cache. Queued automatically at the end of `ticket run`; `--now` runs it in place |
 | `ticket restore-indexes` | Rebuild indexes that a killed `ticket run --drop-indexes` left dropped (the definitions are kept in the site database before any index is dropped) |
 | `ticket clean` | Truncates `HD Ticket`, the triage log (with `helpdesk_extended`), `Communication`, `HD Ticket Comment`; deletes their `File` attachments and the `Tag Link`, `Document Follow` and `ToDo` rows of tickets. `--yes` skips the prompt. |

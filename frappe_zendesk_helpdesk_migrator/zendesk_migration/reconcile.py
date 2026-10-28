@@ -21,9 +21,12 @@ from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import email_ok, v
 def sample_tickets(planner: Planner, size: int) -> dict:
     """Compare *size* tickets spread over the export with the site.
 
-    The sample is ordered by a hash of the id, so every run checks the same tickets.
+    The sample is ordered by a hash of the id, so every run checks the same tickets. A ticket that
+    `ticket run-missing` inserted is found under its Frappe name, from the default id map file, and its
+    internal comment that names the source ticket is not counted as a note.
     """
     from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate import local_datetime
+    from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate_frappe_style import load_id_map
 
     rows = planner.rows(
         """SELECT t.id, t.subject, t.status, t.priority, t.created_at, u.email, u.found, t.requester_id,
@@ -38,6 +41,7 @@ def sample_tickets(planner: Planner, size: int) -> dict:
         (size,),
     )
     status_map = active_profile().status_map
+    renamed = load_id_map()
     mismatches = []
     for (
         ticket_id,
@@ -52,16 +56,18 @@ def sample_tickets(planner: Planner, size: int) -> dict:
         internal,
         attachments,
     ) in rows:
+        name = renamed.get(str(ticket_id), str(ticket_id))
         ticket = frappe.db.get_value(
-            "HD Ticket", ticket_id, ["subject", "status", "priority", "creation", "raised_by"], as_dict=True
+            "HD Ticket", name, ["subject", "status", "priority", "creation", "raised_by"], as_dict=True
         )
         if not ticket:
             mismatches.append({"ticket": ticket_id, "problem": "missing"})
             continue
         communications = frappe.get_all(
-            "Communication", {"reference_doctype": "HD Ticket", "reference_name": str(ticket_id)}, pluck="name"
+            "Communication", {"reference_doctype": "HD Ticket", "reference_name": name}, pluck="name"
         )
-        notes = frappe.get_all("HD Ticket Comment", {"reference_ticket": str(ticket_id)}, pluck="name")
+        notes = frappe.get_all("HD Ticket Comment", {"reference_ticket": name}, pluck="name")
+        source_notes = 1 if str(ticket_id) in renamed else 0
         files = frappe.db.count(
             "File",
             {"attached_to_doctype": "Communication", "attached_to_name": ["in", communications or [""]]},
@@ -91,7 +97,7 @@ def sample_tickets(planner: Planner, size: int) -> dict:
             "creation": ticket.creation,
             "requester": ticket.raised_by,
             "public replies": len(communications),
-            "internal notes": len(notes),
+            "internal notes": len(notes) - source_notes,
             "attachments": files,
         }
         differ = {field: (expected[field], actual[field]) for field in expected if expected[field] != actual[field]}

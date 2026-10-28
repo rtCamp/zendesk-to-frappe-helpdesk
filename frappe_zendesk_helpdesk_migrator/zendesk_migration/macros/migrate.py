@@ -77,7 +77,6 @@ def value_map(field: str) -> dict | None:
 # Zendesk action fields that are skipped and reported.
 SKIP_FIELDS = {
     "comment_value",
-    "comment_value_html",
     "custom_status_id",
 }
 
@@ -94,6 +93,9 @@ JINJA_MAP = [
     (r"\{\{\s*ticket\.organization\.details\s*\}\}", "{{ customer.domain }}"),
     (r"\{\{\s*ticket\.group\.name\s*\}\}", "{{ ticket.agent_group }}"),
     (r"\{\{\s*ticket\.subject\s*\}\}", "{{ ticket.subject }}"),
+    (r"\{\{\s*ticket\.title\s*\}\}", "{{ ticket.subject }}"),
+    (r"\{\{\s*ticket\.id\s*\}\}", "{{ ticket.name }}"),
+    (r"\{\{\s*ticket\.description\s*\}\}", "{{ ticket.description }}"),
     (r"\{\{\s*ticket\.status\s*\}\}", "{{ ticket.status }}"),
     (r"\{\{\s*current_user\.first_name\s*\}\}", "{{ current_user.first_name }}"),
     (r"\{\{\s*current_user\.name\s*\}\}", "{{ current_user.full_name }}"),
@@ -105,6 +107,8 @@ JINJA_MAP = [
 
 # Any placeholder, to find the ones JINJA_MAP does not cover.
 UNMAPPED_JINJA_RE = re.compile(r"\{\{[^}]+\}\}")
+# The variables JINJA_MAP writes. Any other placeholder is unmapped.
+MAPPED_JINJA = {replacement for _pattern, replacement in JINJA_MAP}
 
 
 def convert_jinja_variables(html):
@@ -127,8 +131,7 @@ def convert_jinja_variables(html):
     def _mark_unmapped(match):
         nonlocal unmapped
         token = match.group(0)
-        # JINJA_MAP writes its variables with inner spaces ("{{ name }}"), so such a token counts as mapped.
-        if token.startswith("{{ ") and token.endswith(" }}"):
+        if token in MAPPED_JINJA:
             return token
         unmapped += 1
         unmapped_tokens.append(token)
@@ -265,7 +268,12 @@ class MacrosMigration(ZendeskMigrationBase):
         from psycopg2 import sql
 
         with self.postgres_conn.cursor() as cursor:
-            cursor.execute(sql.SQL("SELECT id, email FROM {}").format(sql.Identifier(self.user_collection_name)))
+            # The export may hold several rows of a user. The latest one gives the email.
+            cursor.execute(
+                sql.SQL(
+                    "SELECT DISTINCT ON (id) id, email FROM {} ORDER BY id, updated_at DESC NULLS LAST, ctid DESC"
+                ).format(sql.Identifier(self.user_collection_name))
+            )
             self.user_id_map = {str(row[0]): row[1] if valid_email(row[1]) else None for row in cursor.fetchall()}
 
     def get_data(self, start: int | None = None, limit: int | None = None):
@@ -336,10 +344,8 @@ class MacrosMigration(ZendeskMigrationBase):
                 stats["skipped"] += 1
                 if field == "comment_value":
                     reason = "Skipped because comment_value_html is already present and takes precedence."
-                elif field == "custom_status_id":
-                    reason = "Skipped because custom_status_id is Zendesk-specific and has no mapping."
                 else:
-                    reason = "Skipped by SKIP_FIELDS migration rule."
+                    reason = "Skipped because custom_status_id is Zendesk-specific and has no mapping."
                 skipped_actions.append({"field": field, "value_preview": _preview(value), "reason": reason})
                 continue
 
@@ -392,6 +398,25 @@ class MacrosMigration(ZendeskMigrationBase):
             },
         )
 
+    def report_partial(self, stats: dict):
+        """Log the actions and placeholders of a macro that Helpdesk cannot hold. The macro is imported without them."""
+        for skipped in stats["skipped_actions"]:
+            self._logger.warning(
+                "Macro %s %r: action %s (%s) left out: %s",
+                stats["macro_id"],
+                stats["macro_title"],
+                skipped["field"],
+                skipped["value_preview"],
+                skipped["reason"],
+            )
+        if stats["unmapped_jinja_tokens"]:
+            self._logger.warning(
+                "Macro %s %r: placeholders with no Helpdesk variable, kept as HTML comments: %s",
+                stats["macro_id"],
+                stats["macro_title"],
+                ", ".join(stats["unmapped_jinja_tokens"]),
+            )
+
     def migrate(self):
         """Main migration entry point."""
         if not targets.extended():
@@ -426,7 +451,8 @@ class MacrosMigration(ZendeskMigrationBase):
                 for macro in macros:
                     if str(macro.get("id")) in migrated:
                         continue
-                    parent, actions, _stats = self.transform_macro(macro)
+                    parent, actions, stats = self.transform_macro(macro)
+                    self.report_partial(stats)
 
                     name = macro_name(macro.get("id"))
                     now = frappe.utils.now()
@@ -437,7 +463,7 @@ class MacrosMigration(ZendeskMigrationBase):
                     if available_for == "Personal":
                         # A personal macro belongs to the user its restriction names.
                         owner_id = restriction_ids[0]
-                        parent["owner"] = self.user_id_map.get(owner_id, admin)
+                        parent["owner"] = self.user_id_map.get(owner_id) or admin
                     elif available_for == "Team":
                         for group_id in restriction_ids:
                             group_name = self.group_id_map.get(group_id)

@@ -45,12 +45,15 @@ class AttachmentMigration(ZendeskMigrationBase):
             while comments := self.page(after):
                 after = comments[-1][0]
                 items = self.missing(comments)
-                for item, result in zip(items, pool.map(self.download, items), strict=True):
-                    if isinstance(result, Exception):
-                        failed += 1
-                        self.fail(item, result)
-                    elif not self.dry_run:
-                        copied += self.save(item, result)
+                # At most one download per worker is held in memory at a time, however many a page has.
+                for start in range(0, len(items), self.workers):
+                    chunk = items[start : start + self.workers]
+                    for item, result in zip(chunk, pool.map(self.download, chunk), strict=True):
+                        if isinstance(result, Exception):
+                            failed += 1
+                            self.fail(item, result)
+                        elif not self.dry_run:
+                            copied += self.save(item, result)
                 frappe.db.commit()
         self._logger.info("Attachments: %s copied into the site's storage, %s failed.", copied, failed)
 
@@ -66,10 +69,14 @@ class AttachmentMigration(ZendeskMigrationBase):
             return cursor.fetchall()
 
     def missing(self, comments) -> list[dict]:
-        """The attachments of migrated comments that the site has no File for yet."""
+        """The attachments of migrated comments that the site has no File for yet.
+
+        A comment whose public flag is NULL was loaded as an internal note, as the ticket step does. Each
+        item names the ticket its comment is on, which `ticket run-missing` names differently from Zendesk.
+        """
         items = []
         for comment_id, ticket_id, public, attachments in comments:
-            doctype = "HD Ticket Comment" if public is False else "Communication"
+            doctype = "Communication" if public else "HD Ticket Comment"
             for attachment in attachments:
                 key = attachment.get("id")
                 items.append(
@@ -85,19 +92,25 @@ class AttachmentMigration(ZendeskMigrationBase):
                         "url": attachment.get("content_url"),
                     }
                 )
-        migrated = {
-            (doctype, name)
-            for doctype in ("Communication", "HD Ticket Comment")
-            for name in frappe.get_all(
+        tickets = {
+            (doctype, row.name): row.ticket
+            for doctype, ticket_field in (
+                ("Communication", "reference_name"),
+                ("HD Ticket Comment", "reference_ticket"),
+            )
+            for row in frappe.get_all(
                 doctype,
                 {"name": ["in", [item["docname"] for item in items if item["doctype"] == doctype] or [""]]},
-                pluck="name",
+                ["name", f"{ticket_field} as ticket"],
             )
         }
         present = set(frappe.get_all("File", {"name": ["in", [item["name"] for item in items] or [""]]}, pluck="name"))
-        return [
-            item for item in items if (item["doctype"], item["docname"]) in migrated and item["name"] not in present
-        ]
+        missing = []
+        for item in items:
+            key = (item["doctype"], item["docname"])
+            if key in tickets and item["name"] not in present:
+                missing.append({**item, "ticket": str(tickets[key] or item["ticket"])})
+        return missing
 
     def download(self, item: dict) -> bytes | Exception:
         """The attachment's bytes, or the reason there are none.
@@ -117,14 +130,17 @@ class AttachmentMigration(ZendeskMigrationBase):
             return error
 
     def auth_for(self, url: str):
-        """The Zendesk API credentials for a URL on the account's own hosts, when configured.
+        """The Zendesk API credentials for an https URL on the account's own hosts, when configured.
 
-        Returns None for any other host.
+        Returns None for any other host, and for plain http, which would send them in the clear.
         """
         zendesk = self.config.get("zendesk") or {}
         if not (zendesk.get("email") and zendesk.get("token")):
             return None
-        host = urlparse(url).hostname or ""
+        parsed = urlparse(url)
+        if parsed.scheme != "https":
+            return None
+        host = parsed.hostname or ""
         if host.endswith(".zendesk.com") or host in self.profile.get("zendesk", "hosts", default=[]):
             return (f"{zendesk['email']}/token", zendesk["token"])
         return None

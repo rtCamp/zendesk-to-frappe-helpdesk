@@ -198,7 +198,8 @@ def seal(source: str, target: str, dedupe: bool = True) -> dict[str, int]:
     counts = {}
     db = open_file(partial, "seal")
     try:
-        db.execute(f"ATTACH '{source}' AS pulled (READ_ONLY)")
+        path = source.replace("'", "''")  # A quote in the path is doubled inside the SQL string.
+        db.execute(f"ATTACH '{path}' AS pulled (READ_ONLY)")
         tables = db.execute(
             "SELECT table_name FROM duckdb_tables() WHERE database_name = 'pulled' "
             "AND NOT starts_with(table_name, '_') ORDER BY 1"

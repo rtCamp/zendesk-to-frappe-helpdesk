@@ -392,3 +392,333 @@ class TestMacroTicketTypes(UnitTestCase):
             ensure.reset_mock()
             migration.macro_action("priority", "high")
             ensure.assert_not_called()
+
+
+class TestRuleConditionMeaning(UnitTestCase):
+    """Each Zendesk condition keeps its meaning, or the rule is left out."""
+
+    def rule(self, context, all_=(), any_=()):
+        try:
+            return translator(context).rule({"all": list(all_), "any": list(any_)})
+        except Untranslatable:
+            return None
+
+    def test_an_always_true_any_condition_makes_the_any_list_true(self):
+        public = {"field": "ticket_is_public", "operator": "is", "value": "public"}
+        vip = {"field": "current_tags", "operator": "includes", "value": "vip"}
+        pending = {"field": "status", "operator": "is", "value": "pending"}
+        pending_leaf = [["Ticket", "status", "==", "Pending"]]
+        # Zendesk runs these on every pending ticket, tagged vip or not.
+        self.assertEqual(self.rule(TRIGGER, [pending], [public, vip]), (pending_leaf, []))
+        self.assertEqual(self.rule(AUTOMATION, [pending], [public, vip]), (pending_leaf, []))
+        self.assertEqual(self.rule(TRIGGER, [pending], [public]), (pending_leaf, []))
+        # Without other conditions the rule runs on every ticket, which Helpdesk cannot express.
+        self.assertIsNone(self.rule(TRIGGER, [], [public, vip]))
+
+    def test_update_type_follows_its_operator_and_value(self):
+        def update_type(operator, value):
+            return condition(TRIGGER, {"field": "update_type", "operator": operator, "value": value})
+
+        self.assertEqual(update_type(None, "Change"), [["Ticket", "_ticket_event", "is", "updated"]])
+        self.assertEqual(update_type("is_not", "Create"), [["Ticket", "_ticket_event", "is", "updated"]])
+        self.assertEqual(update_type("is_not", "Change"), [["Ticket", "_ticket_event", "is", "created"]])
+        self.assertIsNone(update_type("is", "Merge"))
+
+    def test_is_and_is_not_match_the_whole_text(self):
+        def words(field, operator, value="refund request"):
+            return condition(TRIGGER, {"field": field, "operator": operator, "value": value})
+
+        self.assertEqual(words("subject_includes_word", "is"), [["Ticket", "subject", "like", "refund request"]])
+        self.assertEqual(
+            words("subject_includes_word", "is_not"), [["Ticket", "subject", "not like", "refund request"]]
+        )
+        self.assertEqual(
+            words("comment_includes_word", "is"),
+            [
+                [
+                    ["Ticket", "_communication_text", "like", "refund request"],
+                    "or",
+                    ["Ticket", "_comment_text", "like", "refund request"],
+                ]
+            ],
+        )
+
+    def test_actions_never_look_up_a_user_that_is_no_id(self):
+        def users_export(user_id):
+            int(user_id)  # The export's ids are numbers, so its query fails on anything else.
+            return USERS.get(user_id, "")
+
+        for zendesk_action in (
+            {"field": "assignee_id", "value": "x"},
+            {"field": "notification_user", "value": ["{{ticket.assignee.id}}", "Subject", "Body"]},
+        ):
+            rule_translator = translator(TRIGGER)
+            rule_translator.user_email = users_export
+            with self.subTest(zendesk_action), self.assertRaises(Untranslatable):
+                rule_translator.action(zendesk_action)
+        rule_translator = translator(TRIGGER)
+        rule_translator.user_email = users_export
+        notify = rule_translator.action({"field": "notification_user", "value": ["7", "Subject", "Body"]})
+        self.assertEqual(notify["value"], "agent@example.test")
+
+
+def users_export_file(folder, rows):
+    """A pulled-export file in *folder* with a users table of *rows* (id, email, updated_at, ctid), in that order."""
+    import os
+
+    import duckdb
+
+    from frappe_zendesk_helpdesk_migrator.zendesk_migration.source import duck
+
+    path = os.path.join(folder, "export.duckdb")
+    db = duckdb.connect(path)
+    db.execute("CREATE TABLE zendesk_incremental_users (id BIGINT, email VARCHAR, updated_at TIMESTAMP, ctid BIGINT)")
+    db.executemany("INSERT INTO zendesk_incremental_users VALUES (?, ?, ?, ?)", rows)
+    db.close()
+    return duck.connect(path)
+
+
+def two_rows_of_user_7(latest_first: bool):
+    from datetime import datetime
+
+    old = (7, "old@example.test", datetime(2026, 1, 1), 1)
+    new = (7, "new@example.test", datetime(2026, 2, 1), 2)
+    return [new, old] if latest_first else [old, new]
+
+
+class TestRuleUserLookup(UnitTestCase):
+    """The rule steps name the site user of a Zendesk user id as apply will find it."""
+
+    def lookup(self, conn, cls=TriggerMigration, **attrs):
+        return bare(cls, postgres_conn=conn, user_collection_name="zendesk_incremental_users", **attrs)
+
+    def test_the_latest_row_of_a_user_gives_the_email(self):
+        import tempfile
+
+        import frappe
+
+        with tempfile.TemporaryDirectory() as folder:
+            conn = users_export_file(folder, two_rows_of_user_7(latest_first=False))
+            try:
+                for cls in (TriggerMigration, AutomationMigration):
+                    migration = self.lookup(conn, cls, planned_users=set())
+                    with patch.object(
+                        frappe.db, "get_value", side_effect=lambda doctype, filters, field: filters["email"]
+                    ):
+                        self.assertEqual(migration.get_assignee_name("7"), "new@example.test", cls)
+            finally:
+                conn.close()
+
+    def test_a_user_the_plan_creates_counts_as_on_the_site(self):
+        import tempfile
+
+        import frappe
+
+        with tempfile.TemporaryDirectory() as folder:
+            conn = users_export_file(folder, two_rows_of_user_7(latest_first=True))
+            try:
+                migration = self.lookup(conn, planned_users={"new@example.test"})
+                with patch.object(frappe.db, "get_value", return_value=None):
+                    self.assertEqual(migration.get_assignee_name("7"), "new@example.test")
+                migration = self.lookup(conn, planned_users=set())
+                with patch.object(frappe.db, "get_value", return_value=None):
+                    self.assertEqual(migration.get_assignee_name("7"), "")
+            finally:
+                conn.close()
+
+    def test_a_later_migration_looks_the_site_up_again(self):
+        """Two migration objects may hash alike, as when a forked worker reuses an address. Neither sees the
+        other's answers."""
+        import tempfile
+
+        import frappe
+
+        class SameHash(TriggerMigration):
+            def __hash__(self):
+                return 0
+
+        with tempfile.TemporaryDirectory() as folder:
+            conn = users_export_file(folder, [(7, "agent@example.test", None, 1)])
+            try:
+                with patch.object(frappe.db, "get_value", return_value=None):
+                    self.assertEqual(self.lookup(conn, SameHash, planned_users=set()).get_assignee_name("7"), "")
+                with patch.object(frappe.db, "get_value", return_value="agent@example.test"):
+                    self.assertEqual(
+                        self.lookup(conn, SameHash, planned_users=set()).get_assignee_name("7"), "agent@example.test"
+                    )
+            finally:
+                conn.close()
+
+    def test_a_trigger_without_a_category_links_to_none(self):
+        from unittest.mock import MagicMock
+
+        import frappe
+
+        migration = bare(
+            TriggerMigration,
+            doctype=targets.TRIGGER,
+            collection_name="zendesk_triggers",
+            dry_run=True,
+            start=0,
+            limit=1000,
+            keep_active=False,
+            with_intent=False,
+        )
+        migration.postgres_conn = MagicMock()
+        migration.postgres_conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (1,)
+        migration.get_data = MagicMock(side_effect=[[{"id": 1, "title": "No category", "category_id": None}], []])
+        migration.translate_rule = lambda doc: ([["Ticket", "status", "==", "Open"]], [], [])
+        migration.action_rows = lambda rule_name, actions: []
+        inserted = []
+        migration.bulk_insert = lambda batch, doctype=None: inserted.extend(batch)
+        with patch.object(targets, "extended", return_value=True), patch.object(frappe.db, "commit"):
+            migration.migrate()
+        self.assertIsNone(inserted[0][targets.RULE_FIELDS["category"]])
+
+
+class TestMacroReporting(UnitTestCase):
+    """A macro is imported without the actions and placeholders Helpdesk cannot hold, and each one is reported."""
+
+    def test_every_placeholder_without_a_helpdesk_variable_is_found(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros.migrate import convert_jinja_variables
+
+        html, replaced, unmapped, tokens = convert_jinja_variables(
+            "{{ticket.title}} #{{ ticket.id }}: {{ticket.description}} {{ ticket.url }} {{ticket.link}}"
+        )
+        self.assertEqual(
+            html,
+            "{{ ticket.subject }} #{{ ticket.name }}: {{ ticket.description }} "
+            "<!-- UNMAPPED: {{ ticket.url }} --> <!-- UNMAPPED: {{ticket.link}} -->",
+        )
+        self.assertEqual((replaced, unmapped, tokens), (3, 2, ["{{ ticket.url }}", "{{ticket.link}}"]))
+
+    def test_the_latest_row_of_a_user_gives_the_email(self):
+        import tempfile
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros.migrate import MacrosMigration
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.views.migrate import ViewsMigration
+
+        with tempfile.TemporaryDirectory() as folder:
+            conn = users_export_file(folder, two_rows_of_user_7(latest_first=True))
+            try:
+                for cls in (MacrosMigration, ViewsMigration):
+                    migration = bare(cls, postgres_conn=conn, user_collection_name="zendesk_incremental_users")
+                    migration._prefetch_users()
+                    self.assertEqual(migration.user_id_map, {"7": "new@example.test"}, cls)
+            finally:
+                conn.close()
+
+    def test_a_partly_migrated_macro_is_reported_and_owned(self):
+        from unittest.mock import MagicMock
+
+        import frappe
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros import migrate as macros
+
+        migration = bare(
+            macros.MacrosMigration,
+            doctype=targets.MACRO,
+            collection_name="zendesk_macros",
+            dry_run=True,
+            start=0,
+            limit=1000,
+            user_id_map={"5": None},  # The owner's email is invalid.
+            group_id_map={},
+            ticket_field_keys={},
+            ticket_fields={},
+        )
+        migration._logger = MagicMock()
+        migration.postgres_conn = MagicMock()
+        migration.postgres_conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (1,)
+        macro = {
+            "id": 900,
+            "title": "Refund",
+            "restriction": {"type": "User", "id": 5},
+            "actions": [
+                {"field": "comment_value", "value": "See {{ ticket.url }}"},
+                {"field": "custom_status_id", "value": "123"},
+            ],
+        }
+        migration.get_data = MagicMock(side_effect=[[macro], []])
+        inserted = []
+        migration.bulk_insert = lambda batch, doctype=None: inserted.append((doctype, batch))
+        with (
+            patch.object(targets, "extended", return_value=True),
+            patch.object(macros, "migrated_macro_ids", return_value=set()),
+        ):
+            migration.migrate()
+        self.assertEqual(inserted[0][1][0]["owner"], frappe.session.user)
+        warnings = str(migration._logger.warning.call_args_list)
+        self.assertIn("custom_status_id", warnings)
+        self.assertIn("{{ ticket.url }}", warnings)
+
+
+class TestViewMeaning(UnitTestCase):
+    """A view filter keeps the Zendesk view's meaning, or the view goes to manual review."""
+
+    def migration(self, **attrs):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.views.migrate import ViewsMigration
+
+        return bare(
+            ViewsMigration,
+            group_id_map={"10": "Support"},
+            user_id_map={"7": "agent@example.test"},
+            unmapped_group_ids=set(),
+            ticket_field_keys={},
+            ticket_fields={},
+            _hd_status_order=[(1, "Open"), (2, "Pending"), (3, "Solved"), (4, "Closed")],
+            **attrs,
+        )
+
+    def filters(self, *conditions):
+        return self.migration().build_filters({"conditions": {"all": list(conditions), "any": []}})
+
+    def test_hours_since_an_update_or_a_status_greater_than_need_manual_review(self):
+        """Every Frappe timespan is a closed range, so none holds the tickets older than some hours."""
+        for field in ("updated_at", "PENDING", "SOLVED"):
+            with self.subTest(field), patch.object(targets, "extended", return_value=True):
+                self.assertIsNone(self.filters({"field": field, "operator": "greater_than", "value": "48"})[0])
+
+    def test_hours_since_an_update_less_than_reach_up_to_now_with_a_warning(self):
+        from frappe.utils import get_timespan_date_range, getdate
+
+        for hours in ("24", "48", "168", "720", "8760"):
+            with self.subTest(hours):
+                filters, reasons = self.filters({"field": "updated_at", "operator": "less_than", "value": hours})
+                operator, timespan = filters["modified"]
+                self.assertEqual(operator, "timespan")
+                self.assertEqual(getdate(get_timespan_date_range(timespan)[1]), getdate())
+                self.assertTrue(reasons)
+
+    def test_an_assignee_filter_finds_its_user(self):
+        import frappe
+
+        migration = self.migration()
+        filters = migration.build_filters(
+            {"conditions": {"all": [{"field": "assignee_id", "operator": "is", "value": "7"}], "any": []}}
+        )[0]
+        self.assertEqual(filters, {"_assign": ["like", "%agent@example.test%"]})
+        on_site = {"agent@example.test"}
+        with patch.object(frappe.db, "exists", side_effect=lambda doctype, name=None, *args, **kwargs: name in on_site):
+            self.assertEqual(migration.validate_filters(filters), [])
+            self.assertEqual(
+                migration.validate_filters({"_assign": ["not like", "%gone@example.test%"]}),
+                ["user 'gone@example.test' not found"],
+            )
+
+    def test_a_personal_view_of_a_user_the_plan_creates_is_migrated(self):
+        import frappe
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.views.migrate import (
+            Untranslatable as ViewUntranslatable,
+        )
+
+        view = {"restriction": {"type": "User", "id": 7}}
+        with (
+            patch.object(targets, "extended", return_value=False),
+            patch.object(frappe.db, "exists", return_value=False),
+        ):
+            access = self.migration(planned_users={"agent@example.test"})._build_access(view, [])
+            self.assertEqual(access, {"public": 0, "user": "agent@example.test"})
+            with self.assertRaises(ViewUntranslatable):
+                self.migration(planned_users=set())._build_access(view, [])

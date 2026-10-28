@@ -5,6 +5,7 @@ in a background job, and the reset. A run through the connector must write exact
 writes, which is the baseline.
 """
 
+import inspect
 import json
 import os
 from unittest.mock import patch
@@ -300,8 +301,12 @@ class TestConnector(StepTestCase):
     def test_6_reset_removes_what_the_run_wrote_and_the_site_migrates_again(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.load_state import checkpoints
 
-        if not frappe.db.count("HD Ticket"):
-            self.skipTest("the run did not happen")
+        migrated = frappe.get_all(runs.RUN, {"run_type": "Migration", "status": "Succeeded"}, pluck="name")
+        if not set(migrated) - self.runs_before:
+            # No run of this class migrated the site, as when this test runs alone, so it migrates it first.
+            clean_all(self.src)
+            self.run_through_the_connector()
+            mapping.unlock()
         # Helpdesk's own teams stay. Billing shares its name with a Zendesk group.
         own_teams = frappe.get_all("HD Team", {"name": ["in", ["Billing", "Product Experts"]]}, pluck="name")
         # An export agent who is a System Manager on the site is kept. Pick one outside those teams, so the
@@ -382,3 +387,81 @@ class TestRowChoices(UnitTestCase):
         with patch.object(mapping, "existing_fields", return_value={}):
             choices = mapping.row_choices("custom_fields", frappe._dict(info=None))
         self.assertNotIn("ticket_type", [choice["name"] for choice in choices])
+
+
+class TestPermissions(UnitTestCase):
+    """The page and its API are for System Managers only, including for users who are signed in."""
+
+    def test_every_whitelisted_method_refuses_a_user_who_is_not_a_system_manager(self):
+        from frappe_zendesk_helpdesk_migrator import api
+
+        methods = {
+            name: method
+            for name, method in vars(api).items()
+            if callable(method) and getattr(method, "__module__", None) == api.__name__ and method in frappe.whitelisted
+        }
+        self.assertGreater(len(methods), 20)
+        refused = []
+        # The connector's modules are replaced, so a method without the guard reaches a mock rather than the site.
+        with (
+            patch.object(api, "conf"),
+            patch.object(api, "mapping"),
+            patch.object(api, "runs"),
+            patch.object(api, "jobs"),
+            patch.object(api, "pull"),
+            patch.object(api, "reset"),
+            patch.object(frappe, "get_roles", return_value=["All", "Desk User", "Agent"]),
+        ):
+            frappe.set_user("agent-without-manager@example.com")
+            try:
+                for name, method in methods.items():
+                    arguments = {
+                        parameter.name: "x"
+                        for parameter in inspect.signature(method).parameters.values()
+                        if parameter.default is inspect.Parameter.empty
+                    }
+                    try:
+                        method(**arguments)
+                    except frappe.PermissionError:
+                        refused.append(name)
+                    except Exception:  # Got past the guard. The assertion below names the method.
+                        continue
+            finally:
+                frappe.set_user("Administrator")
+        self.assertEqual(sorted(refused), sorted(methods))
+
+    def test_the_app_is_listed_only_for_system_managers(self):
+        from frappe_zendesk_helpdesk_migrator.api import has_app_permission
+
+        with patch.object(frappe, "get_roles", return_value=["All", "Agent"]):
+            self.assertFalse(has_app_permission())
+        with patch.object(frappe, "get_roles", return_value=["All", "System Manager"]):
+            self.assertTrue(has_app_permission())
+
+    def test_the_page_sends_guests_to_the_login_and_refuses_other_users(self):
+        from frappe_zendesk_helpdesk_migrator.www import zendesk_migration as page
+
+        try:
+            frappe.set_user("Guest")
+            with self.assertRaises(frappe.Redirect):
+                page.get_context(frappe._dict())
+            self.assertEqual(frappe.local.flags.redirect_location, "/login?redirect-to=/zendesk_migration")
+
+            frappe.set_user("agent-without-manager@example.com")
+            with (
+                patch.object(frappe, "get_roles", return_value=["All", "Agent"]),
+                self.assertRaises(frappe.PermissionError),
+            ):
+                page.get_context(frappe._dict())
+
+            frappe.set_user("manager@example.com")
+            context = frappe._dict()
+            with (
+                patch.object(frappe, "get_roles", return_value=["All", "System Manager"]),
+                patch("frappe.sessions.get_csrf_token", return_value="token"),
+            ):
+                page.get_context(context)
+            self.assertEqual(context.boot, {"csrf_token": "token", "site_name": frappe.local.site})
+        finally:
+            frappe.local.flags.redirect_location = None
+            frappe.set_user("Administrator")

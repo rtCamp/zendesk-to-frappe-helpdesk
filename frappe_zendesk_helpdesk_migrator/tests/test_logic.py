@@ -180,6 +180,8 @@ class TestAttachments(UnitTestCase):
         with_flag = ticket_migration(_file_has_azure_flag=True).attachment_files(
             self.attachment, "Communication", "1", 1
         )
+        self.assertTrue(without)
+        self.assertTrue(with_flag)
         self.assertTrue(all("custom_uploaded_to_azure" not in file for file in without))
         self.assertTrue(all(file["custom_uploaded_to_azure"] == 1 for file in with_flag))
 
@@ -645,9 +647,8 @@ class TestViewFilters(UnitTestCase):
             self.assertIsNone(self.filters(solved))
         with patch.object(targets, "extended", return_value=True):
             self.assertEqual(self.filters(solved), {targets.SOLVED_ON: ["timespan", "today"]})
-            self.assertEqual(
-                self.filters(pending), {"status": "Pending", targets.STATUS_CHANGED_ON: ["timespan", "last month"]}
-            )
+            # "Longer ago than" has no timespan, so the view goes to manual review.
+            self.assertIsNone(self.filters(pending))
 
     def test_tags_triage_and_category(self):
         self.assertEqual(
@@ -918,3 +919,712 @@ class TestAutoTriage(UnitTestCase):
         self.assertEqual(self.problem(True, {**enabled, "auto_triage_on_create": 0}), "")
         self.assertEqual(self.problem(True, {**enabled, "ai_enabled": 0}), "")
         self.assertEqual(self.problem(False, enabled), "")
+
+
+def agent_step(rows=(), **attrs):
+    """An agent step without a site or an export: one page of *rows*, and a count of them."""
+    from unittest.mock import MagicMock
+
+    from frappe_zendesk_helpdesk_migrator.zendesk_migration.user.agent_migrate import AgentMigration
+
+    defaults = {
+        "doctype": "User",
+        "collection_name": "zendesk_incremental_users",
+        "start": 0,
+        "limit": 1000,
+        "zendesk_group_map": {},
+        "zendesk_users_role_map": {},
+        "zendesk_user_email_map": {},
+    }
+    migration = bare(AgentMigration, **{**defaults, **attrs})
+    migration.postgres_conn = MagicMock()
+    migration.postgres_conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (len(rows),)
+
+    def get_data(start=None, limit=None):
+        page = list(rows) if not start else []
+        migration._page_rows = len(page)
+        yield from page
+
+    migration.get_data = get_data
+    return migration
+
+
+class TestAgentStepWrites(UnitTestCase):
+    """What the agent step writes, with the export and the site mocked."""
+
+    def test_unmapped_roles_stop_the_step_before_any_team_is_created(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.user import agent_migrate
+
+        migration = agent_step()
+        with (
+            patch.object(agent_migrate, "unmapped_roles", return_value="Users have roles that are not mapped: x."),
+            patch.object(migration, "migrate_group") as migrate_group,
+            patch.object(migration, "bulk_insert") as bulk_insert,
+        ):
+            migration.migrate()
+        migrate_group.assert_not_called()
+        bulk_insert.assert_not_called()
+
+    def test_an_agent_without_a_name_is_migrated(self):
+        from unittest.mock import MagicMock
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.user import agent_migrate
+
+        rows = [{"id": 1, "email": AGENT, "name": None, "role": "agent", "active": True, "suspended": False}]
+        migration = agent_step(rows)
+        with (
+            patch.object(agent_migrate, "unmapped_roles", return_value=""),
+            patch.object(agent_migrate, "db", MagicMock()),
+            patch.object(migration, "migrate_group"),
+            patch.object(migration, "migrate_user_roles"),
+            patch.object(migration, "migrate_group_membership"),
+            patch.object(migration, "migrate_assignment_rule"),
+            patch.object(migration, "bulk_insert") as bulk_insert,
+        ):
+            migration.migrate()
+        batches = {call.kwargs.get("doctype", "User"): call.args[0] for call in bulk_insert.call_args_list}
+        self.assertEqual([user["full_name"] for user in batches["User"]], [""])
+        self.assertEqual([agent["agent_name"] for agent in batches["HD Agent"]], [AGENT])
+
+    def test_a_dry_run_links_no_team_to_a_rule(self):
+        from unittest.mock import MagicMock
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.user import agent_migrate
+
+        migration = agent_step(dry_run=True, zendesk_group_map={1: "Support"})
+        db = MagicMock()
+        db.get_value.return_value = None
+        db.get_all.return_value = []
+        with (
+            patch.object(agent_migrate, "db", db),
+            patch.object(agent_migrate, "append_number_if_name_exists", side_effect=lambda doctype, name: name),
+        ):
+            migration.migrate_assignment_rule()
+        db.set_value.assert_not_called()
+
+    def test_roles_are_added_once_and_only_to_users_on_the_site(self):
+        from unittest.mock import MagicMock
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.user import agent_migrate
+
+        migration = agent_step(
+            zendesk_users_role_map={"Jane@Example.test": ["Agent", "Agent Manager"], "ghost@example.test": ["Agent"]}
+        )
+        site = {
+            "User": ["jane@example.test"],
+            "Has Role": [frappe._dict(parent="jane@example.test", role="Agent")],
+        }
+        db = MagicMock()
+        db.get_all.side_effect = lambda doctype, **kwargs: site[doctype]
+        with patch.object(agent_migrate, "db", db), patch.object(migration, "bulk_insert") as bulk_insert:
+            migration.migrate_user_roles()
+        written = [(row["parent"], row["role"]) for call in bulk_insert.call_args_list for row in call.args[0]]
+        self.assertEqual(written, [("jane@example.test", "Agent Manager")])
+
+
+class TestCustomerStepWrites(UnitTestCase):
+    """What the customer step writes, with the export and the site mocked."""
+
+    ROW: ClassVar[dict] = {"id": 1, "email": CUSTOMER, "name": "Jane Doe", "active": True, "suspended": False}
+
+    def run_step(self, dry_run=False, users=(), contacts=(), customers=()):
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.user import customer_migrate
+
+        migration = bare(
+            CustomerMigration,
+            doctype="User",
+            collection_name="zendesk_incremental_users",
+            start=0,
+            limit=1000,
+            migrate_unsubscribe=False,
+            dry_run=dry_run,
+        )
+        migration.postgres_conn = MagicMock()
+        migration.postgres_conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (1,)
+        migration.get_data = lambda start=None, limit=None: iter([dict(self.ROW)] if not start else [])
+        db = MagicMock()
+        db.get_all.side_effect = lambda doctype, **kwargs: list({"User": users, "Contact": contacts}.get(doctype, []))
+        with (
+            patch.object(customer_migrate, "db", db),
+            patch.object(customer_migrate, "unmapped_roles", return_value=""),
+            patch.object(customer_migrate, "customer_emails", return_value=set(customers)),
+            patch.object(migration, "_duplicate_customer_names", return_value=set()),
+            patch.object(migration, "managed_indexes", return_value=nullcontext()) as managed_indexes,
+            patch.object(migration, "bulk_insert") as bulk_insert,
+        ):
+            migration.migrate()
+        return managed_indexes, bulk_insert
+
+    def test_a_dry_run_leaves_the_indexes_alone(self):
+        managed_indexes, _bulk_insert = self.run_step(dry_run=True)
+        managed_indexes.assert_not_called()
+
+    def test_records_on_the_site_are_found_whatever_the_case_of_the_email(self):
+        stored = CUSTOMER.upper()
+        _managed_indexes, bulk_insert = self.run_step(users=[stored], contacts=[stored], customers=[stored])
+        bulk_insert.assert_not_called()
+
+    def test_a_user_without_a_name_gets_a_customer_named_by_the_email(self):
+        for name in (None, "", "   "):
+            self.assertEqual(CustomerMigration.customer_name(name, CUSTOMER, {""}), CUSTOMER, repr(name))
+
+
+class TestUserCleanCommands(UnitTestCase):
+    def test_clean_customers_removes_the_customer_members(self):
+        """A member row left behind would make the next customer run skip that customer."""
+        import importlib
+        import inspect
+
+        user = importlib.import_module("frappe_zendesk_helpdesk_migrator.zendesk_migration.user")
+        with (
+            patch.object(user, "guard_destructive"),
+            patch.object(frappe.db, "truncate") as truncate,
+            patch.object(frappe.db, "delete"),
+            patch.object(frappe.db, "commit"),
+        ):
+            inspect.unwrap(user.clean.callback)(None)
+        self.assertIn("HD Customer Member", [call.args[0] for call in truncate.call_args_list])
+
+
+class TestGuardDestructive(UnitTestCase):
+    def test_a_site_written_as_text_is_matched_whole(self):
+        import click
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration import utils
+
+        site = frappe.local.site
+        config = {"migration": {"clean_sites": f"not-{site}-either"}}
+        with patch.object(utils, "read_config", return_value=config), self.assertRaises(click.UsageError):
+            utils.guard_destructive()
+        with patch.object(utils, "read_config", return_value={"migration": {"clean_sites": site}}):
+            utils.guard_destructive()
+
+
+class TestSiteContext(UnitTestCase):
+    """A command runs only on a site, and releases the site however it ends."""
+
+    def invoke(self, sites, body):
+        import types
+
+        import click
+        from click.testing import CliRunner
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration import utils
+
+        @click.command()
+        @utils.init_site_context
+        def command(ctx):
+            body()
+
+        with patch.object(utils, "frappe") as site_frappe:
+            result = CliRunner().invoke(command, [], obj=types.SimpleNamespace(sites=sites, profile=False))
+        return result, site_frappe
+
+    def test_a_command_without_a_site_does_not_run(self):
+        calls = []
+        result, _site_frappe = self.invoke([], lambda: calls.append(1))
+        self.assertEqual(calls, [])
+        self.assertNotEqual(result.exit_code, 0)
+
+    def test_the_site_is_released_when_the_command_raises(self):
+        def fail():
+            raise RuntimeError("boom")
+
+        result, site_frappe = self.invoke(["site.test"], fail)
+        self.assertIsInstance(result.exception, RuntimeError)
+        site_frappe.destroy.assert_called_once()
+
+
+TICKET_MODULE = "frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate"
+
+
+def response(status_code, content=b""):
+    """A requests response usable as a context manager."""
+    from unittest.mock import MagicMock
+
+    mock = MagicMock(status_code=status_code, content=content)
+    mock.__enter__.return_value = mock
+    return mock
+
+
+class TestRetriedPage(UnitTestCase):
+    """A page rolled back after a deadlock is inserted again with every row it had the first time."""
+
+    def test_a_page_retried_after_a_deadlock_builds_the_same_rows(self):
+        import copy
+
+        created = local(utc(2026, 1, 1, 9))
+        ticket = {
+            "name": 5,
+            "subject": "Payout question",
+            "description": "",
+            "creation": created,
+            "modified": created,
+            "status": "Open",
+            "status_category": "Open",
+            "key": "fixed-key",
+            "assignee": AGENT,
+            "submitter": AGENT,
+            "requester": CUSTOMER,
+            "_zd_triage": {TRIAGE["intent"]: "intent__account__activation__waiting"},
+            "_zd_status": "open",
+            "_zd_satisfaction": "offered",
+            "_zd_tags": ["vip"],
+            "_zd_followers": [1],
+        }
+        migration = ticket_migration(_page_last_id=5)
+        for fetch in (
+            "get_comments_for_tickets",
+            "get_matrix_for_tickets",
+            "get_scores_for_tickets",
+            "get_notifications_for_tickets",
+        ):
+            setattr(migration, fetch, lambda ids: {})
+        migration.ensure_tags = migration.ensure_ticket_types = migration.ensure_intents = lambda keys: None
+        attempts = []
+
+        def bulk_insert(rows, doctype=None):
+            if doctype == "HD Ticket":
+                attempts.append({})
+            attempts[-1][doctype] = copy.deepcopy(rows)
+            if len(attempts) == 1 and doctype == "ToDo":
+                raise frappe.QueryDeadlockError("deadlock")
+
+        migration.bulk_insert = bulk_insert
+        with patch.object(frappe.db, "rollback"), patch.object(frappe.db, "commit"), patch("time.sleep"):
+            migration.insert_page_with_retry([ticket], None, 1)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[1], attempts[0])
+        retried = attempts[1]["HD Ticket"][0]
+        self.assertEqual((retried["raised_by"], retried["owner"]), (CUSTOMER, AGENT))
+        self.assertEqual([todo["allocated_to"] for todo in attempts[1]["ToDo"]], [AGENT])
+        self.assertEqual([link["tag"] for link in attempts[1]["Tag Link"]], ["vip"])
+
+
+class TestBulkInsertFallback(UnitTestCase):
+    """A batch the database refuses is inserted row by row, still without Frappe's document insert."""
+
+    def test_rows_of_a_failed_batch_keep_their_values_and_run_no_hooks(self):
+        from unittest.mock import MagicMock
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration import base
+
+        created = datetime.datetime(2020, 1, 2, 3, 4, 5)
+        migration = bare(ZendeskMigrationBase, doctype="HD Ticket", error_csv=MagicMock())
+        calls = []
+
+        def insert(doctype, fields, values):
+            calls.append((fields, values))
+            if len(values) > 1:
+                raise Exception("Got a packet bigger than 'max_allowed_packet' bytes")
+            if values[0][fields.index("name")] == "b":
+                raise Exception("Incorrect value")
+
+        batch = [{"name": "a", "creation": created, "owner": AGENT}, {"name": "b", "creation": created}]
+        with patch.object(base, "insert_ignore", side_effect=insert), patch.object(frappe, "get_doc") as get_doc:
+            migration.bulk_insert(batch)
+        get_doc.assert_not_called()
+        self.assertEqual(calls[1], (["creation", "name", "owner"], [[created, "a", AGENT]]))
+        migration.error_csv.add_row.assert_called_once()
+        self.assertEqual(migration.error_csv.add_row.call_args.args[0][0], "b")
+
+    def test_statement_size_counts_bytes_not_characters(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration import base
+
+        sent = []
+        with (
+            patch.object(frappe.db, "sql", side_effect=lambda query, *args, **kwargs: sent.append(query)),
+            patch.object(base, "INSERT_MAX_BYTES", 200),
+        ):
+            # Each row is 39 characters but 129 bytes, so no two rows fit in 200 bytes.
+            base.insert_ignore("Tag", ["name", "data"], [[f"t{i}", "\U0001f600" * 30] for i in range(4)])
+        self.assertEqual(len(sent), 4)
+        self.assertTrue(all(len(statement.encode()) < 200 + 60 for statement in sent))
+
+
+class TestManagedIndexes(UnitTestCase):
+    """Indexes dropped for a bulk load are recorded first, unique ones stay, and every one comes back as it was."""
+
+    def test_unique_indexes_stay_and_the_others_are_restored(self):
+        def index(name, non_unique):
+            return {
+                "key_name": name,
+                "non_unique": non_unique,
+                "index_type": "BTREE",
+                "columns": [(1, name, None, "A")],
+            }
+
+        indexes = {"username": index("username", 0), "user_type": index("user_type", 1)}
+        present, state, during = set(indexes), {}, []
+
+        def ddl(query, *args, **kwargs):
+            name = query.split("`")[1]
+            if query.startswith("DROP"):
+                present.discard(name)
+            else:
+                present.add(name)
+
+        def sql(query, *args, **kwargs):
+            query = str(query)
+            if query.startswith("SHOW TABLES"):
+                return [("state",)]
+            if query.startswith("SELECT detail"):
+                return [(state["detail"],)] if "detail" in state else []
+            if query.lstrip().startswith("INSERT INTO"):
+                state["detail"] = args[0][1]
+                return []
+            if query.startswith("DELETE"):
+                state.pop("detail", None)
+                return []
+            return ddl(query)
+
+        migration = bare(ZendeskMigrationBase, doctype="User")
+        with (
+            patch.object(frappe.db, "sql", side_effect=sql),
+            patch.object(frappe.db, "sql_ddl", side_effect=ddl),
+            patch.object(frappe.db, "commit"),
+            patch.object(
+                ZendeskMigrationBase, "_get_table_indexes", lambda self, doctype: [indexes[n] for n in sorted(present)]
+            ),
+        ):
+            with migration.managed_indexes("User"):
+                during.extend(sorted(present))
+                self.assertIn("detail", state)
+        self.assertEqual(during, ["username"])
+        self.assertEqual(present, {"username", "user_type"})
+        self.assertNotIn("detail", state)
+
+    def test_descending_columns_are_restored_descending(self):
+        migration = bare(ZendeskMigrationBase, doctype="HD Ticket")
+        index = {
+            "key_name": "creation_name",
+            "non_unique": 1,
+            "index_type": "BTREE",
+            "columns": [(1, "creation", None, "D"), (2, "name", 10, "A")],
+        }
+        sent = []
+        with (
+            patch.object(frappe.db, "sql", side_effect=lambda query, *args, **kwargs: sent.append(query)),
+            patch.object(frappe.db, "commit"),
+        ):
+            migration._restore_doctype_indexes("HD Ticket", [index])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("(`creation` DESC, `name`(10))", sent[0])
+
+
+class TestRunMissingTickets(UnitTestCase):
+    """`ticket run-missing` writes what `ticket run` writes, under Frappe's names, and only there."""
+
+    def frappe_style(self, **attrs):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate_frappe_style import (
+            TicketFrappeStyleMigration,
+        )
+
+        migration = ticket_migration(**attrs)
+        migration.__class__ = TicketFrappeStyleMigration
+        return migration
+
+    def test_tags_go_only_to_tickets_in_the_id_map(self):
+        migration = self.frappe_style(_zendesk_to_frappe={"5": "9001"})
+        with patch.object(TicketMigration, "_apply_tags_page") as apply:
+            migration._apply_tags_page({"5": ["vip"], "6": ["billing"]}, {"5": "Mapped", "6": "Not migrated"})
+        apply.assert_called_once_with({"9001": ["vip"]}, {"9001": "Mapped"})
+
+    def test_insert_sends_no_acknowledgement_and_keeps_the_owner(self):
+        seen = {}
+
+        class Doc:
+            def __init__(self):
+                self.flags = frappe._dict()
+                self.name = "9001"
+
+            def insert(self, **kwargs):
+                seen["initial_sync"] = frappe.flags.initial_sync
+
+        created = local(utc(2026, 1, 1, 9))
+        migration = self.frappe_style()
+        with patch.object(frappe, "get_doc", return_value=Doc()), patch.object(frappe.db, "set_value") as set_value:
+            names = migration._insert_ticket_frappe_style(
+                {"name": 5, "owner": AGENT, "creation": created, "modified": created, "subject": "Payout question"}
+            )
+        self.assertEqual(names, ("5", "9001"))
+        self.assertTrue(seen["initial_sync"])
+        self.assertFalse(frappe.flags.initial_sync)
+        self.assertEqual(set_value.call_args.args[2], {"creation": created, "modified": created, "owner": AGENT})
+
+    def test_a_ticket_committed_before_its_mapping_was_logged_is_found_again(self):
+        migration = self.frappe_style(_zendesk_to_frappe={})
+        logged, inserted = [], []
+        migration._log_id_mapping = lambda zendesk_id, frappe_name: logged.append((zendesk_id, frappe_name))
+        migration.bulk_insert = lambda rows, doctype=None: inserted.extend(rows)
+        migration._add_source_comment("9001", "5")
+        source = inserted[0]["name"]
+
+        def get_value(doctype, name, field):
+            return "9001" if (doctype, name, field) == ("HD Ticket Comment", source, "reference_ticket") else None
+
+        with patch.object(frappe.db, "get_value", side_effect=get_value):
+            self.assertEqual(migration._recover_committed_ticket("5"), "9001")
+            self.assertIsNone(migration._recover_committed_ticket("6"))
+        self.assertEqual(logged, [("5", "9001")])
+
+    def test_ticket_gets_the_fields_ticket_run_writes(self):
+        created = local(utc(2026, 1, 1, 8))
+        modified = local(utc(2026, 1, 1, 12))
+        doc = {
+            "name": 5,
+            "subject": "Payout question",
+            "description": "",
+            "creation": created,
+            "modified": modified,
+            "status": "Closed",
+            "status_category": "Resolved",
+            "assignee": AGENT,
+            "submitter": None,
+            "requester": CUSTOMER,
+            "_zd_status": "closed",
+            "_zd_satisfaction": "offered",
+            "_zd_tags": [],
+            "_zd_followers": [],
+        }
+        comments = [{"id": 1, "public": True, "author_id": 2, "created_at": utc(2026, 1, 1, 9)}]
+        with patch.object(targets, "extended", return_value=True):
+            frappe_doc, _zendesk_id, _requester = self.frappe_style()._build_single_ticket_docs(doc, {}, {}, comments)
+        self.assertEqual(frappe_doc["last_customer_response"], local(utc(2026, 1, 1, 9)))
+        self.assertEqual(frappe_doc[targets.DIRECT_CLOSED_ON], modified)
+        self.assertEqual(frappe_doc[targets.SATISFACTION_OFFERED], 1)
+
+
+class TestAttachmentCopies(UnitTestCase):
+    """`ticket attachments` puts each file where the ticket step put its comment."""
+
+    def migration(self, **attrs):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.attachments import AttachmentMigration
+
+        return bare(AttachmentMigration, profile=DUMMY, **attrs)
+
+    def test_a_comment_with_no_public_flag_is_the_internal_note_on_its_site_ticket(self):
+        def get_all(doctype, filters, fields=None, pluck=None):
+            if doctype == "HD Ticket Comment" and "301" in filters["name"][1]:
+                return [frappe._dict(name="301", ticket="9001")] if fields else ["301"]
+            return []
+
+        attachment = {"id": 77, "file_name": "a.png", "content_url": "https://dummy.zendesk.com/attachments/a"}
+        with patch.object(frappe, "get_all", side_effect=get_all):
+            items = self.migration().missing([(301, 5, None, [attachment])])
+        self.assertEqual(
+            [(item["doctype"], item["docname"], item["ticket"]) for item in items],
+            [("HD Ticket Comment", "301", "9001")],
+        )
+
+    def test_credentials_are_never_sent_over_plain_http(self):
+        migration = self.migration(config={"zendesk": {"email": "admin@example.test", "token": "secret"}})
+        self.assertIsNotNone(migration.auth_for("https://dummy.zendesk.com/attachments/token/a"))
+        self.assertIsNone(migration.auth_for("http://dummy.zendesk.com/attachments/token/a"))
+        self.assertIsNone(migration.auth_for("https://elsewhere.example/attachments/token/a"))
+
+
+class TestCommentEdgeCases(UnitTestCase):
+    """Comments and inline images as the export can really hold them."""
+
+    def test_a_comment_without_a_creation_time_does_not_stop_the_page(self):
+        def comment(comment_id, created_at):
+            return {"id": comment_id, "public": True, "author_id": 2, "created_at": created_at, "html_body": "x"}
+
+        rows, _ = ticket_migration().build_communications(
+            [comment(301, utc(2026, 1, 1, 9)), comment(302, None)], 7, "Subject", CUSTOMER, []
+        )
+        self.assertEqual([row["name"] for row in rows["Communication"]], ["302", "301"])
+
+    def test_inline_images_quoted_either_way_with_entities_decoded(self):
+        body = (
+            "<p><img alt='a' src='https://dummy.zendesk.com/attachments/token/a/?name=a.png&amp;x=1'>"
+            '<IMG data-src="https://other.example/b.png" SRC="https://dummy.zendesk.com/attachments/token/b/?name=b.png">'
+            "</p>"
+        )
+        self.assertEqual(
+            ticket_migration().extract_url_img_tag(body),
+            [
+                "https://dummy.zendesk.com/attachments/token/a/?name=a.png&x=1",
+                "https://dummy.zendesk.com/attachments/token/b/?name=b.png",
+            ],
+        )
+
+    def test_downloads_only_from_the_accounts_hosts_under_a_safe_file_name(self):
+        migration = ticket_migration(config={"zendesk": {"email": "admin@example.test", "token": "secret"}})
+        with patch("requests.get", return_value=response(200, b"data")) as get:
+            with self.assertRaises(ValueError):
+                migration._download_attachment("https://elsewhere.example/attachments/token/a/?name=a.png")
+            get.assert_not_called()
+            downloaded = migration._download_attachment(
+                "https://dummy.zendesk.com/attachments/token/a/?name=../../site_config.json"
+            )
+        self.assertEqual(downloaded, ("site_config.json", b"data"))
+
+    def test_a_failed_download_is_logged(self):
+        from unittest.mock import MagicMock
+
+        migration = ticket_migration(config={"zendesk": {"email": "admin@example.test", "token": "secret"}})
+        migration._logger = MagicMock()
+        with patch("requests.get", return_value=response(404)):
+            self.assertIsNone(migration._download_attachment("https://dummy.zendesk.com/attachments/token/a/"))
+        migration._logger.warning.assert_called_once()
+
+
+class TestRunSelection(UnitTestCase):
+    """The run's filters select what collision checks, backfills and range jobs look at."""
+
+    def test_collisions_are_checked_only_for_the_selected_tickets(self):
+        from unittest.mock import MagicMock
+
+        executed = []
+        cursor = MagicMock()
+        cursor.__enter__.return_value = cursor
+        cursor.fetchall.return_value = []
+        cursor.execute.side_effect = lambda query, params: executed.append(params)
+        migration = ticket_migration(status="open", collection_name="zendesk_incremental_tickets")
+        migration.postgres_conn = MagicMock()
+        migration.postgres_conn.cursor.return_value = cursor
+        self.assertTrue(migration.check_collisions())
+        self.assertEqual(executed, [[None, None, "open"]])
+
+    def test_tag_and_follower_backfills_follow_the_filters(self):
+        from unittest.mock import MagicMock
+
+        migration = ticket_migration(
+            only_tags=True,
+            only_follower=True,
+            only_files=False,
+            only_missing=False,
+            only_missing_communications=False,
+            skip_setup=True,
+            collection_name="zendesk_incremental_tickets",
+        )
+        migration.postgres_conn = MagicMock()
+        with (
+            patch(f"{TICKET_MODULE}.unmapped_values", return_value=""),
+            patch.object(TicketMigration, "add_tags") as add_tags,
+            patch.object(TicketMigration, "add_follower") as add_follower,
+            patch.object(TicketMigration, "log_unknown_users"),
+        ):
+            migration.migrate()
+        add_tags.assert_called_once_with(apply_filters=True)
+        add_follower.assert_called_once_with(apply_filters=True)
+
+    def test_a_range_job_gone_from_the_queue_unfinished_is_reported(self):
+        from unittest.mock import MagicMock
+
+        finished = MagicMock()
+        finished.get_status.return_value = "finished"
+        states = [
+            frappe._dict(job="tickets|status=|updated=..|ids=1..10", rows_done=4, finished=0),
+            frappe._dict(job="tickets|status=|updated=..|ids=11..20", rows_done=10, finished=1),
+        ]
+        migration = ticket_migration(on_page=None)
+        migration.count_tickets = lambda: 20
+        migration._logger = MagicMock()
+        with (
+            patch(
+                "frappe.utils.background_jobs.get_job",
+                side_effect=lambda job_id: finished if job_id.endswith("-11-20") else None,
+            ),
+            patch(f"{TICKET_MODULE}.checkpoints", return_value=states),
+            patch.object(frappe.db, "commit"),
+            patch("time.sleep"),
+        ):
+            migration.wait_for_ranges(
+                [(1, 10), (11, 20)],
+                ["zendesk-helpdesk-migrator-tickets-1-10", "zendesk-helpdesk-migrator-tickets-11-20"],
+            )
+        migration._logger.error.assert_called_once()
+        self.assertEqual(migration._logger.error.call_args.args[1], ["1..10"])
+
+
+class TestReconcileRunMissing(UnitTestCase):
+    """Reconciliation finds a ticket `ticket run-missing` inserted under its Frappe name."""
+
+    def test_a_renamed_ticket_is_compared_under_its_frappe_name(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration import reconcile
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket import migrate_frappe_style
+
+        created = utc(2026, 1, 1, 9)
+
+        class Planner:
+            def rows(self, query, params):
+                return [(5, "Payout question", "open", None, created, CUSTOMER, True, 2, 0, 0, 0)]
+
+        ticket = frappe._dict(
+            subject="Payout question",
+            status=DUMMY.status_map["open"][0],
+            priority=DUMMY.priority_map.get(""),
+            creation=local(created),
+            raised_by=CUSTOMER,
+        )
+
+        def get_all(doctype, filters, pluck=None):
+            # The source note that run-missing adds is the ticket's only internal comment.
+            return ["source-note"] if doctype == "HD Ticket Comment" and filters["reference_ticket"] == "9001" else []
+
+        with (
+            patch.object(migrate_frappe_style, "load_id_map", return_value={"5": "9001"}),
+            patch.object(
+                frappe.db,
+                "get_value",
+                side_effect=lambda doctype, name, *args, **kwargs: ticket if name == "9001" else None,
+            ),
+            patch.object(frappe, "get_all", side_effect=get_all),
+            patch.object(frappe.db, "count", return_value=0),
+        ):
+            result = reconcile.sample_tickets(Planner(), 1)
+        self.assertEqual(result, {"checked": 1, "mismatches": []})
+
+
+class TestErrorFile(UnitTestCase):
+    """The error CSV: a header row, then the rows, with minimal quoting."""
+
+    def test_written_file_content(self):
+        import os
+        import tempfile
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.csv_generator import CSVGenerator
+
+        with tempfile.TemporaryDirectory() as directory:
+            errors = CSVGenerator(
+                columns=["record_id", "error", "record_data"], filename="errors", output_dir=directory, buffer_size=2
+            )
+            errors.add_row([1, 'a, "b"', None])
+            errors.add_row(["x", "line\nbreak", '{"k": 1}'])
+            errors.add_row([3, "plain", ""])
+            errors.force_flush()
+            with open(errors.filepath, "rb") as written:
+                content = written.read()
+        lines = ["record_id,error,record_data", '1,"a, ""b""",', 'x,"line\nbreak","{""k"": 1}"', "3,plain,"]
+        self.assertEqual(content, (os.linesep.join(lines) + os.linesep).encode())
+
+
+class TestCommentContent(UnitTestCase):
+    """Comment HTML is stored as Frappe stores a Text Editor value."""
+
+    def test_scripts_and_event_handlers_are_removed(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate import comment_content
+
+        html = '<p onclick="steal()">Hi<script>steal()</script></p><img src="x" onerror="steal()">'
+        stored = comment_content({"html_body": html})
+        self.assertNotIn("script", stored)
+        self.assertNotIn("onclick", stored)
+        self.assertNotIn("onerror", stored)
+        self.assertIn("<p>Hi", stored)
+
+    def test_plain_text_is_kept_as_it_is(self):
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.ticket.migrate import comment_content
+
+        self.assertEqual(comment_content({"html_body": "a & b"}), "a & b")
+        self.assertEqual(comment_content({"html_body": None}), "")
+
+    def test_built_rows_hold_the_sanitised_html(self):
+        comment = {"id": 1, "public": True, "html_body": "<p>Hi<script>x()</script></p>", "created_at": None}
+        rows, _ = ticket_migration().build_communications([comment], "5", "Subject", None, [])
+        self.assertNotIn("script", rows["Communication"][0]["content"])

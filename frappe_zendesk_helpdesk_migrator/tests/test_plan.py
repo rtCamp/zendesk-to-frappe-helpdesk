@@ -349,3 +349,47 @@ class TestMacrosMigratedBefore(StepTestCase):
                 f"UPDATE `tab{targets.MACRO}` SET name = %s WHERE name = %s", (macro_name(zendesk_id), legacy)
             )
             frappe.db.commit()
+
+
+class TestPlannerRuleUsers(UnitTestCase):
+    """The rule and view steps plan with the users the agents and customers steps create, as apply runs them,
+    and close their export connections."""
+
+    def planner(self):
+        planner = Planner(conn=None)
+        planner.seen["User"] = {"agent@example.test", "not an email"}
+        return planner
+
+    def test_rule_steps_see_the_planned_users(self):
+        from unittest.mock import MagicMock
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.automation import migrate as automation_step
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.triggers import migrate as trigger_step
+
+        for module, name, plan_step in (
+            (trigger_step, "TriggerMigration", "plan_triggers"),
+            (automation_step, "AutomationMigration", "plan_automations"),
+        ):
+            step = MagicMock()
+            step.return_value.translatable_ids.return_value = set()
+            step.return_value.left_out_items = []
+            with (
+                self.subTest(name),
+                patch.object(targets, "extended", return_value=True),
+                patch.object(module, name, step),
+            ):
+                getattr(self.planner(), plan_step)()
+                step.assert_called_once_with(dry_run=True, planned_users={"agent@example.test"})
+                step.return_value.postgres_conn.close.assert_called_once()
+
+    def test_the_views_step_sees_the_planned_users(self):
+        from unittest.mock import MagicMock
+
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.views import migrate as views_step
+
+        step = MagicMock()
+        step.return_value.iter_views.return_value = []
+        with patch.object(targets, "extended", return_value=True), patch.object(views_step, "ViewsMigration", step):
+            self.planner().plan_views()
+        step.assert_called_once_with(dry_run=True, planned_users={"agent@example.test"})
+        step.return_value.postgres_conn.close.assert_called_once()

@@ -1,6 +1,6 @@
+import csv
 import os
 
-import pandas as pd
 from frappe.utils import get_site_path
 
 
@@ -49,10 +49,14 @@ class CSVGenerator:
                 print(f"Deleted old CSV file: {filepath}")
 
         if not os.path.exists(filepath):
-            header_df = pd.DataFrame([], columns=self.columns)
-            header_df.to_csv(filepath, index=False, encoding=self.encoding)
+            self._write(filepath, "w", [self.columns])
 
         return filepath
+
+    def _write(self, filepath: str, mode: str, rows: list) -> None:
+        """Write *rows* with minimal quoting, an empty cell for None and the platform's line separator."""
+        with open(filepath, mode, newline="", encoding=self.encoding) as csv_file:
+            csv.writer(csv_file, lineterminator=os.linesep).writerows(rows)
 
     def add_row(self, row: list):
         """Add a single row to the buffer, writing the buffer out when it is full."""
@@ -69,9 +73,7 @@ class CSVGenerator:
         if not self.buffer:
             return
 
-        buffer_df = pd.DataFrame(self.buffer, columns=self.columns)
-
-        buffer_df.to_csv(self.filepath, mode="a", header=False, index=False, encoding=self.encoding)
+        self._write(self.filepath, "a", self.buffer)
 
         print(f"Flushed {len(self.buffer)} rows to {self.filepath}")
 

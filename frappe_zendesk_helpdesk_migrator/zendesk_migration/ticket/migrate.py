@@ -1,5 +1,7 @@
+import html
 import json
 import mimetypes
+import os
 import random
 import re
 import time
@@ -11,6 +13,7 @@ import frappe
 from frappe import db, get_doc, session
 from frappe import scrub as frappe_scrub
 from frappe.utils import convert_utc_to_system_timezone, get_datetime, get_time, getdate
+from frappe.utils.html_utils import sanitize_html
 from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 from rich.progress import Progress
@@ -86,6 +89,18 @@ def local_datetime(value):
     return convert_utc_to_system_timezone(get_datetime(value)).replace(tzinfo=None)
 
 
+def comment_order(comment: dict):
+    """Sort key that orders comments by creation time, with any comment that has none first."""
+    created_at = comment.get("created_at")
+    return (created_at is not None, created_at if created_at is not None else 0)
+
+
+def safe_file_name(name: str) -> str:
+    """The last part of *name*, so a file name taken from a URL cannot point outside the files folder."""
+    name = os.path.basename(name.replace("\\", "/")).replace("\x00", "")
+    return name if name.strip(".") else "attachment"
+
+
 def _numeric_ids(ids) -> list[int]:
     """The ids that are whole numbers, as integers for the source's integer id columns."""
     return [int(ticket_id) for ticket_id in ids if str(ticket_id).isdigit()]
@@ -126,6 +141,18 @@ def unmapped_values(cursor, table: str, profile) -> str:
         return ""
     columns = " and ".join(problem.split()[0] for problem in problems)
     return f"Tickets use values with no Helpdesk {columns}: {'; '.join(problems)}. Map them in values."
+
+
+def comment_content(comment: dict) -> str:
+    """A comment's HTML as Frappe stores a Text Editor value, with scripts and unsafe attributes removed.
+
+    The rows are bulk inserted, which skips the sanitising Frappe applies on a normal insert, and Helpdesk
+    renders Communication content in an unsandboxed iframe on the site's own origin.
+    """
+    html = comment.get("html_body") or ""
+    if "<" not in html and ">" not in html:
+        return html
+    return sanitize_html(html, linkify=True)
 
 
 def triage_fields(triage: dict) -> dict:
@@ -533,23 +560,25 @@ class TicketMigration(ZendeskMigrationBase):
     # Ticket id collisions
     # ------------------------------------------------------------------
 
-    def find_collisions(self) -> list[int]:
+    def find_collisions(self, conditions: list | None = None, params: list | None = None) -> list[int]:
         """Source ticket ids that the site already uses for a different ticket.
 
         A migrated ticket keeps Zendesk's created_at as its creation, to the microsecond, so a local
         ticket with a Zendesk id and another creation time is not that Zendesk ticket. Source ids are
-        read in pages and looked up by primary key, whatever type the site's ticket names have.
+        read in pages and looked up by primary key, whatever type the site's ticket names have. Only the
+        source tickets that match the WHERE terms *conditions* are checked.
         """
         collisions = []
         last = None
+        query = sql.SQL("SELECT id, created_at FROM {} WHERE (%s IS NULL OR id > %s)").format(
+            sql.Identifier(self.collection_name)
+        )
+        for condition in conditions or []:
+            query += sql.SQL(" AND ") + condition
+        query += sql.SQL(" ORDER BY id LIMIT 10000")
         while True:
             with self.postgres_conn.cursor() as cursor:
-                cursor.execute(
-                    sql.SQL(
-                        "SELECT id, created_at FROM {} WHERE (%s IS NULL OR id > %s) ORDER BY id LIMIT 10000"
-                    ).format(sql.Identifier(self.collection_name)),
-                    [last, last],
-                )
+                cursor.execute(query, [last, last, *(params or [])])
                 page = cursor.fetchall()
             if not page:
                 break
@@ -563,8 +592,9 @@ class TicketMigration(ZendeskMigrationBase):
         return collisions
 
     def check_collisions(self) -> bool:
-        """Apply --on-collision before writing anything. Returns False when the run must stop."""
-        collisions = self.find_collisions()
+        """Apply --on-collision to the tickets this run selects, before writing anything. Returns False when
+        the run must stop."""
+        collisions = self.find_collisions(*self._ticket_filters(resume=False))
         if not collisions:
             return True
         message = (
@@ -605,9 +635,9 @@ class TicketMigration(ZendeskMigrationBase):
 
         if is_backfill:
             if self.only_tags:
-                self.add_tags()
+                self.add_tags(apply_filters=True)
             if self.only_follower:
-                self.add_follower()
+                self.add_follower(apply_filters=True)
             if self.only_files:
                 self.add_files_from_url()
             if self.only_missing:
@@ -813,11 +843,22 @@ class TicketMigration(ZendeskMigrationBase):
                 self.on_page()
             if not running:
                 break
-        failed = [f"{low}..{high}" for (low, high), status in states.items() if status == "failed"]
+        # A job that failed, was stopped or has expired from the queue leaves its checkpoint unfinished. A
+        # range job marks its checkpoint finished as its last step.
+        finished = {checkpoint.job for checkpoint in checkpoints("tickets|") if checkpoint.finished}
+        failed = [
+            f"{low}..{high}"
+            for low, high in ranges
+            if states[(low, high)] == "failed" or self.range_checkpoint_job(low, high) not in finished
+        ]
         if failed:
             self._logger.error(
                 "Range job(s) %s failed; see the worker log. Run the same command again to resume them.", failed
             )
+
+    def range_checkpoint_job(self, low: int, high: int) -> str:
+        """The checkpoint key of the range job for ids *low* to *high*."""
+        return self.checkpoint_job().rsplit("|ids=", 1)[0] + f"|ids={low}..{high}"
 
     @staticmethod
     def _in_ranges(job, ranges):
@@ -840,7 +881,10 @@ class TicketMigration(ZendeskMigrationBase):
         rows: dict[str, list[dict]] = defaultdict(list)
         url_attachments: dict = {}
 
-        for doc in data:
+        for source in data:
+            # A copy, because the source keys are popped below and a page retried after a deadlock is
+            # built again from the same dicts.
+            doc = dict(source)
             ticket_name = doc["name"]
             customer = self.get_customer(doc.get("requester"))
             assigned_to = doc.pop("assignee", None)
@@ -1456,7 +1500,7 @@ class TicketMigration(ZendeskMigrationBase):
         notification_by_comment = {}
         for notification in notifications:
             notification_by_comment.setdefault(str(notification.get("comment_id")), notification)
-        comments = sorted(comments, key=lambda comment: comment.get("created_at", ""))
+        comments = sorted(comments, key=comment_order)
         for comment in comments:
             is_public = comment.get("public", True)
             author_id = str(comment.get("author_id"))
@@ -1473,7 +1517,7 @@ class TicketMigration(ZendeskMigrationBase):
                         "doctype": doctype,
                         "modified_by": author,
                         "owner": author,
-                        "content": comment.get("html_body") or "",
+                        "content": comment_content(comment),
                         "creation": created_at,
                         "modified": created_at,
                         "commented_by": author,
@@ -1499,7 +1543,7 @@ class TicketMigration(ZendeskMigrationBase):
                     {
                         "name": docname,
                         "communication_type": "Communication",
-                        "content": comment.get("html_body") or "",
+                        "content": comment_content(comment),
                         "doctype": doctype,
                         "communication_medium": "Email",
                         "sender": sender,
@@ -1636,9 +1680,7 @@ class TicketMigration(ZendeskMigrationBase):
                     attachment_batch = []
                     for doc in data:
                         ticket_name = str(doc["name"])
-                        comments = sorted(
-                            comment_map.get(ticket_name, []), key=lambda comment: comment.get("created_at", "")
-                        )
+                        comments = sorted(comment_map.get(ticket_name, []), key=comment_order)
                         for comment in comments:
                             doctype = "Communication" if comment.get("public", True) else "HD Ticket Comment"
                             docname = str(comment.get("id"))
@@ -1654,9 +1696,7 @@ class TicketMigration(ZendeskMigrationBase):
                     work_items: list[tuple[str, str, str]] = []
                     for doc in data:
                         ticket_name = str(doc["name"])
-                        comments = sorted(
-                            comment_map.get(ticket_name, []), key=lambda comment: comment.get("created_at", "")
-                        )
+                        comments = sorted(comment_map.get(ticket_name, []), key=comment_order)
                         for comment in comments:
                             if not comment.get("public", True):
                                 continue
@@ -1716,24 +1756,38 @@ class TicketMigration(ZendeskMigrationBase):
         self._logger.info("Completed URL attachment migration.")
 
     def extract_url_img_tag(self, html_content: str) -> list[str]:
-        """Extract image URLs from HTML content."""
-        return re.findall(r'<img [^>]*src="([^"]+)"', html_content)
+        """Extract image URLs from HTML content, quoted either way, with HTML entities such as &amp; decoded."""
+        return [
+            html.unescape(double or single)
+            for double, single in re.findall(
+                r"""<img\s[^>]*?(?<=\s)src\s*=\s*(?:"([^"]+)"|'([^']+)')""", html_content, re.IGNORECASE
+            )
+        ]
 
     def _download_attachment(self, url: str) -> tuple[str, bytes] | None:
-        """Fetch one attachment URL and return (file_name, content). Does not touch the database."""
+        """Fetch one attachment URL and return (file_name, content). Does not touch the database.
+
+        The Zendesk credentials go only to https attachment URLs on the account's own hosts; any other URL
+        raises. A response other than 200 is logged and returns None.
+        """
         from urllib.parse import parse_qs, urlparse
 
         import requests
 
+        if not url.startswith(self.profile.attachment_url_prefixes):
+            raise ValueError(f"{url} is not an attachment URL on the account's hosts (zendesk.hosts)")
         email = self.config.get("zendesk", {}).get("email")
         api_token = self.config.get("zendesk", {}).get("token")
         auth = (f"{email}/token", api_token)
 
-        query = parse_qs(urlparse(url).query)
-        file_name = query.get("name", [None])[0] or url.split("/")[-1]
+        parsed = urlparse(url)
+        file_name = safe_file_name(parse_qs(parsed.query).get("name", [None])[0] or parsed.path.rstrip("/"))
 
         with requests.get(url, auth=auth, timeout=60) as response:
             if response.status_code != 200:
+                self._logger.warning(
+                    "Attachment %s not downloaded: Zendesk answered HTTP %s", url, response.status_code
+                )
                 return None
             return file_name, response.content
 

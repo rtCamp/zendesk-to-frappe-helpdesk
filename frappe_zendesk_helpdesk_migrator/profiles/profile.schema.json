@@ -97,7 +97,7 @@
       "additionalProperties": false,
       "properties": {
         "skip_conditions": {
-          "description": "Condition fields left out of migrated rules (a prefix matches too).",
+          "description": "Condition fields whose rules are left out whole (a prefix matches too).",
           "type": "array",
           "items": {"type": "string"}
         },

@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 from frappe import _dict, db, session
 from frappe.utils import convert_utc_to_system_timezone, get_datetime
 from rich.progress import Progress
@@ -134,8 +136,10 @@ class CustomerMigration(ZendeskMigrationBase):
     @staticmethod
     def customer_name(name: str, email: str, duplicates: set[str]) -> str:
         """Customer name, with the profile's customers.duplicate_name_suffix (" ({email})" by default)
-        appended when the plain name is not unique."""
+        appended when the plain name is not unique. A user without a name gets a customer named by the email."""
         name = (name or "")[:140]
+        if not name.strip():
+            return email[:140]
         if name not in duplicates:
             return name
         suffix = active_profile().duplicate_name_suffix.replace("{email}", email)
@@ -164,21 +168,30 @@ class CustomerMigration(ZendeskMigrationBase):
 
         self._logger.info("Starting migration of customers. Count {0}".format(total))
 
-        # Records already on the site are skipped, so a second run adds no copies.
-        existing_users: set[str] = set(db.get_all("User", pluck="name"))
+        # Records already on the site are skipped, so a second run adds no copies. MariaDB compares names
+        # without regard to case, so the emails are compared lower-cased.
+        existing_users: set[str] = {name.lower() for name in db.get_all("User", pluck="name")}
         # Each end user is a Contact named by their email that links to their HD Customer.
-        existing_contacts: set[str] = set(db.get_all("Contact", pluck="name"))
-        existing_customers: set[str] = customer_emails()
+        existing_contacts: set[str] = {name.lower() for name in db.get_all("Contact", pluck="name")}
+        existing_customers: set[str] = {email.lower() for email in customer_emails() if email}
         duplicate_names = self._duplicate_customer_names()
         # Helpdesk's portal role (Portal Settings' default role), which lets a customer see their tickets.
         customer_role = CUSTOMER_ROLE if db.exists("Role", CUSTOMER_ROLE) else None
         existing_unsubscribes: set[str] = (
-            set(db.get_all("Email Unsubscribe", filters={"global_unsubscribe": 1}, pluck="email"))
+            {
+                email.lower()
+                for email in db.get_all("Email Unsubscribe", filters={"global_unsubscribe": 1}, pluck="email")
+                if email
+            }
             if self.migrate_unsubscribe
             else set()
         )
 
-        with self.managed_indexes("User", "HD Customer", "Notification Settings"):
+        # A dry run writes nothing, so it leaves the indexes alone.
+        indexes = (
+            nullcontext() if self.dry_run else self.managed_indexes("User", "HD Customer", "Notification Settings")
+        )
+        with indexes:
             with Progress() as progress:
                 task = progress.add_task("[cyan]Migrating customers...", total=total)
 
@@ -195,6 +208,7 @@ class CustomerMigration(ZendeskMigrationBase):
                     for doc in self.get_data(start=current_start, limit=page_size):
                         processed += 1
                         email = doc.get("email")
+                        key = email.lower()
                         enabled = doc.get("active", False)
                         suspended = doc.get("suspended", False)
                         name = (doc.get("name") or "")[0:140]
@@ -225,7 +239,7 @@ class CustomerMigration(ZendeskMigrationBase):
                         }
                         frappe_doc = _dict(frappe_doc)
 
-                        if email not in existing_users:
+                        if key not in existing_users:
                             user_batch.append(frappe_doc)
                             notification_settings_batch.append(
                                 self._prepare_notification_setting_for_user(frappe_doc.name)
@@ -233,7 +247,7 @@ class CustomerMigration(ZendeskMigrationBase):
                             if customer_role:
                                 role_batch.append(self._customer_role(email, customer_role))
 
-                        if email not in existing_customers:
+                        if key not in existing_customers:
                             customer_name = self.customer_name(name, email, duplicate_names)
                             stamps = {
                                 "modified_by": session.user,
@@ -254,7 +268,7 @@ class CustomerMigration(ZendeskMigrationBase):
                                     **stamps,
                                 }
                             )
-                            if email not in existing_contacts:
+                            if key not in existing_contacts:
                                 contact_batch.append(
                                     {
                                         "doctype": "Contact",
@@ -297,7 +311,7 @@ class CustomerMigration(ZendeskMigrationBase):
                                 }
                             )
 
-                        if self.migrate_unsubscribe and doc.get("email_opt_out") and email not in existing_unsubscribes:
+                        if self.migrate_unsubscribe and doc.get("email_opt_out") and key not in existing_unsubscribes:
                             unsubscribe_batch.append(
                                 {
                                     "doctype": "Email Unsubscribe",
@@ -312,23 +326,23 @@ class CustomerMigration(ZendeskMigrationBase):
 
                     if user_batch:
                         self.bulk_insert(user_batch)
-                        existing_users.update(u["name"] for u in user_batch)
+                        existing_users.update(u["name"].lower() for u in user_batch)
                     if role_batch:
                         self.bulk_insert(role_batch, doctype="Has Role")
                     if customer_batch:
                         self.bulk_insert(customer_batch, doctype="HD Customer")
-                        existing_customers.update(c["email_id"] for c in customer_batch)
+                        existing_customers.update(c["email_id"].lower() for c in customer_batch)
                     if contact_batch:
                         self.bulk_insert(contact_batch, doctype="Contact")
                         self.bulk_insert(contact_email_batch, doctype="Contact Email")
-                        existing_contacts.update(c["name"] for c in contact_batch)
+                        existing_contacts.update(c["name"].lower() for c in contact_batch)
                     if member_batch:
                         self.bulk_insert(member_batch, doctype="HD Customer Member")
                     if notification_settings_batch:
                         self.bulk_insert(notification_settings_batch, doctype="Notification Settings")
                     if unsubscribe_batch:
                         self.bulk_insert(unsubscribe_batch, doctype="Email Unsubscribe")
-                        existing_unsubscribes.update(u["email"] for u in unsubscribe_batch)
+                        existing_unsubscribes.update(u["email"].lower() for u in unsubscribe_batch)
                     db.commit()  # nosemgrep
 
                     progress.update(task, advance=processed)

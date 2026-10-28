@@ -596,3 +596,31 @@ class TestTicketClean(StepTestCase):
         )
         clean_ticket_data()
         self.assertEqual({doctype: row_count for doctype, row_count in ticket_side_counts().items() if row_count}, {})
+
+
+class TestRunMissingAssignments(StepTestCase):
+    """A ticket `ticket run-missing` inserts with an assignee gets the assignee's ToDo, as `ticket run` writes."""
+
+    def setUp(self):
+        ensure_people(self.src)
+        clean_tickets()
+        self.assertEqual(migrate_tickets(self), 0)
+        reset_ticket_sequence()
+
+    def test_assigned_tickets_get_a_todo(self):
+        self.assertEqual(
+            self.run_step(TicketFrappeStyleMigration, status=RUN_MISSING_STATUS, save_files_from_url=False), 0
+        )
+        with open(frappe.get_site_path("zendesk_ticket_id_map.jsonl")) as id_map:
+            names = [json.loads(line)["frappe_name"] for line in id_map if line.strip()]
+        assigned = frappe.get_all("HD Ticket", {"name": ["in", names], "_assign": ["is", "set"]}, pluck="name")
+        self.assertTrue(assigned)
+        todos = frappe.get_all(
+            "ToDo", {"reference_type": "HD Ticket", "reference_name": ["in", names]}, pluck="reference_name"
+        )
+        self.assertEqual(sorted(todos), sorted(assigned))
+
+    def tearDown(self):
+        path = frappe.get_site_path("zendesk_ticket_id_map.jsonl")
+        if os.path.exists(path):
+            os.remove(path)

@@ -76,15 +76,16 @@ OPERATOR_TRANSLATION = {
 POSITIVE_OPERATORS = {"=", "in"}
 NEGATIVE_OPERATORS = {"!=", "not in"}
 
-# Best-effort mapping from a Zendesk hour count on `updated_at` to the closest Frappe timespan.
-# Each value is (less_than_timespan, greater_than_timespan).
-_HOURS_TIMESPAN_MAP: dict[int, tuple[str, str]] = {
-    24: ("today", "yesterday"),
-    48: ("last week", "last week"),
-    168: ("last week", "last month"),
-    720: ("last month", "last 6 months"),
-    4320: ("last 6 months", "last year"),
-    8760: ("last year", "last year"),
+# Zendesk "less than N hours" -> the Frappe timespan closest to the last N hours. A Frappe timespan is a range
+# of whole days: "today" starts at midnight, "last 7 days" seven days before today, and "last week" is the
+# calendar week before this one. So only "today" and the "last N days" spans reach up to now, and none is
+# exactly N hours. "Greater than N hours" has no timespan at all, because every timespan is a closed range.
+_HOURS_TIMESPAN_MAP: dict[int, str] = {
+    24: "today",
+    168: "last 7 days",
+    336: "last 14 days",
+    720: "last 30 days",
+    2160: "last 90 days",
 }
 
 
@@ -141,6 +142,8 @@ class ViewsMigration(ZendeskMigrationBase):
         kwargs.setdefault("user_collection_name", "zendesk_incremental_users")
         kwargs.setdefault("ticket_fields_collection_name", "zendesk_ticket_fields")
         kwargs.setdefault("left_out_items", [])
+        # Emails of the users an earlier step of the same plan creates, which count as on the site.
+        kwargs.setdefault("planned_users", set())
         super().__init__(DOCTYPE, **kwargs)
         self.unmapped_group_ids: set[str] = set()
         self._hd_status_order: list[tuple[int, str]] = []
@@ -170,7 +173,12 @@ class ViewsMigration(ZendeskMigrationBase):
         from psycopg2 import sql
 
         with self.postgres_conn.cursor() as cursor:
-            cursor.execute(sql.SQL("SELECT id, email FROM {}").format(sql.Identifier(self.user_collection_name)))
+            # The export may hold several rows of a user. The latest one gives the email.
+            cursor.execute(
+                sql.SQL(
+                    "SELECT DISTINCT ON (id) id, email FROM {} ORDER BY id, updated_at DESC NULLS LAST, ctid DESC"
+                ).format(sql.Identifier(self.user_collection_name))
+            )
             self.user_id_map = {str(row[0]): row[1] if valid_email(row[1]) else None for row in cursor.fetchall()}
 
     def get_data(self, start: int | None = None, limit: int | None = None):
@@ -299,8 +307,7 @@ class ViewsMigration(ZendeskMigrationBase):
         if op is None:
             raise Untranslatable(f"operator {raw_op!r} on {field}")
 
-        # A numeric updated_at value counts hours since the last update. Both directions map to the nearest
-        # timespan bucket.
+        # A numeric updated_at value counts hours since the last update.
         if field == "updated_at" and raw_op in ("less_than", "greater_than"):
             try:
                 hours = int(value)
@@ -312,12 +319,7 @@ class ViewsMigration(ZendeskMigrationBase):
 
         # An HD View filter cannot compare statuses with < or >, so a status range becomes an `in` list of
         # the statuses in Zendesk's order.
-        if field in ("status", "custom_status_id") and raw_op in (
-            "less_than",
-            "greater_than",
-            "less_than_equal",
-            "greater_than_equal",
-        ):
+        if field in ("status", "custom_status_id") and raw_op in ("less_than", "greater_than"):
             expanded = active_profile().status_range(raw_op, value)
             if not expanded:
                 raise Untranslatable(f"status {raw_op} {value!r}: no matching statuses")
@@ -359,13 +361,20 @@ class ViewsMigration(ZendeskMigrationBase):
         return ("_user_tags", "like" if raw_op == "includes" else "not like", f"%{tags[0]}%"), None
 
     def _timespan(self, hours, raw_op, label):
-        entry = _HOURS_TIMESPAN_MAP.get(hours)
-        warning = None
-        if entry is None:
-            nearest = min(_HOURS_TIMESPAN_MAP, key=lambda bucket_hours: abs(bucket_hours - hours))
-            entry = _HOURS_TIMESPAN_MAP[nearest]
-            warning = f"{label} {raw_op} {hours}h approximated as nearest timespan bucket ({nearest}h)"
-        return (entry[0] if raw_op == "less_than" else entry[1]), warning
+        """(timespan, warning) for "less than *hours*". Raises Untranslatable for "greater than"."""
+        from frappe.utils import get_timespan_date_range
+
+        if raw_op != "less_than":
+            raise Untranslatable(f"{label} {raw_op} {hours}h: no Helpdesk filter reaches back without limit")
+        # Older Frappe versions lack the "last N days" timespans and return no range for them.
+        known = {
+            bucket_hours: timespan
+            for bucket_hours, timespan in _HOURS_TIMESPAN_MAP.items()
+            if get_timespan_date_range(timespan)
+        }
+        nearest = min(known, key=lambda bucket_hours: abs(bucket_hours - hours))
+        timespan = known[nearest]
+        return timespan, f"{label} {raw_op} {hours}h approximated as timespan {timespan!r}"
 
     def _status_age(self, field, raw_op, value):
         """Filter for the hours since a status.
@@ -573,6 +582,9 @@ class ViewsMigration(ZendeskMigrationBase):
                     values = [filter_value]
             else:
                 values = [entry]
+            if field == "_assign" and isinstance(entry, list) and entry[0] in ("like", "not like"):
+                # An assignee filter matches the user inside the `_assign` list, as %user%.
+                values = [str(value).strip("%") for value in values]
             for value in values:
                 issue = self._validate_single_value(field, value)
                 if issue:
@@ -665,7 +677,7 @@ class ViewsMigration(ZendeskMigrationBase):
         owner = {}
         if restriction.get("type") == "User":
             email = self.user_id_map.get(str(restriction.get("id")))
-            if not email or not frappe.db.exists("User", email):
+            if not email or not (email in getattr(self, "planned_users", ()) or frappe.db.exists("User", email)):
                 raise Untranslatable(f"personal view of user {restriction.get('id')}, who is not on the site")
             owner = {"user": email}
         return {"public": 0, **owner, **no_team_restriction}

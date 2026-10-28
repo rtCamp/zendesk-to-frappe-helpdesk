@@ -304,3 +304,27 @@ class TestInitReproducesTheDummyProfile(StepTestCase):
             self.assertEqual(load_profile(handle.name).data, dummy)
         finally:
             os.remove(handle.name)
+
+
+class TestDiscoverRulesKeptAsText(UnitTestCase):
+    def test_rules_whose_json_is_text_are_read(self):
+        import json
+
+        discovery = object.__new__(Discovery)
+        discovery.present = {"triggers", "automations", "macros", "views"}
+        conditions = json.dumps({"all": [{"field": "custom_status_id", "operator": "is", "value": 5}], "any": []})
+        actions = json.dumps([{"field": "comment_value", "value": "Hi {{ticket.requester.name}}"}])
+        execution = json.dumps({"columns": [{"id": "subject"}]})
+
+        def rows(query, params=None):
+            for column, value in (("conditions", conditions), ("actions", actions), ("execution", execution)):
+                if f"SELECT {column} " in query:
+                    return [(value,)]
+            return []
+
+        discovery.rows = rows
+        rules = discovery.rules()
+        self.assertEqual(rules["condition_fields"], {"custom_status_id": 3})
+        self.assertEqual(rules["custom_status_ids"], {"5": 3})
+        self.assertEqual(rules["placeholders"]["macros"], {"ticket.requester.name": 1})
+        self.assertEqual(rules["view_columns"], {"subject": 1})

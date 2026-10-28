@@ -10,7 +10,8 @@ from frappe.contacts.doctype.address.address import make_autoname
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.csv_generator import CSVGenerator
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import get_logger, read_config
 
-# One INSERT stays well under MariaDB's max_allowed_packet (16 MB by default).
+# One INSERT stays well under MariaDB's max_allowed_packet (16 MB by default). The limit is in bytes of
+# the UTF-8 statement, which can be four times its length in characters.
 INSERT_MAX_BYTES = 4 * 1024 * 1024
 INSERT_MAX_ROWS = 1000
 
@@ -29,11 +30,12 @@ def insert_ignore(doctype: str, fields: list[str], values: list[list]):
     chunk, size = [], 0
     for row in values:
         rendered = "(" + ",".join(escape_item(_sql_value(value), "utf8mb4") for value in row) + ")"
-        if chunk and (len(chunk) >= INSERT_MAX_ROWS or size + len(rendered) > INSERT_MAX_BYTES):
+        rendered_bytes = len(rendered.encode("utf-8"))
+        if chunk and (len(chunk) >= INSERT_MAX_ROWS or size + rendered_bytes > INSERT_MAX_BYTES):
             frappe.db.sql(head + ",".join(chunk))  # nosemgrep
             chunk, size = [], 0
         chunk.append(rendered)
-        size += len(rendered) + 1
+        size += rendered_bytes + 1
     frappe.db.sql(head + ",".join(chunk))  # nosemgrep
 
 
@@ -206,7 +208,23 @@ class ZendeskMigrationBase:
                 "Bulk insert failed for batch. Error: %s. Falling back to individual inserts.", str(error)
             )
             for record in batch:
-                self._insert_record(record, doctype=doctype or self.doctype)
+                self._insert_row(record, doctype=doctype or self.doctype)
+
+    def _insert_row(self, record: dict, doctype: str):
+        """Insert one record of a failed batch as the batch was inserted, and log it to the error CSV if it fails.
+
+        frappe.get_doc().insert() is not used: it replaces the record's creation, owner and modified, and runs
+        the doctype's hooks, such as Helpdesk's acknowledgement email for a new ticket.
+        """
+        fields = sorted(key for key in record if key != "doctype")
+        try:
+            insert_ignore(doctype, fields, [[record[field] for field in fields]])
+        except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+            raise
+        except Exception as error:
+            record_id = record.get("name", "__newname")
+            self._logger.error("[%s] Failed to insert record '%s': %s", doctype, record_id, str(error))
+            self.error_csv.add_row([record_id, str(error), json.dumps(record, default=str)])
 
     def _insert_record(self, record: dict, doctype: str | None = None):
         """Insert a single record with frappe.get_doc().insert() and log any error to the error CSV."""
@@ -230,7 +248,8 @@ class ZendeskMigrationBase:
         """Return all non-PRIMARY indexes on *tab{doctype}* as a list of dicts.
 
         Each dict has the keys ``key_name``, ``non_unique``, ``index_type`` and ``columns``. ``columns``
-        is a list of ``(seq, column_name, sub_part)`` tuples sorted by sequence position.
+        is a list of ``(seq, column_name, sub_part, collation)`` tuples sorted by sequence position, where a
+        collation of "D" marks a descending column.
         """
         table = f"tab{doctype}"
         rows = frappe.db.sql(f"SHOW INDEX FROM `{table}`", as_dict=True)  # nosemgrep
@@ -246,29 +265,25 @@ class ZendeskMigrationBase:
                     "index_type": row["Index_type"],
                     "columns": [],
                 }
-            index_map[key_name]["columns"].append((row["Seq_in_index"], row["Column_name"], row.get("Sub_part")))
+            index_map[key_name]["columns"].append(
+                (row["Seq_in_index"], row["Column_name"], row.get("Sub_part"), row.get("Collation"))
+            )
         for index in index_map.values():
             index["columns"].sort(key=lambda column: column[0])
         return list(index_map.values())
 
-    def _drop_doctype_indexes(self, doctype: str) -> list[dict]:
-        """Drop all non-PRIMARY indexes on *tab{doctype}*.
+    @staticmethod
+    def _index_column(column) -> str:
+        """One column of an index definition, with its prefix length and direction.
 
-        Returns the index definitions so they can be recreated later via
-        :meth:`_restore_doctype_indexes`.
+        Definitions recorded before the collation was kept have three elements and are ascending.
         """
-        indexes = self._get_table_indexes(doctype)
-        if not indexes:
-            return indexes
-        table = f"tab{doctype}"
-        for index in indexes:
-            frappe.db.sql(f"DROP INDEX `{index['key_name']}` ON `{table}`")  # nosemgrep
-            self._logger.info("Dropped index '%s' on `%s`", index["key_name"], table)
-        frappe.db.commit()  # nosemgrep
-        return indexes
+        _, name, sub_part, *rest = column
+        text = f"`{name}`({sub_part})" if sub_part else f"`{name}`"
+        return f"{text} DESC" if rest and rest[0] == "D" else text
 
     def _restore_doctype_indexes(self, doctype: str, indexes: list[dict]) -> None:
-        """Recreate indexes previously returned by :meth:`_drop_doctype_indexes`.
+        """Recreate indexes previously read by :meth:`_get_table_indexes`.
 
         Raises after trying every index if any could not be recreated, because a missing unique index
         lets later writes break the table's constraints silently.
@@ -278,9 +293,7 @@ class ZendeskMigrationBase:
         failed = []
         table = f"tab{doctype}"
         for index in indexes:
-            columns = ", ".join(
-                f"`{column}`({sub_part})" if sub_part else f"`{column}`" for _, column, sub_part in index["columns"]
-            )
+            columns = ", ".join(self._index_column(column) for column in index["columns"])
             index_type = index["index_type"]
             if index_type == "FULLTEXT":
                 ddl = f"CREATE FULLTEXT INDEX `{index['key_name']}` ON `{table}` ({columns})"
@@ -301,23 +314,22 @@ class ZendeskMigrationBase:
 
     @contextmanager
     def managed_indexes(self, *doctypes: str):
-        """Drop the indexes of *doctypes* on enter and restore them on exit, even when the block raises.
+        """Drop the non-unique indexes of *doctypes* on enter and restore them on exit, even when the block raises.
+
+        Unique indexes stay, because INSERT IGNORE relies on them to skip records already present. The
+        definitions are recorded before any index is dropped, so `ticket restore-indexes` recovers them
+        after a run that was killed.
 
         Usage::
 
             with self.managed_indexes(self.doctype, "HD Agent"):
                 ...  # bulk inserts
         """
-        dropped: dict[str, list[dict]] = {}
-        for doctype in doctypes:
-            try:
-                dropped[doctype] = self._drop_doctype_indexes(doctype)
-            except Exception as error:
-                self._logger.error("Failed to drop indexes for '%s': %s", doctype, error)
-                dropped[doctype] = []
+        from frappe_zendesk_helpdesk_migrator.zendesk_migration.load_state import IndexGuard
+
+        guard = IndexGuard(self, doctypes)
+        guard.drop()
         try:
             yield
         finally:
-            for doctype, indexes in dropped.items():
-                if indexes:
-                    self._restore_doctype_indexes(doctype, indexes)
+            guard.restore()

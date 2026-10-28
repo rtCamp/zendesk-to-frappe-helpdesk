@@ -228,8 +228,12 @@ class Discovery:
         placeholders = {"triggers": Counter(), "automations": Counter(), "macros": Counter()}
         status_ids, view_columns = Counter(), Counter()
 
+        def parsed(value):
+            # A client's export may keep the rules' JSON as text, as the rule steps also allow.
+            return json.loads(value) if isinstance(value, str) else value
+
         def conditions_of(value):
-            value = value or {}
+            value = parsed(value) or {}
             return [*(value.get("all") or []), *(value.get("any") or [])]
 
         for key in ("triggers", "automations", "views"):
@@ -244,7 +248,7 @@ class Discovery:
             if key not in self.present:
                 continue
             for (actions,) in self.rows(f"SELECT actions FROM {{{key}}}"):
-                for action in actions or []:
+                for action in parsed(actions) or []:
                     if action.get("field") == "custom_status_id":
                         status_ids[str(action.get("value"))] += 1
                     if (action.get("field") or "").startswith("requester.custom_fields."):
@@ -253,7 +257,7 @@ class Discovery:
                     placeholders[key].update(placeholder for placeholder in found if placeholder.strip())
         if "views" in self.present:
             for (execution,) in self.rows("SELECT execution FROM {views}"):
-                for column in (execution or {}).get("columns") or []:
+                for column in (parsed(execution) or {}).get("columns") or []:
                     view_columns[str(column.get("id"))] += 1
         return {
             "condition_fields": dict(condition_fields),

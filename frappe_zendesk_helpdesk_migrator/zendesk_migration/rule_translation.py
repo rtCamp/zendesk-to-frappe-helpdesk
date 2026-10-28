@@ -138,19 +138,27 @@ class RuleTranslator:
     # Conditions ---------------------------------------------------------------
 
     def conditions(self, conditions: list[dict] | None) -> list:
-        """The leaves of one Zendesk condition list ("all" or "any"). Raises Untranslatable.
+        """The leaves of one Zendesk "all" condition list. Raises Untranslatable.
 
-        A condition that is always true in Helpdesk (ALWAYS_TRUE) is left out, which does not change what matches.
+        A condition that is always true in Helpdesk (ALWAYS_TRUE) is left out, which does not change what an
+        "all" list matches.
         """
         leaves = (self.condition(condition) for condition in conditions or [])
         return [item for item in leaves if item is not ALWAYS_TRUE]
 
+    def any_conditions(self, conditions: list[dict] | None) -> list:
+        """The leaves of one Zendesk "any" condition list. Raises Untranslatable.
+
+        One always-true condition makes the whole "any" list true, so the list then needs no leaves: an empty
+        meet_any places no limit on the rule, as an always-true "any" list does in Zendesk.
+        """
+        leaves = [self.condition(condition) for condition in conditions or []]
+        return [] if any(item is ALWAYS_TRUE for item in leaves) else leaves
+
     def rule(self, conditions: dict | None) -> tuple[list, list]:
         """(meet_all, meet_any) of a Zendesk rule's conditions. Raises Untranslatable."""
         conditions = conditions or {}
-        meet_all, meet_any = self.conditions(conditions.get("all")), self.conditions(conditions.get("any"))
-        if conditions.get("any") and not meet_any:
-            raise Untranslatable("its any-conditions are all always true, which Helpdesk cannot express")
+        meet_all, meet_any = self.conditions(conditions.get("all")), self.any_conditions(conditions.get("any"))
         if not meet_all and not meet_any:
             raise Untranslatable("no condition left: Helpdesk never runs a rule without conditions")
         if self.context == AUTOMATION:
@@ -209,7 +217,13 @@ class RuleTranslator:
     def _c_update_type(self, raw, value):
         if self.context != TRIGGER:
             raise Untranslatable("update_type outside a trigger")
-        return leaf("Ticket", "_ticket_event", "is", "created" if value == "Create" else "updated")
+        events = {"Create": "created", "Change": "updated"}
+        # Zendesk stores this condition without an operator, or with "is".
+        if value not in events or raw not in (None, "", "is", "is_not"):
+            raise Untranslatable(f"update_type {raw} {value!r}")
+        if raw == "is_not":
+            value = "Change" if value == "Create" else "Create"
+        return leaf("Ticket", "_ticket_event", "is", events[value])
 
     def _status(self, value):
         return self.profile.status_map.get(str(value), (None, None))[0]
@@ -332,16 +346,23 @@ class RuleTranslator:
         raise Untranslatable("ticket is private: Helpdesk tickets are all public")
 
     def _words(self, field, raw, value):
+        """Zendesk's word conditions.
+
+        "includes" matches any of the words and "not_includes" none of them. "is" and "is_not" match the
+        whole text as one string.
+        """
         words = [word for word in str(value or "").split() if word]
         if not words:
             raise Untranslatable(f"{field} without words")
-        if raw in ("includes", "is", "includes_string"):
+        if raw in ("is", "is_not"):
+            return leaf("Ticket", field, "like" if raw == "is" else "not like", " ".join(words))
+        if raw in ("includes", "includes_string"):
             return (
                 any_of(*(leaf("Ticket", field, "like", word) for word in words))
                 if len(words) > 1
                 else (leaf("Ticket", field, "like", words[0]))
             )
-        if raw in ("not_includes", "is_not", "not_includes_string"):
+        if raw in ("not_includes", "not_includes_string"):
             if len(words) > 1:
                 raise Untranslatable(f"{field} excludes several words")
             return leaf("Ticket", field, "not like", words[0])
@@ -511,7 +532,7 @@ class RuleTranslator:
             if self.context != TRIGGER:
                 raise Untranslatable("assign to the current user in an automation")
             return "(current_user)"
-        user = self.user_email(str(value))
+        user = self.user(value)
         if not user:
             raise Untranslatable(f"assignee {value} is not in the users export")
         return user
@@ -527,7 +548,7 @@ class RuleTranslator:
                 raise Untranslatable(f"notify group {to!r}")
             sub_category, recipient = "team_email", team
         else:
-            recipient = NOTIFY_RECIPIENTS.get(to) or self.user_email(str(to))
+            recipient = NOTIFY_RECIPIENTS.get(to) or self.user(to)
             if not recipient:
                 raise Untranslatable(f"notify user {to!r}")
             sub_category = "user_email"
@@ -619,6 +640,38 @@ class RuleMigrationMixin:
 
     def create_ticket_type(self, title: str):
         return ensure_ticket_type(title, self.dry_run)
+
+    def get_assignee_name(self, assignee_id: str) -> str:
+        """The site user of a Zendesk user id, or "".
+
+        The user's latest row in the export gives the email. A user that an earlier step of the same plan
+        creates (planned_users) counts as on the site, so a plan lists the same rules as its apply writes.
+        Answers are kept on this object only, so a later run looks the site up again.
+        """
+        names = self.__dict__.setdefault("_assignee_names", {})
+        if assignee_id not in names:
+            names[assignee_id] = self._site_user(assignee_id)
+        return names[assignee_id]
+
+    def _site_user(self, assignee_id: str) -> str:
+        import frappe
+        from psycopg2 import sql
+
+        with self.postgres_conn.cursor() as cursor:
+            cursor.execute(
+                sql.SQL(
+                    "SELECT email FROM {} WHERE id = %s ORDER BY updated_at DESC NULLS LAST, ctid DESC LIMIT 1"
+                ).format(sql.Identifier(self.user_collection_name)),
+                [assignee_id],
+            )
+            row = cursor.fetchone()
+        if not row:
+            self._logger.warning(f"No user found in postgres for assignee_id: {assignee_id}")
+            return ""
+        user = frappe.db.get_value("User", {"email": row[0]}, "name")
+        if not user and row[0] in getattr(self, "planned_users", ()):
+            user = row[0]
+        return user or ""
 
     @property
     def ticket_columns(self) -> set[str]:

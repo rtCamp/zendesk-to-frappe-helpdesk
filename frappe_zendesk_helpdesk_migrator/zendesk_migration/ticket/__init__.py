@@ -16,7 +16,7 @@ def ticket(ctx):
 
 @ticket.command("run")
 @click.option("--start", default=0, type=int, help="Number of documents to skip")
-@click.option("--limit", default=1000, type=int, help="Maximum number of documents to migrate")
+@click.option("--limit", default=1000, type=int, help="Number of tickets read and committed per page")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option(
     "--status", default=None, help="Only migrate ticket with specific status from Zendesk to Frappe HD Ticket doctype"
@@ -72,7 +72,7 @@ def ticket(ctx):
 @click.option(
     "--updated-at-to",
     default=None,
-    help="Only migrate tickets updated at or before this datetime (e.g. '2024-12-31' or '2024-12-31 23:59:59')",
+    help="Only migrate tickets updated before this datetime (e.g. '2025-01-01' or '2024-12-31 23:59:59')",
 )
 @click.option(
     "--ticket-notification-collection-name",
@@ -313,7 +313,7 @@ def run_frappe_style(
     migration.run()
 
 
-@ticket.command("restore-indexes", help="Rebuild indexes a killed `ticket run --drop-indexes` left dropped.")
+@ticket.command("restore-indexes", help="Rebuild indexes that a killed ticket or customer load left dropped.")
 @init_site_context
 def restore_indexes(ctx):
     from ..load_state import IndexGuard, pending_index_doctypes

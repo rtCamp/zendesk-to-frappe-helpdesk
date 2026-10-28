@@ -12,6 +12,7 @@ from unittest.mock import patch
 import duckdb
 import frappe
 from frappe.tests import UnitTestCase
+from frappe.utils.password import get_decrypted_password
 
 from frappe_zendesk_helpdesk_migrator.connector import jobs, pull, runs
 from frappe_zendesk_helpdesk_migrator.connector import settings as conf
@@ -40,6 +41,9 @@ class PullTestCase(StepTestCase):
         super().setUpClass()
         cls.fake = FakeZendesk(cls.src)
         cls.saved_settings = frappe.get_single(conf.SETTINGS).as_dict()
+        # A Password field reads back masked, and saving the mask keeps whatever token is stored. The tests store
+        # the fake's token, so the site's own token is read decrypted here and saved back afterwards.
+        cls.saved_token = get_decrypted_password(conf.SETTINGS, conf.SETTINGS, "zendesk_token", raise_exception=False)
         cls.runs_before = set(frappe.get_all(jobs.RUN, pluck="name"))
 
     @classmethod
@@ -50,12 +54,12 @@ class PullTestCase(StepTestCase):
             "source",
             "zendesk_url",
             "zendesk_email",
-            "zendesk_token",
             "staging_file",
             "pull_metric_events",
             "pull_email_notifications",
         ):
             settings.set(field, cls.saved_settings.get(field))
+        settings.set("zendesk_token", cls.saved_token)
         settings.save()
         frappe.db.commit()
         super().tearDownClass()
@@ -220,7 +224,8 @@ class TestFieldsThenData(PullTestCase):
                 for ticket_field in self.fake.tables["zendesk_ticket_fields"]
                 if ticket_field.get("active")
             }
-            self.assertTrue(all(row.required for source, row in rows["custom_fields"].items() if source in active))
+            decided = [row for source, row in rows["custom_fields"].items() if source in active]
+            self.assertTrue(decided and all(row.required for row in decided))
             self.assertTrue(rows["user_fields"] and all(row.required for row in rows["user_fields"].values()))
         finally:
             frappe.db.delete(mapping.MAPPING)
@@ -479,3 +484,17 @@ class TestRetry(UnitTestCase):
         params = {"per_page": 1000, "page[size]": 150}
         client.retry(0, "HTTP 503", params)
         self.assertEqual(params, {"per_page": 500, "page[size]": zendesk_api.MIN_PAGE})
+
+
+class TestSealedPaths(UnitTestCase):
+    def test_a_pull_file_whose_path_has_a_quote_is_sealed(self):
+        import tempfile
+
+        # A throwaway folder, so the seal and the cleanup touch nothing of the site's.
+        with tempfile.TemporaryDirectory(suffix="o'brien") as folder:
+            source = os.path.join(folder, "pull.duckdb")
+            with staging.Writer(source) as writer:
+                writer.write("zendesk_groups", {"id": "BIGINT", "name": "VARCHAR"}, [{"id": 1, "name": "Billing"}])
+            target = os.path.join(folder, "export.duckdb")
+            self.assertEqual(staging.seal(source, target), {"zendesk_groups": 1})
+            self.assertTrue(os.path.exists(target))

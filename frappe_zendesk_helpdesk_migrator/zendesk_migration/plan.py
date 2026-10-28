@@ -280,9 +280,17 @@ class Planner:
         if self._extended_only("trigger categories"):
             self._by_id(targets.TRIGGER_CATEGORY, "trigger_categories")
 
-    def _rules(self, migration, doctype: str, label: str):
+    def planned_users(self) -> set[str]:
+        """Emails of the Users the agents and customers steps of this plan create or find."""
+        return {email for email in self.seen.get("User", set()) if valid_email(email)}
+
+    def _rules(self, migration_class, doctype: str, label: str):
         """Count the rules Helpdesk can hold as they are, and list the others as left out."""
-        ids = migration.translatable_ids()
+        migration = migration_class(dry_run=True, planned_users=self.planned_users())
+        try:
+            ids = migration.translatable_ids()
+        finally:
+            migration.postgres_conn.close()
         self.count(doctype, ids, existing(doctype, ids))
         self.leave_out(f"{label} left out (no exact Helpdesk equivalent)", migration.left_out_items)
 
@@ -290,13 +298,13 @@ class Planner:
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.triggers.migrate import TriggerMigration
 
         if self._extended_only("triggers"):
-            self._rules(TriggerMigration(dry_run=True), targets.TRIGGER, "triggers")
+            self._rules(TriggerMigration, targets.TRIGGER, "triggers")
 
     def plan_automations(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.automation.migrate import AutomationMigration
 
         if self._extended_only("automations"):
-            self._rules(AutomationMigration(dry_run=True), targets.AUTOMATION, "automations")
+            self._rules(AutomationMigration, targets.AUTOMATION, "automations")
 
     def plan_macros(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.macros.migrate import migrated_macro_ids
@@ -309,20 +317,23 @@ class Planner:
     def plan_views(self):
         from frappe_zendesk_helpdesk_migrator.zendesk_migration.views.migrate import ViewsMigration
 
-        migration = ViewsMigration(dry_run=True)
+        migration = ViewsMigration(dry_run=True, planned_users=self.planned_users())
         manual = {}
         ids = set()
         restricted, inactive = [], []
-        for view in migration.iter_views():
-            reason = migration.manual_review_reason(view)
-            if reason:
-                manual[str(view["id"])] = reason
-                continue
-            ids.add(str(view["id"]))
-            if (view.get("restriction") or {}).get("type") == "Group":
-                restricted.append(str(view["id"]))
-            if not view.get("active", True):
-                inactive.append(str(view["id"]))
+        try:
+            for view in migration.iter_views():
+                reason = migration.manual_review_reason(view)
+                if reason:
+                    manual[str(view["id"])] = reason
+                    continue
+                ids.add(str(view["id"]))
+                if (view.get("restriction") or {}).get("type") == "Group":
+                    restricted.append(str(view["id"]))
+                if not view.get("active", True):
+                    inactive.append(str(view["id"]))
+        finally:
+            migration.postgres_conn.close()
         if not targets.extended():
             self.leave_out(f"views imported without their team restriction ({targets.SKIP_REASON})", restricted)
             self.leave_out(f"views imported enabled though disabled in Zendesk ({targets.SKIP_REASON})", inactive)

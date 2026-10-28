@@ -55,9 +55,6 @@ class AgentMigration(ZendeskMigrationBase):
             yield user
 
     def migrate(self):
-        # Teams first, so the memberships can map each group to its team.
-        self.migrate_group()
-
         page_size = self.limit or 1000
         current_start = self.start
 
@@ -72,6 +69,9 @@ class AgentMigration(ZendeskMigrationBase):
                 )
             )
             collection_total = cursor.fetchone()[0]
+
+        # Teams first, so the memberships can map each group to its team.
+        self.migrate_group()
         total = max(0, collection_total - self.start)
         if self.dry_run:
             self._logger.info("Performing a dry run. No changes will be made to the database.")
@@ -86,7 +86,7 @@ class AgentMigration(ZendeskMigrationBase):
                 notification_settings_batch: list[dict] = []
                 agent_batch: list[dict] = []
                 for doc in self.get_data(start=current_start, limit=page_size):
-                    name = doc.get("name", "")[0:140]
+                    name = (doc.get("name") or "")[0:140]
                     active = agent_active(doc)
                     frappe_doc = {
                         **{
@@ -125,7 +125,8 @@ class AgentMigration(ZendeskMigrationBase):
                         "doctype": "HD Agent",
                         "name": doc.get("email"),
                         "user": doc.get("email"),
-                        "agent_name": doc.get("name"),
+                        # HD Agent requires a name, and an export can hold an agent without one.
+                        "agent_name": doc.get("name") or doc.get("email"),
                         "is_active": active,
                         "creation": convert_utc_to_system_timezone(get_datetime(created))
                         if (created := doc.get("created_at"))
@@ -261,9 +262,39 @@ class AgentMigration(ZendeskMigrationBase):
             return [dict(zip(columns, row, strict=False)) for row in cursor.fetchall()]
 
     def migrate_user_roles(self):
+        """Give each agent's User the site roles of the agent's kind.
+
+        A role the User already has is not added again, so a second run adds no copies. An email that no User
+        is named by gets no roles, so no role row points at a missing User. MariaDB compares names without
+        regard to case, so these lookups do too.
+        """
+        if self.dry_run:
+            return
+        emails = list(self.zendesk_users_role_map)
+        users: dict[str, str] = {}
+        present: set[tuple[str, str]] = set()
+        for offset in range(0, len(emails), 1000):
+            chunk = emails[offset : offset + 1000]
+            users.update(
+                (user.lower(), user) for user in db.get_all("User", filters={"name": ["in", chunk]}, pluck="name")
+            )
+            present.update(
+                (row.parent.lower(), row.role)
+                for row in db.get_all(
+                    "Has Role", filters={"parenttype": "User", "parent": ["in", chunk]}, fields=["parent", "role"]
+                )
+            )
+
         batch = []
-        for name, roles in self.zendesk_users_role_map.items():
+        for email, roles in self.zendesk_users_role_map.items():
+            name = users.get(email.lower())
+            if not name:
+                self._logger.warning(f"Skipping the roles of agent {email}: no User is named by the email")
+                continue
             for role in roles:
+                if (name.lower(), role) in present:
+                    continue
+                present.add((name.lower(), role))
                 doc = {
                     "doctype": "Has Role",
                     "name": self._get_hash(),
@@ -376,8 +407,9 @@ class AgentMigration(ZendeskMigrationBase):
         if user_batches:
             self.bulk_insert(user_batches, doctype="Assignment Rule User")
 
-        for team_name, rule_name in team_rule_map.items():
-            db.set_value("HD Team", team_name, "assignment_rule", rule_name, update_modified=False)
+        if not self.dry_run:
+            for team_name, rule_name in team_rule_map.items():
+                db.set_value("HD Team", team_name, "assignment_rule", rule_name, update_modified=False)
 
         db.commit()  # nosemgrep
         self._logger.info("Assignment Rule migration completed.")

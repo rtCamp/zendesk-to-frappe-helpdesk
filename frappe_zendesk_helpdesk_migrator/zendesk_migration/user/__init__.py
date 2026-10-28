@@ -44,6 +44,11 @@ def clean(ctx):
 
     frappe.db.truncate("HD Customer")
     frappe.db.truncate("Contact")
+    # The child rows of the emptied tables go too. The customer step takes an email whose Contact is a
+    # customer's member as having its customer, so a member row left behind would stop the next run.
+    frappe.db.truncate("HD Customer Member")
+    for child in ("Contact Email", "Contact Phone", "Dynamic Link"):
+        frappe.db.delete(child, {"parenttype": "Contact"})
     frappe.db.delete("User", {"user_type": ["not in", ["System User"]], "name": ["not in", ["Administrator", "Guest"]]})
 
     frappe.db.commit()  # nosemgrep

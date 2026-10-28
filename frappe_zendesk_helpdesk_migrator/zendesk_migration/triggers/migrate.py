@@ -3,7 +3,6 @@ import json
 import frappe
 from frappe import db, session
 from frappe.utils import convert_utc_to_system_timezone, get_datetime
-from frappe.utils.caching import redis_cache
 from rich.progress import Progress
 
 from frappe_zendesk_helpdesk_migrator.zendesk_migration.utils import team_names
@@ -30,6 +29,8 @@ class TriggerMigration(RuleMigrationMixin, ZendeskMigrationBase):
         # `trigger activate` turns on the ones active in Zendesk. keep_active keeps Zendesk's state instead.
         kwargs.setdefault("keep_active", False)
         kwargs.setdefault("left_out_items", [])
+        # Emails of the users an earlier step of the same plan creates. See get_assignee_name.
+        kwargs.setdefault("planned_users", set())
         super().__init__(targets.TRIGGER, **kwargs)
         self._prefetch_group_ids()
         self._prefetch_ticket_field_ids()
@@ -110,7 +111,7 @@ class TriggerMigration(RuleMigrationMixin, ZendeskMigrationBase):
                         "docstatus": 0,
                         RULE["description"]: doc.get("description"),
                         RULE["disabled"]: not (self.keep_active and doc.get("active")),
-                        RULE["category"]: str(doc.get("category_id")),
+                        RULE["category"]: str(category) if (category := doc.get("category_id")) is not None else None,
                         RULE["order"]: doc.get("position"),
                         RULE["meet_all"]: json.dumps(meet_all),
                         RULE["meet_any"]: json.dumps(meet_any),
@@ -143,21 +144,6 @@ class TriggerMigration(RuleMigrationMixin, ZendeskMigrationBase):
             )
             columns = [desc[0] for desc in cursor.description]
             self.ticket_field_id_map = {str(row[0]): dict(zip(columns, row, strict=False)) for row in cursor.fetchall()}
-
-    @redis_cache
-    def get_assignee_name(self, assignee_id: str):
-        from psycopg2 import sql
-
-        with self.postgres_conn.cursor() as cursor:
-            cursor.execute(
-                sql.SQL("SELECT email FROM {} WHERE id = %s").format(sql.Identifier(self.user_collection_name)),
-                [assignee_id],
-            )
-            row = cursor.fetchone()
-            if not row:
-                self._logger.warning(f"No user found in postgres for assignee_id: {assignee_id}")
-                return ""
-            return db.get_value("User", {"email": row[0]}, "name") or ""
 
 
 def activate_triggers(conn_owner: "ZendeskMigrationBase") -> list[str]:
