@@ -764,7 +764,7 @@ class TestCommands(UnitTestCase):
     def test_one_command_name_no_other_app_registers(self):
         from zendesk_to_frappe_helpdesk.commands import commands
 
-        self.assertEqual([command.name for command in commands], ["zendesk-helpdesk-migrator"])
+        self.assertEqual([command.name for command in commands], ["zendesk-to-frappe-helpdesk"])
         self.assertIn("source", commands[0].commands)
 
 
@@ -1537,7 +1537,7 @@ class TestRunSelection(UnitTestCase):
         ):
             migration.wait_for_ranges(
                 [(1, 10), (11, 20)],
-                ["zendesk-helpdesk-migrator-tickets-1-10", "zendesk-helpdesk-migrator-tickets-11-20"],
+                ["zendesk-to-frappe-helpdesk-tickets-1-10", "zendesk-to-frappe-helpdesk-tickets-11-20"],
             )
         migration._logger.error.assert_called_once()
         self.assertEqual(migration._logger.error.call_args.args[1], ["1..10"])

@@ -808,7 +808,7 @@ class TicketMigration(ZendeskMigrationBase):
         db.commit()  # nosemgrep
         job_ids = []
         for low, high in ranges:
-            job_id = f"zendesk-helpdesk-migrator-tickets-{low}-{high}"
+            job_id = f"zendesk-to-frappe-helpdesk-tickets-{low}-{high}"
             frappe.enqueue(
                 RANGE_JOB_METHOD, queue="long", timeout=48 * 3600, job_id=job_id, **self.range_kwargs(low, high)
             )

@@ -335,7 +335,7 @@ def apply_answers(out: Suggestions, answers: dict) -> list[Question]:
 def render(out: Suggestions, open_questions: list[Question]) -> str:
     """The profile as YAML, with the open questions in a comment block at the top."""
     lines = [
-        f"# Client profile for {out.profile.get('name')}, built by `zendesk-helpdesk-migrator init`.",
+        f"# Client profile for {out.profile.get('name')}, built by `zendesk-to-frappe-helpdesk init`.",
         "# Laid over default.yaml; every key is described in profile.schema.json.",
     ]
     if out.notes:

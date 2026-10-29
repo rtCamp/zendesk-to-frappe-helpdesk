@@ -514,7 +514,7 @@ def check_applicable(plan: dict, site: bool = True) -> None:
     With *site* False the site's counts are not compared, because a resumed run has already changed them."""
     approval = plan.get("approval")
     if not approval:
-        raise PlanError("The plan is not approved: review it, then run `zendesk-helpdesk-migrator approve <plan>`.")
+        raise PlanError("The plan is not approved: review it, then run `zendesk-to-frappe-helpdesk approve <plan>`.")
     if approval.get("hash") != body_hash(plan):
         raise PlanError("The plan changed after it was approved: make and approve a new plan.")
     if plan.get("version") != PLAN_VERSION:

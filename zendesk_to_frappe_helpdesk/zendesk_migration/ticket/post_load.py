@@ -30,6 +30,6 @@ def enqueue_post_load(now: bool = False):
         run_post_load()
         return
     frappe.enqueue(
-        METHOD, queue="long", job_id="zendesk-helpdesk-migrator-post-load", deduplicate=True, enqueue_after_commit=True
+        METHOD, queue="long", job_id="zendesk-to-frappe-helpdesk-post-load", deduplicate=True, enqueue_after_commit=True
     )
     get_logger().info("Queued the post-load job (attachment cache).")

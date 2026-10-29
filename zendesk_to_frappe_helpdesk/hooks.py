@@ -28,5 +28,5 @@ scheduler_events = {"cron": {"* * * * *": ["zendesk_to_frappe_helpdesk.connector
 
 # Bench CLI
 # ------------------
-# Exposes the `bench zendesk-helpdesk-migrator` command group.
+# Exposes the `bench zendesk-to-frappe-helpdesk` command group.
 commands = ["zendesk_to_frappe_helpdesk.commands"]

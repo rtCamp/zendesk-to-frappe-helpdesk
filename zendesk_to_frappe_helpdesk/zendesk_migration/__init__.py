@@ -14,7 +14,7 @@ from .utils import ERROR_COUNTER, get_logger, init_site_context
 from .views import views
 
 
-@click.group("zendesk-helpdesk-migrator")
+@click.group("zendesk-to-frappe-helpdesk")
 @click.option(
     "--profile",
     "profile_ref",
@@ -129,7 +129,7 @@ def plan_command(ctx, output, steps, on_collision, unknown_assignee, ticket_file
     plan = build_plan(options, tuple(step for step in STEPS if step in chosen))
     path = write_plan(plan, output or frappe.get_site_path("zendesk_plan.json"))
     click.echo(summary(plan))
-    click.echo(f"Plan written to {path}. Review it, then `zendesk-helpdesk-migrator approve {path}`.")
+    click.echo(f"Plan written to {path}. Review it, then `zendesk-to-frappe-helpdesk approve {path}`.")
 
 
 @migrate_zendesk.command("approve", help="Approve a plan file, so `apply` will run it.")

@@ -1,4 +1,4 @@
-# Client profile for dummy, built by `zendesk-helpdesk-migrator init`.
+# Client profile for dummy, built by `zendesk-to-frappe-helpdesk init`.
 # Laid over default.yaml; every key is described in profile.schema.json.
 #
 # Derived:

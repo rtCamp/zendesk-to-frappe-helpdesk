@@ -89,7 +89,7 @@ If `install-app` reports a missing dependency, install the apps listed in `requi
 Confirm the CLI is wired up:
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator --help
+bench --site $SITE zendesk-to-frappe-helpdesk --help
 ```
 
 You should see the commands `discover`, `init`, `profile`, `plan`, `approve`, `apply` and `reconcile`,
@@ -191,8 +191,8 @@ profile = "sites/acme.localhost/acme.yaml"
 ```
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator --profile sites/$SITE/acme.yaml ticket run
-bench --site $SITE zendesk-helpdesk-migrator --profile sites/$SITE/acme.yaml profile   # check it and print it as read
+bench --site $SITE zendesk-to-frappe-helpdesk --profile sites/$SITE/acme.yaml ticket run
+bench --site $SITE zendesk-to-frappe-helpdesk --profile sites/$SITE/acme.yaml profile   # check it and print it as read
 ```
 
 > [!IMPORTANT]
@@ -260,9 +260,9 @@ whose file name has no extension, brands, and what the business rules refer to. 
 by one aggregate query: about 1.2 s for 100,000 tickets, so about 20 s for 1.5 million.
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator discover                       # sites/$SITE/zendesk_inventory.json
-bench --site $SITE zendesk-helpdesk-migrator init --name acme               # asks the open questions
-bench --site $SITE zendesk-helpdesk-migrator init --name acme --non-interactive --answers answers.yaml
+bench --site $SITE zendesk-to-frappe-helpdesk discover                       # sites/$SITE/zendesk_inventory.json
+bench --site $SITE zendesk-to-frappe-helpdesk init --name acme               # asks the open questions
+bench --site $SITE zendesk-to-frappe-helpdesk init --name acme --non-interactive --answers answers.yaml
 ```
 
 `init` derives what the data and the site already decide, and asks the rest:
@@ -340,7 +340,7 @@ psql "$PG_URI" -c 'SELECT count(*) FROM zendesk_incremental_tickets;'
 Every `run` command accepts `--dry-run`. Start small:
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator ticket run --limit 10 --dry-run
+bench --site $SITE zendesk-to-frappe-helpdesk ticket run --limit 10 --dry-run
 ```
 
 This connects, reads, transforms and logs everything it *would* insert. Use it to confirm your
@@ -356,9 +356,9 @@ config and collection names are right before touching data.
 The safe way to migrate is a plan you review before anything is written:
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator plan                   # writes sites/$SITE/zendesk_plan.json, changes nothing
-bench --site $SITE zendesk-helpdesk-migrator approve sites/$SITE/zendesk_plan.json
-bench --site $SITE zendesk-helpdesk-migrator apply sites/$SITE/zendesk_plan.json
+bench --site $SITE zendesk-to-frappe-helpdesk plan                   # writes sites/$SITE/zendesk_plan.json, changes nothing
+bench --site $SITE zendesk-to-frappe-helpdesk approve sites/$SITE/zendesk_plan.json
+bench --site $SITE zendesk-to-frappe-helpdesk apply sites/$SITE/zendesk_plan.json
 ```
 
 `plan` counts, per doctype, the records the migration would create and the ones it would skip
@@ -379,15 +379,15 @@ fixed sample of tickets compared field by field with the export (subject, status
 creation, requester, and the number of replies, notes and attachments) and a sample of customers.
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator reconcile --sample 50   # sites/$SITE/zendesk_reconciliation.json
+bench --site $SITE zendesk-to-frappe-helpdesk reconcile --sample 50   # sites/$SITE/zendesk_reconciliation.json
 ```
 
 Migrated triggers and automations start **disabled**, so none acts on live tickets before you are
 ready. After the switch, turn on the ones that are active in Zendesk:
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator trigger activate
-bench --site $SITE zendesk-helpdesk-migrator automation activate
+bench --site $SITE zendesk-to-frappe-helpdesk trigger activate
+bench --site $SITE zendesk-to-frappe-helpdesk automation activate
 ```
 
 `--keep-active` on `trigger run` and `automation run` (`--keep-rules-active` on `plan`) keeps each
@@ -400,7 +400,7 @@ comments, metric events, scores and notifications up by ticket id for every batc
 each batch scans those tables. The command is safe to run again (`CREATE INDEX IF NOT EXISTS`):
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator source index
+bench --site $SITE zendesk-to-frappe-helpdesk source index
 ```
 
 A fresh Helpdesk site holds a sample ticket, "Welcome to Helpdesk", as ticket 1 (named `0001`). Zendesk
@@ -568,7 +568,7 @@ If the run or the check fails before you switch, restore the backup and end the 
 All commands take the form:
 
 ```bash
-bench --site $SITE zendesk-helpdesk-migrator <group> <command> [options]
+bench --site $SITE zendesk-to-frappe-helpdesk <group> <command> [options]
 ```
 
 Every `clean` command deletes data. It asks for confirmation (`--yes` skips it) and runs only on a
@@ -752,7 +752,7 @@ To run the whole suite on DuckDB, stage the dummy export and name the file in th
 then remove `[staging]` again:
 
 ```bash
-bench --site zdtest-stock.localhost zendesk-helpdesk-migrator source stage --name dummy
+bench --site zdtest-stock.localhost zendesk-to-frappe-helpdesk source stage --name dummy
 printf '\n[staging]\nfile = "export-dummy.duckdb"\n' >> sites/zdtest-stock.localhost/config.toml
 ```
 
