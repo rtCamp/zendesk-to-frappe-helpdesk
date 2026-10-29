@@ -4,9 +4,8 @@
       <div class="min-w-0 flex-1">
         <h2 class="text-lg font-semibold text-ink-gray-9">Disk space</h2>
         <p class="text-p-sm text-ink-gray-5">
-          Pulling the data keeps a copy of the Zendesk account on this site's disk: the pull file, and a sealed copy
-          the migration reads. Both stay until you delete them from All runs. Attachments are not in them: they are
-          copied into the site's storage when the migration runs.
+          Pulling the data keeps a copy of the Zendesk account on this site's disk until you delete it from All runs.
+          Attachments are not in it: they are copied into the site's storage when the migration runs.
         </p>
       </div>
       <Button

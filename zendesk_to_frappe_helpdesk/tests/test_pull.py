@@ -135,7 +135,7 @@ class TestPull(PullTestCase):
         self.assertEqual(conf.settings().staging_file, done["staging_file"])
         # The size is read from disk rather than stored in a field, which would overflow past 2 GB.
         self.assertEqual(done["file_size"], os.path.getsize(staging.path_of(done["staging_file"])))
-        self.assertTrue(any("Sealed" in note["content"] for note in done["timeline"]))
+        self.assertTrue(any("ready to migrate" in note["content"] for note in done["timeline"]))
 
     def test_the_migration_of_a_pull_writes_what_the_migration_of_the_export_writes(self):
         path = baseline_path()

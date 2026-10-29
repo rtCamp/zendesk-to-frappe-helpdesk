@@ -283,7 +283,10 @@ def seal(run, row):
     row.update({"status": "Succeeded", "completed_on": now(), "ok": sum(counts.values()), "target": name})
     run.staging_file = name
     frappe.db.set_single_value(conf.SETTINGS, "staging_file", name)
-    jobs.note(run.name, _("Sealed {0}: {1} records in {2} tables.").format(name, sum(counts.values()), len(counts)))
+    jobs.note(
+        run.name,
+        _("The data is ready to migrate: {0} records in {1} tables.").format(sum(counts.values()), len(counts)),
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -47,8 +47,8 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="step in pull.steps" :key="step.step" class="border-t border-outline-gray-1 text-base">
-              <td class="px-3.5 py-2 text-ink-gray-8">{{ step.step === "seal" ? "Seal the file" : S.server.labels[step.step] }}</td>
+            <tr v-for="step in streams" :key="step.step" class="border-t border-outline-gray-1 text-base">
+              <td class="px-3.5 py-2 text-ink-gray-8">{{ S.server.labels[step.step] }}</td>
               <td class="px-3.5 py-2"><Badge :theme="THEMES[stepStatus(pull, step)]" :label="stepStatus(pull, step)" /></td>
               <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-8">
                 {{ fmt(step.ok) }}<span v-if="step.planned" class="text-ink-gray-5"> of about {{ fmt(step.planned) }}</span>
@@ -93,6 +93,9 @@ const label = computed(() => {
   return again ? "Pull changes" : "Pull the data";
 });
 const size = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${((bytes || 0) / 1e6).toFixed(1)} MB`);
+
+// The last step writes the file migrations read. It counts towards the progress but is not listed.
+const streams = computed(() => (pull.value?.steps || []).filter((step) => step.step !== "seal"));
 
 // A finished stream counts in full. The running stream counts its records against Zendesk's count, when it has one.
 const pct = computed(() => {
