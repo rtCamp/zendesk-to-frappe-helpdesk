@@ -1,4 +1,4 @@
-# Frappe Zendesk Helpdesk Migrator
+# Zendesk to Frappe Helpdesk by rtCamp
 
 A Frappe app that migrates a Zendesk instance into Frappe Helpdesk.
 
@@ -80,11 +80,11 @@ cd $PATH_TO_YOUR_BENCH
 bench get-app $URL_OF_THIS_REPO --branch main
 
 # Install onto your site
-bench --site $SITE install-app frappe_zendesk_helpdesk_migrator
+bench --site $SITE install-app zendesk_to_frappe_helpdesk
 ```
 
 If `install-app` reports a missing dependency, install the apps listed in `required_apps` in
-`frappe_zendesk_helpdesk_migrator/hooks.py` first, then run it again.
+`zendesk_to_frappe_helpdesk/hooks.py` first, then run it again.
 
 Confirm the CLI is wired up:
 
@@ -102,14 +102,14 @@ the `migration_errors_*.csv` files in the site directory.
 <details>
 <summary>Installing from a local directory instead</summary>
 
-If the app is already sitting in `apps/`, add `frappe_zendesk_helpdesk_migrator` on its own line in
+If the app is already sitting in `apps/`, add `zendesk_to_frappe_helpdesk` on its own line in
 `sites/apps.txt`, then register it with the bench environment and site:
 
 ```bash
 cd $PATH_TO_YOUR_BENCH
-./env/bin/pip install -e apps/frappe_zendesk_helpdesk_migrator
-bench build --app frappe_zendesk_helpdesk_migrator   # the connector page (section 7)
-bench --site $SITE install-app frappe_zendesk_helpdesk_migrator
+./env/bin/pip install -e apps/zendesk_to_frappe_helpdesk
+bench build --app zendesk_to_frappe_helpdesk   # the connector page (section 7)
+bench --site $SITE install-app zendesk_to_frappe_helpdesk
 ```
 </details>
 
@@ -120,7 +120,7 @@ bench --site $SITE install-app frappe_zendesk_helpdesk_migrator
 Copy the sample and fill it in:
 
 ```bash
-cd apps/frappe_zendesk_helpdesk_migrator
+cd apps/zendesk_to_frappe_helpdesk
 cp config.toml.sample config.toml
 ```
 
@@ -128,7 +128,7 @@ The file is looked up in this order — **the first one found wins**:
 
 1. `sites/$SITE/config.toml`  ← use this for per-site credentials
 2. `$BENCH/config.toml`
-3. `apps/frappe_zendesk_helpdesk_migrator/config.toml`
+3. `apps/zendesk_to_frappe_helpdesk/config.toml`
 
 Settings saved on the [connector page](#7-the-connector-page) are laid over the file, section by section.
 
@@ -176,9 +176,9 @@ hosts, conditions to leave out of rules, and these policies:
 | `tickets.on_collision` | `stop` | Tickets keep their Zendesk ids; what to do with an id the site already uses (`--on-collision` overrides it) |
 | `attachments.file_url` | empty: copy | Empty: each attachment is copied into the site's storage. Set (with `{id}` and `{file_name}`): Files link to attachments the team placed there, and nothing is copied |
 
-A profile is a YAML file laid over [`profiles/default.yaml`](frappe_zendesk_helpdesk_migrator/profiles/default.yaml)
+A profile is a YAML file laid over [`profiles/default.yaml`](zendesk_to_frappe_helpdesk/profiles/default.yaml)
 (mappings merge key by key; lists and single values replace) and checked against
-[`profiles/profile.schema.json`](frappe_zendesk_helpdesk_migrator/profiles/profile.schema.json), which describes every
+[`profiles/profile.schema.json`](zendesk_to_frappe_helpdesk/profiles/profile.schema.json), which describes every
 key. Only the defaults ship with the app: a client's profile is built by `init` (below) and kept in the
 client's site or bench folder.
 
@@ -470,7 +470,7 @@ a run from the command line writes (a test checks this against the baseline):
 | Review | The plan: what will be created and skipped, what is left out and why, and ticket numbers already taken (Helpdesk's sample ticket can be deleted from here). Approve it. | `plan`, `approve` |
 | Run | Applies the approved plan in the background, with live progress per step, and resumes it after any interruption ([below](#runs-that-outlive-the-page)); then reconciles and offers a Markdown report. "Enable rules" and "Set customer from contact" are here for going live | `apply`, `trigger activate`, `automation activate` |
 
-Everything the page saves is in the site's doctypes, under the module *Frappe Zendesk Helpdesk Migrator*:
+Everything the page saves is in the site's doctypes, under the module *Zendesk to Frappe Helpdesk*:
 
 | Doctype | Holds |
 |---|---|
@@ -537,8 +537,8 @@ export's ids and emails, so nothing else on the site is touched. It asks you to 
 runs in the background, and cannot be undone: take a backup first if the data matters.
 
 The page is a Vue app built with [frappe-ui](https://github.com/frappe/frappe-ui), as Helpdesk's own
-desk is. Its source is in `frontend/`; `bench build --app frappe_zendesk_helpdesk_migrator` builds it into
-`frappe_zendesk_helpdesk_migrator/public/frontend` and `frappe_zendesk_helpdesk_migrator/www/zendesk_migration.html` (both generated,
+desk is. Its source is in `frontend/`; `bench build --app zendesk_to_frappe_helpdesk` builds it into
+`zendesk_to_frappe_helpdesk/public/frontend` and `zendesk_to_frappe_helpdesk/www/zendesk_migration.html` (both generated,
 not committed), so a site needs that build after installing or updating the app. After changing the
 page, run `yarn build` in `frontend/` and reload. The background jobs need a worker on the `long` queue
 that can reach the site's database (and, for a pull, the Zendesk account), and the scheduler to resume
@@ -727,12 +727,12 @@ Comment authors without an email get the sender `zendesk-user-<id>@invalid`.
 
 ## 10. Tests
 
-The tests are Frappe test cases in `frappe_zendesk_helpdesk_migrator/tests`. Run them on a scratch site that has the
+The tests are Frappe test cases in `zendesk_to_frappe_helpdesk/tests`. Run them on a scratch site that has the
 app installed (`bench --site <site> set-config allow_tests true` once):
 
 ```bash
-bench --site zdtest-stock.localhost run-tests --app frappe_zendesk_helpdesk_migrator   # stock Helpdesk
-bench --site zdtest-hdx.localhost run-tests --app frappe_zendesk_helpdesk_migrator     # with helpdesk_extended
+bench --site zdtest-stock.localhost run-tests --app zendesk_to_frappe_helpdesk   # stock Helpdesk
+bench --site zdtest-hdx.localhost run-tests --app zendesk_to_frappe_helpdesk     # with helpdesk_extended
 ```
 
 | Kind | Files | What they need |
@@ -760,6 +760,6 @@ A change meant to alter what the migration writes fails `TestDummyProfileBaselin
 is recorded again; record it only for such a change:
 
 ```bash
-bench --site zdtest-stock.localhost execute frappe_zendesk_helpdesk_migrator.tests.fingerprint.record --kwargs "{'force': True}"
+bench --site zdtest-stock.localhost execute zendesk_to_frappe_helpdesk.tests.fingerprint.record --kwargs "{'force': True}"
 ```
 

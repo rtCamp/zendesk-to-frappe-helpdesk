@@ -1,6 +1,6 @@
 // The connector's state and actions. The steps are Connect (with the fields pull for a Zendesk account), Tables,
 // Mapping, Pull (a Zendesk account's data, once the mapping is locked), Review and Run, plus a reset. All state
-// lives in the site's doctypes, and each action is one call to frappe_zendesk_helpdesk_migrator.api. Runs work in
+// lives in the site's doctypes, and each action is one call to zendesk_to_frappe_helpdesk.api. Runs work in
 // the background, and the page only starts, pauses and reads them.
 import { frappeRequest, toast } from "frappe-ui";
 import { computed, reactive } from "vue";
@@ -67,7 +67,7 @@ export const since = (date) => (date ? (S.now - new Date(String(date).replace(" 
 async function api(method, params, get = false) {
   try {
     return await frappeRequest({
-      url: `frappe_zendesk_helpdesk_migrator.api.${method}`,
+      url: `zendesk_to_frappe_helpdesk.api.${method}`,
       method: get ? "GET" : "POST",
       params: params || {},
     });

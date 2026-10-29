@@ -1,5 +1,5 @@
 {
-  "name": "frappe-zendesk-helpdesk-migrator-ui",
+  "name": "zendesk-to-frappe-helpdesk-ui",
   "private": true,
   "version": "0.0.0",
   "type": "module",

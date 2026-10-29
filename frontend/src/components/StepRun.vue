@@ -59,7 +59,7 @@
           variant="outline"
           icon-left="lucide-download"
           label="Report"
-          :link="`/api/method/frappe_zendesk_helpdesk_migrator.api.download_report?name=${encodeURIComponent(run.name)}`"
+          :link="`/api/method/zendesk_to_frappe_helpdesk.api.download_report?name=${encodeURIComponent(run.name)}`"
         />
         <Button variant="outline" icon-right="lucide-external-link" label="Open Helpdesk" link="/helpdesk" />
       </div>

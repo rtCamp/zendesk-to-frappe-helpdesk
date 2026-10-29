@@ -1,0 +1,55 @@
+{
+ "actions": [],
+ "creation": "2026-10-15 10:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "entity",
+  "source_table",
+  "row_count",
+  "status"
+ ],
+ "fields": [
+  {
+   "fieldname": "entity",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Zendesk data",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "source_table",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Source table"
+  },
+  {
+   "fieldname": "row_count",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Rows",
+   "read_only": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Status",
+   "options": "Detected\nSelected\nNot found\nNot mapped\nTo be pulled",
+   "read_only": 1
+  }
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-10-26 12:37:52.899766",
+ "modified_by": "Administrator",
+ "module": "Zendesk to Frappe Helpdesk",
+ "name": "Zendesk Migration Table",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

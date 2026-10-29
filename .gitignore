@@ -38,6 +38,6 @@ config.toml
 # Migration error reports written by CSVGenerator
 migration_errors_*.csv
 
-# The connector page's build (frontend/): made by `bench build --app frappe_zendesk_helpdesk_migrator`
-frappe_zendesk_helpdesk_migrator/public/frontend
-frappe_zendesk_helpdesk_migrator/www/zendesk_migration.html
+# The connector page's build (frontend/): made by `bench build --app zendesk_to_frappe_helpdesk`
+zendesk_to_frappe_helpdesk/public/frontend
+zendesk_to_frappe_helpdesk/www/zendesk_migration.html

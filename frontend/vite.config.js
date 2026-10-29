@@ -11,9 +11,9 @@ export default defineConfig({
       lucideIcons: true,
       jinjaBootData: true,
       buildConfig: {
-        outDir: "../frappe_zendesk_helpdesk_migrator/public/frontend",
+        outDir: "../zendesk_to_frappe_helpdesk/public/frontend",
         emptyOutDir: true,
-        indexHtmlPath: "../frappe_zendesk_helpdesk_migrator/www/zendesk_migration.html",
+        indexHtmlPath: "../zendesk_to_frappe_helpdesk/www/zendesk_migration.html",
       },
     }),
     vue(),
