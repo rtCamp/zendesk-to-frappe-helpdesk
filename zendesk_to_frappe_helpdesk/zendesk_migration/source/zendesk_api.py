@@ -52,7 +52,9 @@ def account_url(value: str) -> str:
 
 
 class Client:
-    def __init__(self, url: str, email: str, token: str, session=None, sleep=None, on_wait=None):
+    def __init__(
+        self, url: str, email: str, token: str, session=None, sleep=None, on_wait=None, retries=RETRIES, timeout=TIMEOUT
+    ):
         if not (email and token):
             raise Refused("Set the Zendesk admin email and API token.")
         self.base = account_url(url)
@@ -61,6 +63,8 @@ class Client:
         self.session = session or requests.Session()
         self.sleep = sleep or time.sleep
         self.on_wait = on_wait or (lambda seconds: None)  # Called before each rate-limit sleep.
+        self.retries = retries  # Tries after the first, for connection errors, timeouts and 5xx answers.
+        self.timeout = timeout  # Seconds per request.
 
     def url(self, path: str) -> str:
         """Return the URL for an API path or a next-page URL Zendesk gave, only ever on the account's own host."""
@@ -75,7 +79,7 @@ class Client:
         failures = 0
         while True:
             try:
-                response = self.session.get(url, params=params, auth=self.auth, timeout=TIMEOUT)
+                response = self.session.get(url, params=params, auth=self.auth, timeout=self.timeout)
             except requests.RequestException as e:
                 failures = self.retry(failures, f"{type(e).__name__}: {e}", params)
                 continue
@@ -103,8 +107,9 @@ class Client:
         Incremental exports size their pages with per_page and cursor-paged lists with page[size]. A next-page
         URL from Zendesk carries its size in the URL itself, so only a first page can be made smaller.
         """
-        if failures >= RETRIES:
-            raise ZendeskError(f"Zendesk did not answer after {RETRIES + 1} tries: {reason}")
+        if failures >= self.retries:
+            tries = f" after {self.retries + 1} tries" if self.retries else ""
+            raise ZendeskError(f"Zendesk did not answer{tries}: {reason}")
         for size_param in ("per_page", "page[size]"):
             if params.get(size_param, 0) > MIN_PAGE:
                 params[size_param] = max(MIN_PAGE, params[size_param] // 2)

@@ -40,9 +40,9 @@ SEAL = "seal"
 FIELDS, DATA = "fields", "data"
 
 
-def client(on_wait=None) -> Client:
+def client(on_wait=None, **options) -> Client:
     account = conf.zendesk_account()
-    return Client(account.get("url"), account.get("email"), account.get("token"), on_wait=on_wait)
+    return Client(account.get("url"), account.get("email"), account.get("token"), on_wait=on_wait, **options)
 
 
 def chosen_streams(scope: str = DATA) -> list[streams.Stream]:

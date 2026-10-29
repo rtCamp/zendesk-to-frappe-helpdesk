@@ -486,6 +486,37 @@ class TestRetry(UnitTestCase):
         self.assertEqual(params, {"per_page": 500, "page[size]": zendesk_api.MIN_PAGE})
 
 
+class TestConnectionTestFailsFast(UnitTestCase):
+    """The connection test reports an account it cannot reach at once, without the pull's retries."""
+
+    def test_an_unreachable_account_is_reported_after_one_try(self):
+        from types import SimpleNamespace
+
+        import requests
+
+        timeouts, sleeps = [], []
+
+        def refuse(url, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            raise requests.ConnectionError("Connection refused")
+
+        def client(on_wait=None, **options):
+            session = SimpleNamespace(get=refuse)
+            return zendesk_api.Client(
+                "http://127.0.0.1:9", EMAIL, TOKEN, session=session, sleep=sleeps.append, **options
+            )
+
+        with (
+            patch.object(conf, "settings", return_value=frappe._dict(source=conf.ZENDESK)),
+            patch.object(pull, "client", client),
+        ):
+            result = conf.test_connection()
+        self.assertFalse(result["ok"])
+        self.assertIn("Connection refused", result["error"])
+        self.assertEqual(timeouts, [conf.TEST_TIMEOUT])
+        self.assertEqual(sleeps, [])
+
+
 class TestSealedPaths(UnitTestCase):
     def test_a_pull_file_whose_path_has_a_quote_is_sealed(self):
         import tempfile

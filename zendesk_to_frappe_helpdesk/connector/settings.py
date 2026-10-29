@@ -173,12 +173,16 @@ def test_connection() -> dict:
     }
 
 
+TEST_TIMEOUT = 15  # Seconds the connection test waits for Zendesk.
+
+
 def test_zendesk() -> dict:
     from zendesk_to_frappe_helpdesk.connector.pull import client
     from zendesk_to_frappe_helpdesk.zendesk_migration.source.zendesk_api import ZendeskError
 
     try:
-        api = client()
+        # One short try: the page waits on this answer, and a pull keeps its own retries.
+        api = client(retries=0, timeout=TEST_TIMEOUT)
         # Read the count directly, because api.count() treats a refused sign-in as "no count".
         tickets = api.get("tickets/count.json")["count"]["value"]
     except (ZendeskError, KeyError, TypeError) as e:
