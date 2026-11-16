@@ -11,6 +11,7 @@ from datetime import datetime
 import frappe
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration.base import safe_text
 from zendesk_to_frappe_helpdesk.zendesk_migration.discover import connect_source
 from zendesk_to_frappe_helpdesk.zendesk_migration.plan import STEPS, Planner
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
@@ -75,7 +76,7 @@ def sample_tickets(planner: Planner, size: int) -> dict:
             "File", {"attached_to_doctype": "HD Ticket Comment", "attached_to_name": ["in", notes or [""]]}
         )
         expected = {
-            "subject": (subject or "")[:NAME_LENGTH],
+            "subject": safe_text((subject or "")[:NAME_LENGTH], length=NAME_LENGTH),  # As the insert stores it.
             "status": status_map.get(status or "", ("Open", "Open"))[0],
             "priority": active_profile().priority_map.get(priority or ""),
             "creation": local_datetime(created),

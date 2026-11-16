@@ -161,12 +161,12 @@
       "additionalProperties": false,
       "properties": {
         "intents": {
-          "description": "Intent keys to create as triage intents (with helpdesk_extended).",
+          "description": "Intent keys to create as triage intents (with frappe_helpdesk_xt).",
           "type": "array",
           "items": {"type": "string"}
         },
         "sub_intents": {
-          "description": "Sub-intent key -> title, created as triage sub-intents (with helpdesk_extended).",
+          "description": "Sub-intent key -> title, created as triage sub-intents (with frappe_helpdesk_xt).",
           "type": "object",
           "additionalProperties": {"type": "string"}
         }

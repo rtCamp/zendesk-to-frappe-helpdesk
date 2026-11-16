@@ -2,7 +2,7 @@
 
 A full migration with the `dummy` test profile (fixtures/dummy.yaml) must keep writing what it wrote
 when the baseline was recorded. There is one baseline per target. Stock Helpdesk uses
-fixtures/dummy_baseline_stock.json, and Helpdesk with helpdesk_extended uses
+fixtures/dummy_baseline_stock.json, and Helpdesk with frappe_helpdesk_xt uses
 fixtures/dummy_baseline_extended.json.
 
 `record()` runs the whole migration twice on a clean site and stores the fingerprint. A column that
@@ -41,7 +41,7 @@ TICKET_SIDE = ("HD Ticket", "Communication", "HD Ticket Comment")
 # rule moves whenever any ticket is created on the site.
 RUNTIME_COLUMNS = {"Assignment Rule": ("last_user", "modified")}
 
-# helpdesk_extended's doctypes the migration writes, each parent with its child tables.
+# frappe_helpdesk_xt's doctypes the migration writes, each parent with its child tables.
 EXTENDED_TABLES = (
     (targets.TRIGGER, (targets.TRIGGER_ACTION,)),
     (targets.AUTOMATION, (targets.AUTOMATION_ACTION,)),

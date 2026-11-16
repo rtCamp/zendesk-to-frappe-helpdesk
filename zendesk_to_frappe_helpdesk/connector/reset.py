@@ -77,7 +77,8 @@ def reset_site(note) -> list[str]:
     *note* is called with each doctype and the number of its rows deleted.
     """
     from zendesk_to_frappe_helpdesk.zendesk_migration.load_state import TABLE, ensure_table
-    from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, team_names
+    from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate import ticket_tags
+    from zendesk_to_frappe_helpdesk.zendesk_migration.utils import team_names
 
     use_profile(mapping.draft_profile())
     copy = pulled_everything()
@@ -116,7 +117,7 @@ def reset_site(note) -> list[str]:
                     CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) AS t(value)
                 WHERE t.value <> ''"""
             )
-            tags = sorted({tag[:NAME_LENGTH] for tag in tags})
+            tags = sorted(set(ticket_tags(tags)))  # Cleaned and cut as the steps named them.
             views = [str(view_id) for view_id in column(f"SELECT id FROM {tables['views']}")]
             rules = {
                 key: [str(rule_id) for rule_id in column(f"SELECT id FROM {tables[key]}")]

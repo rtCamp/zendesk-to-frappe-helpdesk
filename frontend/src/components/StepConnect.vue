@@ -95,7 +95,7 @@
           <span class="w-44">
             <Badge
               :theme="!needsExtended || extended ? 'green' : 'gray'"
-              :label="!needsExtended || extended ? 'Yes' : 'Needs Helpdesk Extended'"
+              :label="!needsExtended || extended ? 'Yes' : 'Needs Frappe Helpdesk xt'"
             />
           </span>
         </div>
@@ -138,7 +138,7 @@ const OPTIONAL = [
   ["pull_metric_events", "Also pull ticket metric events (response and resolution times; slow: 100 a request)"],
   ["pull_email_notifications", "Also pull email notifications (email threading)"],
 ];
-// [record type, needs frappe_helpdesk_extended]
+// [record type, needs frappe_helpdesk_xt]
 const CAPABILITIES = [
   ["Tickets, comments, attachments", false],
   ["Customers, agents, teams", false],

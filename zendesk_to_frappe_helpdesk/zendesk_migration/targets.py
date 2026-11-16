@@ -1,6 +1,6 @@
-"""What the target site can hold: stock Helpdesk, with or without the helpdesk_extended app.
+"""What the target site can hold: stock Helpdesk, with or without the frappe_helpdesk_xt app.
 
-Every doctype and field name helpdesk_extended provides lives in this module, and nowhere else in the
+Every doctype and field name frappe_helpdesk_xt provides lives in this module, and nowhere else in the
 migrator. The app is detected once per site and process. Without it, rules, macros, view team restrictions, AI
 triage and the extended ticket timestamps are skipped, and `plan` lists each with SKIP_REASON.
 The migrator never creates these doctypes or fields, and never writes the app's settings.
@@ -8,7 +8,7 @@ The migrator never creates these doctypes or fields, and never writes the app's 
 
 import frappe
 
-APP = "frappe_helpdesk_extended"
+APP = "frappe_helpdesk_xt"
 SKIP_REASON = f"{APP} not installed"
 
 # Rules ------------------------------------------------------------------------
@@ -59,7 +59,7 @@ MACRO_TEAM_FIELD = "team"
 
 # Ticket fields the rules read and write --------------------------------------
 
-# helpdesk_extended's own fields on HD Ticket. The migrator never offers them as targets.
+# frappe_helpdesk_xt's own fields on HD Ticket. The migrator never offers them as targets.
 FIELD_PREFIX = "hdx_"
 STATUS_CHANGED_ON = "hdx_status_changed_on"
 SOLVED_ON = "hdx_solved_on"
@@ -135,7 +135,7 @@ _installed: dict[str, bool] = {}
 
 
 def extended() -> bool:
-    """Return whether helpdesk_extended is installed on this site. The check runs once per site and process: one
+    """Return whether frappe_helpdesk_xt is installed on this site. The check runs once per site and process: one
     web or worker process serves many sites, so one site's answer must never stand for another's."""
     site = getattr(frappe.local, "site", None)
     if site not in _installed:

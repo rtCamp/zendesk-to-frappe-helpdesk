@@ -30,7 +30,7 @@ def intent_records(keys, taken=()) -> list[dict]:
 
 
 class IntentMigration(ZendeskMigrationBase):
-    """Create helpdesk_extended's intents, sub-intents and sentiments. Does nothing without the app."""
+    """Create frappe_helpdesk_xt's intents, sub-intents and sentiments. Does nothing without the app."""
 
     def __init__(self, **kwargs):
         # The records come from the profile, so no export table is read.

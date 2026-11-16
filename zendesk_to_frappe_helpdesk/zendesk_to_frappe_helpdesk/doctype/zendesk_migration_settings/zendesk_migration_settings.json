@@ -224,7 +224,7 @@
    "label": "Keep triggers and automations active"
   },
   {
-   "description": "One per line, as key: title. Created as triage sub-intents with helpdesk_extended",
+   "description": "One per line, as key: title. Created as triage sub-intents with frappe_helpdesk_xt",
    "fieldname": "sub_intents",
    "fieldtype": "Small Text",
    "label": "AI sub-intents"
@@ -260,7 +260,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-11-08 12:00:00.000000",
+ "modified": "2026-11-16 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Zendesk to Frappe Helpdesk",
  "name": "Zendesk Migration Settings",

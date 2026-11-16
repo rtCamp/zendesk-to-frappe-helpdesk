@@ -43,7 +43,7 @@ def run(
     with_intent: bool,
     keep_active: bool,
 ):
-    """Migrate Zendesk automations (needs Helpdesk Extended)."""
+    """Migrate Zendesk automations (needs Frappe Helpdesk xt)."""
 
     migration = AutomationMigration(
         start=start,

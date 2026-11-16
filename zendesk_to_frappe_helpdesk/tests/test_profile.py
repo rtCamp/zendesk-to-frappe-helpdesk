@@ -1,6 +1,6 @@
 """Client profiles and the target.
 
-Covers the profile loader and schema, code free of client data and of any client's name, helpdesk_extended
+Covers the profile loader and schema, code free of client data and of any client's name, frappe_helpdesk_xt
 detection, and the baseline. A full migration with the dummy profile must write what it wrote when the
 baseline was recorded.
 """
@@ -236,7 +236,7 @@ class TestCodeHoldsNoClientData(UnitTestCase):
 
 
 class TestTargets(UnitTestCase):
-    """Target detection: stock Helpdesk, with or without helpdesk_extended."""
+    """Target detection: stock Helpdesk, with or without frappe_helpdesk_xt."""
 
     def tearDown(self):
         targets.reset()
@@ -402,7 +402,7 @@ class TestDummyProfileBaseline(StepTestCase):
     """Every step on the dummy export with the dummy profile, compared with this target's baseline.
 
     The baseline is fixtures/dummy_baseline_stock.json, or fixtures/dummy_baseline_extended.json with
-    helpdesk_extended.
+    frappe_helpdesk_xt.
     """
 
     def test_full_migration_matches_the_baseline(self):

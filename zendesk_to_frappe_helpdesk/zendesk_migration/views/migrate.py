@@ -31,7 +31,7 @@ VIEW_CONDITION_FIELD_MAP = {
     "satisfaction_score": "feedback_rating",
     "description_includes_word": "description",
 }
-# Hours-since-status conditions, such as SOLVED < 24. Only helpdesk_extended keeps status timestamps.
+# Hours-since-status conditions, such as SOLVED < 24. Only frappe_helpdesk_xt keeps status timestamps.
 STATUS_AGE_CONDITION_FIELDS = {"NEW", "OPEN", "PENDING", "HOLD", "SOLVED", "CLOSED"}
 # Conditions no HD Ticket filter expresses. A view using one goes to manual review.
 NO_FILTER_CONDITION_FIELDS = {"due_at", "organization_id", "support_type"}
@@ -104,7 +104,7 @@ HD_TICKET_COLUMN_DEFAULTS = {
     "creation": {"type": "Datetime", "width": "8rem"},
     "modified": {"type": "Datetime", "width": "8rem"},
     "last_customer_response": {"type": "Datetime", "width": "8rem"},
-    targets.SATISFACTION_OFFERED: {"type": "Data", "width": "10rem"},  # helpdesk_extended
+    targets.SATISFACTION_OFFERED: {"type": "Data", "width": "10rem"},  # frappe_helpdesk_xt
 }
 
 # HD Ticket fieldname -> the doctype a filter value must exist in, or a marker for a special check.
@@ -361,7 +361,7 @@ class ViewsMigration(ZendeskMigrationBase):
     def _status_age(self, field, raw_op, value):
         """Filter for the hours since a status.
 
-        helpdesk_extended records when the status last changed and when the ticket was solved. Stock
+        frappe_helpdesk_xt records when the status last changed and when the ticket was solved. Stock
         Helpdesk records neither.
         """
         if not targets.extended():
@@ -615,7 +615,7 @@ class ViewsMigration(ZendeskMigrationBase):
     def _build_access(self, view, warnings):
         """Who can see the view.
 
-        Team restrictions need helpdesk_extended. Without it, the view is imported private and the
+        Team restrictions need frappe_helpdesk_xt. Without it, the view is imported private and the
         restriction is reported.
         """
         restriction = view.get("restriction")
@@ -655,7 +655,7 @@ class ViewsMigration(ZendeskMigrationBase):
     def _disabled(self, view) -> dict:
         """Disable a view that is inactive in Zendesk.
 
-        Without helpdesk_extended, the view is imported enabled and reported.
+        Without frappe_helpdesk_xt, the view is imported enabled and reported.
         """
         inactive = not view.get("active", True)
         if targets.extended():

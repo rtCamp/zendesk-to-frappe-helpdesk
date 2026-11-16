@@ -25,6 +25,7 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.utils import (
     NAME_LENGTH,
     collation_keys,
     get_logger,
+    plain,
     team_names,
     valid_email,
 )
@@ -54,7 +55,7 @@ EXTENDED_COUNTED = (targets.TRIGGER_CATEGORY, targets.TRIGGER, targets.AUTOMATIO
 
 
 def counted() -> dict[str, str]:
-    """The doctypes this site's plan counts: stock Helpdesk's, and helpdesk_extended's rules when installed."""
+    """The doctypes this site's plan counts: stock Helpdesk's, and frappe_helpdesk_xt's rules when installed."""
     return {**STOCK_COUNTED, **({doctype: "" for doctype in EXTENDED_COUNTED} if targets.extended() else {})}
 
 
@@ -137,8 +138,9 @@ class Planner:
     def count_tags(self, names):
         """Count tags as the site stores them, so the count matches what the steps write.
 
-        Names are cut to 140 characters, and names that MariaDB's collation treats as equal count once."""
-        names = {str(name)[:NAME_LENGTH] for name in names if name}
+        Names lose their markup and are cut to 140 characters, and names that MariaDB's collation treats as equal
+        count once."""
+        names = {plain(str(name))[:NAME_LENGTH] for name in names if name} - {""}
         keys = collation_keys(names)
         self.count("Tag", {keys[name] for name in names}, {keys[name] for name in existing("Tag", names)})
 
@@ -270,10 +272,10 @@ class Planner:
         self.count(doctype, ids, existing(doctype, ids))
 
     def _extended_only(self, feature: str) -> bool:
-        """Return whether helpdesk_extended is installed. Without it, list *feature* as skipped."""
+        """Return whether frappe_helpdesk_xt is installed. Without it, list *feature* as skipped."""
         if targets.extended():
             return True
-        self.leave_out("skipped without helpdesk_extended", [f"{feature}: {targets.SKIP_REASON}"])
+        self.leave_out("skipped without frappe_helpdesk_xt", [f"{feature}: {targets.SKIP_REASON}"])
         return False
 
     def plan_trigger_categories(self):
@@ -433,7 +435,7 @@ class Planner:
             getattr(self, f"plan_{step}")()
         if not targets.extended() and "tickets" in steps:
             self.leave_out(
-                "skipped without helpdesk_extended",
+                "skipped without frappe_helpdesk_xt",
                 [
                     f"intents, sub-intents, sentiments and the tickets' AI triage fields: {targets.SKIP_REASON}",
                     f"extended ticket timestamps: {targets.SKIP_REASON}",

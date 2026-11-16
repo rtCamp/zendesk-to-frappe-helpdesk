@@ -2,12 +2,12 @@
 
 A Frappe app that migrates a Zendesk account into Frappe Helpdesk. It reads either the account itself, through
 the Zendesk API, or a Zendesk export already loaded into PostgreSQL (such as Airbyte's), and writes stock
-Helpdesk's doctypes, plus Helpdesk Extended's when the site has that app.
+Helpdesk's doctypes, plus Frappe Helpdesk xt's when the site has that app.
 
 ```
 Zendesk account ──pull──► DuckDB file ─┐
                                        ├──► migration ──► tickets, comments, attachments, users, teams, tags,
-Zendesk export (PostgreSQL) ───────────┘                  views; with Helpdesk Extended also rules, macros, AI triage
+Zendesk export (PostgreSQL) ───────────┘                  views; with Frappe Helpdesk xt also rules, macros, AI triage
 ```
 
 Run it from the page at `/zendesk_migration` or from the command line. Both run the same code and write the same
@@ -15,7 +15,7 @@ records.
 
 ## Requirements
 
-- Frappe 16 on Python 3.14, with `helpdesk` installed. `frappe_helpdesk_extended` is optional.
+- Frappe 16 on Python 3.14, with `helpdesk` installed. `frappe_helpdesk_xt` is optional.
 - A Zendesk admin email and API token, or the export in PostgreSQL.
 - The site's scheduler on, and a worker on the `long` queue.
 - A backup of the site: `bench --site $SITE backup --with-files`. Try it on a scratch site first.
@@ -86,7 +86,7 @@ counted. The steps run in this order, and each can also be run on its own (`<gro
 1. `tag`
 2. `user migrate-agents` (users, agents, teams)
 3. `user migrate-customers`
-4. `trigger-category`, `trigger`, `automation`, `macros` (Helpdesk Extended)
+4. `trigger-category`, `trigger`, `automation`, `macros` (Frappe Helpdesk xt)
 5. `ticket run` (tickets, comments, tags, followers, assignments)
 6. `ticket attachments`
 7. `views`
@@ -96,7 +96,7 @@ disabled. Turn them on after the switch with `trigger activate` and `automation 
 
 ## What migrates
 
-| | Stock Helpdesk | With Helpdesk Extended |
+| | Stock Helpdesk | With Frappe Helpdesk xt |
 |---|---|---|
 | Users, agents, teams, customers, tickets, comments, emails, attachments, tags, types, statuses, priorities, views | yes | yes |
 | Trigger categories, triggers, automations, macros | listed as skipped | yes (rules disabled) |
@@ -109,7 +109,7 @@ disabled. Turn them on after the switch with `trigger activate` and `automation 
   to), or set `--on-collision skip`.
 - Attachments are copied into the site's own storage. Set `attachments.file_url` to link files you placed
   elsewhere instead.
-- Turn off Helpdesk Extended's "auto triage on create" during the migration: it would re-triage every migrated
+- Turn off Frappe Helpdesk xt's "auto triage on create" during the migration: it would re-triage every migrated
   ticket.
 
 ## Going live
@@ -148,7 +148,7 @@ The page's source is in `frontend/` (Vue and frappe-ui). After changing it, run 
 is not committed.
 
 Tests are Frappe test cases in `zendesk_to_frappe_helpdesk/tests`. Run them on scratch sites with `allow_tests` set,
-one with stock Helpdesk and one with Helpdesk Extended:
+one with stock Helpdesk and one with Frappe Helpdesk xt:
 
 ```bash
 bench --site zdtest-stock.localhost run-tests --app zendesk_to_frappe_helpdesk

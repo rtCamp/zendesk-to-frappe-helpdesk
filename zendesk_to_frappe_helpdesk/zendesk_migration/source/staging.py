@@ -188,11 +188,12 @@ def sort_keys(columns: list[str]) -> list[str]:
     return [*keys, "_seq"]
 
 
-def seal(source: str, target: str, dedupe: bool = True) -> dict[str, int]:
+def seal(source: str, target: str, dedupe: bool = True, keep_all: tuple = ()) -> dict[str, int]:
     """Write *target* from the pull file *source* and return each table's row count.
 
-    Each table is sorted, `_seq` becomes `ctid`, and with *dedupe* only the latest copy of each record is kept.
-    The file is written beside *target* first, so a seal cut short leaves no half-written file under its name."""
+    Each table is sorted, `_seq` becomes `ctid`, and with *dedupe* only the latest copy of each record is kept,
+    except in the tables *keep_all* names, which keep every copy (a reset reads every email a user ever had). The
+    file is written beside *target* first, so a seal cut short leaves no half-written file under its name."""
     partial = f"{target}.part"
     remove(partial)
     counts = {}
@@ -213,7 +214,7 @@ def seal(source: str, target: str, dedupe: bool = True) -> dict[str, int]:
                 ).fetchall()
             ]
             query = f"SELECT * EXCLUDE (_seq), _seq AS ctid FROM pulled.main.{quote(table)}"
-            if dedupe:
+            if dedupe and table not in keep_all:
                 # A record is identified by its id, else its name (tags), else all its values (email
                 # notifications). The latest copy is the one the steps would choose, by updated_at, then pull
                 # order.

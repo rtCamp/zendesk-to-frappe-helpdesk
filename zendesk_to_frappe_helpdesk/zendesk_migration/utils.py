@@ -77,16 +77,16 @@ def get_logger() -> logging.Logger:
 
 NAME_LENGTH = 140  # characters in a Frappe document name or Data field
 MARKUP = str.maketrans("", "", "<>")
+TAG = re.compile(r"<[^<>]*>")
 
 
 def plain(text: str) -> str:
-    """*text* without angle brackets, for a document name or a value a Link holds.
+    """*text* without markup, for a document name or a value a Link holds: tags go, then any stray angle bracket.
 
     Desk shows names and link titles as HTML, so a name from Zendesk must carry no markup. A name is matched
-    exactly wherever it is used, so every step cleans it with this same function: dropping the two characters
-    gives the same text everywhere, which sanitising HTML would not.
+    exactly wherever it is used, so every step, the plan and the reconciliation clean it with this one function.
     """
-    return text.translate(MARKUP)
+    return TAG.sub("", text).translate(MARKUP)
 
 
 def clip(text, length: int = NAME_LENGTH) -> str:

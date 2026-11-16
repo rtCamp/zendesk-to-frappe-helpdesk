@@ -1,6 +1,6 @@
-"""Zendesk trigger and automation rules in helpdesk_extended's rule format.
+"""Zendesk trigger and automation rules in frappe_helpdesk_xt's rule format.
 
-The format is the app's data contract (helpdesk_extended README, "Rules, macros and views: the data
+The format is the app's data contract (frappe_helpdesk_xt README, "Rules, macros and views: the data
 contract"). A condition leaf is `[category, field, operator, value]`. An action row is
 `{category, sub_category, value, subject, message}`.
 

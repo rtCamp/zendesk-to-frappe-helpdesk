@@ -19,7 +19,7 @@ add_to_apps_screen = [
 # Apps
 # ------------------
 
-# The migration writes stock Helpdesk doctypes. When the optional helpdesk_extended app is installed it
+# The migration writes stock Helpdesk doctypes. When the optional frappe_helpdesk_xt app is installed it
 # also imports rules, macros, view restrictions and AI triage (see zendesk_migration/targets.py).
 required_apps = ["helpdesk"]
 

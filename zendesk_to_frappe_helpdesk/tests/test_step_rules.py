@@ -64,7 +64,7 @@ def drop_unused_ticket_types():
     frappe.db.delete("HD Ticket Type", {"name": ["not in", list(FRESH_TICKET_TYPES | used - {None})]})
 
 
-def check_against_helpdesk_extended(case, doctype, context, names):
+def check_against_helpdesk_xt(case, doctype, context, names):
     """The rules follow the contract, pass the app's own validation, and its evaluator reads them."""
     from .contract import rule_problems
 
@@ -74,12 +74,12 @@ def check_against_helpdesk_extended(case, doctype, context, names):
         doc = frappe.get_doc(doctype, name)
         doc.run_method("validate")
         if context == "trigger":
-            from frappe_helpdesk_extended.rules.triggers import _trigger_matches
+            from frappe_helpdesk_xt.rules.triggers import _trigger_matches
 
             for event in ("created", "updated"):
                 _trigger_matches(ticket, doc, event=event, before_doc=ticket)
         else:
-            from frappe_helpdesk_extended.rules.automation import _build_condition, _eval_leaf
+            from frappe_helpdesk_xt.rules.automation import _build_condition, _eval_leaf
 
             ticket_table = frappe.qb.DocType("HD Ticket")
             for key in ("meet_all", "meet_any"):
@@ -94,7 +94,7 @@ class TestRulesWithoutExtended(StepTestCase):
     def test_rule_steps_skip(self):
         targets.reset()
         if targets.extended():
-            self.skipTest("helpdesk_extended is installed on this site")
+            self.skipTest("frappe_helpdesk_xt is installed on this site")
         capture = LogCapture()
         logger = logging.getLogger("zendesk_to_frappe_helpdesk")
         logger.addHandler(capture)
@@ -115,7 +115,7 @@ class TestRulesWithoutExtended(StepTestCase):
 
         targets.reset()
         if targets.extended():
-            self.skipTest("helpdesk_extended is installed on this site")
+            self.skipTest("frappe_helpdesk_xt is installed on this site")
         for command in (activate_triggers, activate_automations):
             with patch("click.echo") as echo:
                 inspect.unwrap(command.callback)(None)
@@ -187,11 +187,11 @@ class TestTriggerStep(StepTestCase):
             left_out=self.migration.left_out_items,
         )
 
-    def test_triggers_follow_the_helpdesk_extended_contract(self):
+    def test_triggers_follow_the_helpdesk_xt_contract(self):
         names = frappe.get_all(
             targets.TRIGGER, {"name": ["in", [str(trigger["id"]) for trigger in self.rows]]}, pluck="name"
         )
-        check_against_helpdesk_extended(self, targets.TRIGGER, "trigger", names)
+        check_against_helpdesk_xt(self, targets.TRIGGER, "trigger", names)
 
     def test_subcategory_conditions_need_a_mapped_field(self):
         """No ticket types or subtypes are made from subcategories.
@@ -233,7 +233,7 @@ class TestAutomationStep(StepTestCase):
         names = frappe.get_all(
             targets.AUTOMATION, {"name": ["in", [str(automation["id"]) for automation in self.rows]]}, pluck="name"
         )
-        check_against_helpdesk_extended(self, targets.AUTOMATION, "automation", names)
+        check_against_helpdesk_xt(self, targets.AUTOMATION, "automation", names)
 
 
 class TestMacroStep(StepTestCase):
@@ -280,7 +280,7 @@ class TestMacroStep(StepTestCase):
             elif teams.get(row.name, set()) != expected_teams:
                 problems[macro["id"]] = "teams differ"
         self.assertEqual(problems, {})
-        # helpdesk_extended's own validation checks one action per field and known fields and values.
+        # frappe_helpdesk_xt's own validation checks one action per field and known fields and values.
         for rows in target.values():
             frappe.get_doc(targets.MACRO, rows[0].name).run_method("validate")
 
@@ -297,7 +297,7 @@ def always_true(condition):
 def needs_manual_review(conditions, extended):
     """Whether any condition cannot become a Helpdesk view filter without changing which tickets the view shows.
 
-    Hours since a status need helpdesk_extended's status timestamps.
+    Hours since a status need frappe_helpdesk_xt's status timestamps.
     """
     for condition in (conditions or {}).get("all", []) + (conditions or {}).get("any", []):
         field, value = condition.get("field"), condition.get("value")
@@ -346,7 +346,7 @@ class TestViewStep(StepTestCase):
     def test_every_view_is_migrated_or_listed_for_manual_review(self):
         """A view whose meaning would change is not created, and is reported.
 
-        Team restrictions and disabling need helpdesk_extended. Without it, each one is reported.
+        Team restrictions and disabling need frappe_helpdesk_xt. Without it, each one is reported.
         """
         fields = ["name", "label", "dt", *([targets.VIEW_DISABLED] if self.extended else [])]
         target = {

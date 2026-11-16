@@ -225,7 +225,7 @@ class TestAutomationTranslation(UnitTestCase):
 
 
 class TestStockTarget(UnitTestCase):
-    """A value that only helpdesk_extended stores has no condition or action without it."""
+    """A value that only frappe_helpdesk_xt stores has no condition or action without it."""
 
     def test_extended_only(self):
         with patch.object(targets, "extended", return_value=False):
@@ -323,7 +323,7 @@ class TestWholeRules(UnitTestCase):
 
 
 class TestFlatAutomations(UnitTestCase):
-    """helpdesk_extended checks automation conditions as flat lists.
+    """frappe_helpdesk_xt checks automation conditions as flat lists.
 
     An OR group is moved into meet_any when that keeps its meaning, and the rule is left out when it does not.
     """

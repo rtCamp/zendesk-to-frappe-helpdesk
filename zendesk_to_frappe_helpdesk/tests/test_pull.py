@@ -529,3 +529,38 @@ class TestSealedPaths(UnitTestCase):
             target = os.path.join(folder, "export.duckdb")
             self.assertEqual(staging.seal(source, target), {"zendesk_groups": 1})
             self.assertTrue(os.path.exists(target))
+
+    def test_a_reset_reads_every_copy_of_each_user(self):
+        import tempfile
+        from types import SimpleNamespace
+
+        import duckdb
+
+        from zendesk_to_frappe_helpdesk.connector import reset
+
+        with tempfile.TemporaryDirectory() as folder:  # A throwaway folder: nothing of the site's is touched.
+            source = os.path.join(folder, "pull.duckdb")
+            columns = {"id": "BIGINT", "email": "VARCHAR", "updated_at": "VARCHAR"}
+            with staging.Writer(source) as writer:
+                writer.write(
+                    "zendesk_incremental_users",
+                    columns,
+                    [{"id": 1, "email": "old@example.test", "updated_at": "2026-01-01T00:00:00Z"}],
+                )
+                writer.write(
+                    "zendesk_incremental_users",
+                    columns,
+                    [{"id": 1, "email": "new@example.test", "updated_at": "2026-02-01T00:00:00Z"}],
+                )
+            target = os.path.join(folder, "reset-source.duckdb")
+            settings = SimpleNamespace(source=conf.ZENDESK)
+            with (
+                patch.object(conf, "settings", return_value=settings),
+                patch.object(pull, "pull_path", return_value=source),
+                patch.object(staging, "path_of", return_value=target),
+            ):
+                self.assertEqual(reset.pulled_everything(), target)
+            latest = staging.seal(source, os.path.join(folder, "latest.duckdb"))
+            self.assertEqual(latest, {"zendesk_incremental_users": 1})  # A pull's seal keeps the latest copy only.
+            with duckdb.connect(target, read_only=True) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM zendesk_incremental_users").fetchone()[0], 2)

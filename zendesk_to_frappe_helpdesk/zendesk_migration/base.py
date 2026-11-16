@@ -7,7 +7,7 @@ import frappe
 from frappe.contacts.doctype.address.address import make_autoname
 
 from zendesk_to_frappe_helpdesk.zendesk_migration.csv_generator import CSVGenerator
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import get_logger, plain, read_config
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, get_logger, plain, read_config
 
 # One INSERT stays well under MariaDB's max_allowed_packet (16 MB by default). The limit is in bytes of
 # the UTF-8 statement, which can be four times its length in characters.
@@ -21,6 +21,8 @@ SANITISED = {("Communication", "content"), ("HD Ticket Comment", "content")}
 # Columns that hold a document's name, matched exactly wherever the name is used.
 NAME_COLUMNS = {"name", "parent", "_user_tags"}
 NAME_FIELDTYPES = {"Link", "Dynamic Link"}
+# Fields whose column holds 140 characters unless the field sets another length.
+LIMITED_FIELDTYPES = {"Data", "Select"}
 # Fields Frappe stores as typed, and structured values that are not HTML.
 KEPT_FIELDTYPES = {"Attach", "Attach Image", "Barcode", "Code", "JSON"}
 
@@ -58,8 +60,6 @@ def safe_values(doctype: str, fields: list[str], values: list[list]) -> list[lis
     """
     from functools import partial
 
-    from frappe.utils.html_utils import sanitize_html
-
     meta = frappe.get_meta(doctype)
     cleaners = []
     for index, field in enumerate(fields):
@@ -74,7 +74,8 @@ def safe_values(doctype: str, fields: list[str], values: list[list]) -> list[lis
         if df.fieldtype in NAME_FIELDTYPES:
             cleaners.append((index, plain))
         else:
-            cleaners.append((index, partial(sanitize_html, linkify=df.fieldtype == "Text Editor")))
+            length = df.length or (NAME_LENGTH if df.fieldtype in LIMITED_FIELDTYPES else None)
+            cleaners.append((index, partial(safe_text, linkify=df.fieldtype == "Text Editor", length=length)))
     if not cleaners:
         return values
     rows = []
@@ -86,6 +87,25 @@ def safe_values(doctype: str, fields: list[str], values: list[list]) -> list[lis
                 row[index] = clean(value)
         rows.append(row)
     return rows
+
+
+def safe_text(value, linkify: bool = False, length: int | None = None):
+    """A text value as a normal save stores it: markup sanitised by Frappe's rules. Text with no markup is kept.
+
+    Sanitising escapes characters, so it can lengthen a value its column could hold. With *length*, the result is
+    cut back to it, before any entity or tag the cut would split, so the database never truncates it mid-way."""
+    from frappe.utils.html_utils import sanitize_html
+
+    if not (isinstance(value, str) and ("<" in value or ">" in value)):
+        return value
+    value = sanitize_html(value, linkify=linkify)
+    if length and len(value) > length:
+        value = value[:length]
+        for start, end in (("&", ";"), ("<", ">")):
+            cut = value.rfind(start)
+            if cut != -1 and end not in value[cut:]:
+                value = value[:cut]
+    return value
 
 
 def _sql_value(value):

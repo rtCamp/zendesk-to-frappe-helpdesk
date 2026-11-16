@@ -216,7 +216,7 @@ def source_tables() -> list[str]:
 
 
 def entities() -> list[str]:
-    """The kinds of Zendesk data this site takes. The rule entities need helpdesk_extended."""
+    """The kinds of Zendesk data this site takes. The rule entities need frappe_helpdesk_xt."""
     return [entity for entity in ENTITIES if targets.extended() or entity not in RULE_ENTITIES]
 
 

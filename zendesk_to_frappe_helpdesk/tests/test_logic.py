@@ -530,9 +530,9 @@ class TestIntentRecords(UnitTestCase):
             [sentiment[0] for sentiment in SENTIMENT_MAP.values()],
         )
 
-    def test_nothing_without_helpdesk_extended(self):
+    def test_nothing_without_helpdesk_xt(self):
         migration = bare(IntentMigration, doctype=targets.INTENT)
-        migration.migrate_intent = lambda: self.fail("intents written without helpdesk_extended")
+        migration.migrate_intent = lambda: self.fail("intents written without frappe_helpdesk_xt")
         with patch.object(targets, "extended", return_value=False):
             migration.migrate()
 
@@ -554,12 +554,10 @@ class TestCustomerNames(UnitTestCase):
         )
 
     def test_names_carry_no_markup(self):
-        self.assertEqual(
-            CustomerMigration.customer_name("<script>Acme</script>", "a@example.test", set()), "scriptAcme/script"
-        )
+        self.assertEqual(CustomerMigration.customer_name("<script>Acme</script>", "a@example.test", set()), "Acme")
         self.assertEqual(
             CustomerMigration.customer_name("<b>Jane</b>", "j@example.test", {"<b>Jane</b>"}),
-            "bJane/b (j@example.test)",
+            "Jane (j@example.test)",
         )
 
     def test_names_stay_within_140_characters(self):
@@ -650,7 +648,7 @@ class TestViewFilters(UnitTestCase):
         )
         self.assertIsNone(self.filters({"field": "priority", "operator": "greater_than", "value": "urgent"}))
 
-    def test_hours_since_status_need_helpdesk_extended(self):
+    def test_hours_since_status_need_helpdesk_xt(self):
         solved = {"field": "SOLVED", "operator": "less_than", "value": "24"}
         pending = {"field": "PENDING", "operator": "greater_than", "value": "168"}
         with patch.object(targets, "extended", return_value=False):
@@ -925,7 +923,7 @@ class TestInsertIgnore(UnitTestCase):
             self.assertNotIn("onerror", text)
             self.assertIn("<b>Hi</b>", text)  # Harmless markup stays, as Frappe keeps it.
         # A name and a link to one lose their angle brackets, the same way every step names the document.
-        self.assertEqual(name, "x1")
+        self.assertEqual(name, "1")
         self.assertNotIn("<", customer)
         self.assertEqual(raised_by, "a<b@example.test")  # Frappe leaves emails as typed.
         # Plain text and the comment HTML the step sanitised already are left alone.
@@ -934,9 +932,19 @@ class TestInsertIgnore(UnitTestCase):
         html = [[script]]
         self.assertEqual(safe_values("Communication", ["content"], html), html)
 
+    def test_sanitising_never_makes_a_value_too_long_for_its_column(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.base import safe_values
+
+        # Escaping "<" as "&lt;" lengthens a subject already cut to 140 characters.
+        subject = "s" * 120 + "<b>bold<</b><i>more</i>"
+        ((stored,),) = safe_values("HD Ticket", ["subject"], [[subject[:140]]])
+        self.assertLessEqual(len(stored), 140)
+        self.assertFalse(stored.endswith("&"))  # No entity or tag split by the cut.
+        self.assertNotIn("&l", stored[-3:])
+
 
 class TestAutoTriage(UnitTestCase):
-    """helpdesk_extended would send every migrated ticket to its AI provider and overwrite its triage."""
+    """frappe_helpdesk_xt would send every migrated ticket to its AI provider and overwrite its triage."""
 
     def problem(self, extended, settings):
         with (
@@ -1677,7 +1685,5 @@ class TestTicketTags(UnitTestCase):
         from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate import ticket_tags
         from zendesk_to_frappe_helpdesk.zendesk_migration.utils import team_names
 
-        self.assertEqual(ticket_tags(["<script>x</script>", "<>"]), ["scriptx/script"])
-        self.assertEqual(
-            team_names([(1, "<img src=x onerror=alert(1)>Sales")]), {"1": "img src=x onerror=alert(1)Sales"}
-        )
+        self.assertEqual(ticket_tags(["<script>x</script>", "<>", "a<b"]), ["x", "ab"])
+        self.assertEqual(team_names([(1, "<img src=x onerror=alert(1)>Sales")]), {"1": "Sales"})

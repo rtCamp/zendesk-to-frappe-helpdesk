@@ -57,7 +57,7 @@ def make_plan() -> dict:
 
         if not data_pulled():
             raise conf.ConnectorError(_("Pull the account's data first."))
-    # Only the steps whose target doctype exists on this site. The rule steps need helpdesk_extended.
+    # Only the steps whose target doctype exists on this site. The rule steps need frappe_helpdesk_xt.
     steps = [step for step, (_source, target) in STEPS.items() if frappe.db.table_exists(target)]
     try:
         profile = mapping.build_profile()
