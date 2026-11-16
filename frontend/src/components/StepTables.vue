@@ -9,7 +9,7 @@
     />
     <span v-if="locked" class="text-p-sm text-ink-gray-5">Unlock the mapping to change tables.</span>
     <div class="ms-auto flex flex-wrap gap-2">
-      <Badge v-for="[status, count] in counts" :key="status" :theme="THEMES[status]" :label="`${count} ${status.toLowerCase()}`" />
+      <Badge v-for="[status, count] in counts" :key="status" :theme="ROW_THEMES[status]" :label="`${count} ${status.toLowerCase()}`" />
     </div>
   </div>
 
@@ -40,7 +40,7 @@
         @update:model-value="(value) => actions.setTable(row.entity, value)"
       />
       <div class="text-right text-base tabular-nums text-ink-gray-7">{{ row.status === "Detected" || row.status === "Selected" ? fmt(row.rows) : "–" }}</div>
-      <div><Badge :theme="THEMES[row.status]" :label="row.status" /></div>
+      <div><Badge :theme="ROW_THEMES[row.status]" :label="row.status" /></div>
     </div>
     <div v-if="!S.server.tables.length" class="px-3.5 py-3 text-p-base text-ink-gray-5">
       Detect the tables to begin.
@@ -63,7 +63,7 @@ import { NONE, S, actions, fmt, locked, missingTables } from "../connector";
 import StepNav from "./StepNav.vue";
 
 const GRID = { gridTemplateColumns: "minmax(14rem, 1fr) minmax(12rem, 18rem) 6rem 6.5rem" };
-const THEMES = { Detected: "blue", Selected: "green", "Not found": "red", "Not mapped": "gray", "To be pulled": "gray" };
+const ROW_THEMES = { Detected: "blue", Selected: "green", "Not found": "red", "Not mapped": "gray", "To be pulled": "gray" };
 
 const tableOptions = computed(() => [
   { label: "Not in this export", value: NONE },

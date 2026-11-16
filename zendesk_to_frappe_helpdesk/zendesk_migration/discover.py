@@ -17,7 +17,7 @@ import frappe
 
 from zendesk_to_frappe_helpdesk.zendesk_migration.source import duck
 from zendesk_to_frappe_helpdesk.zendesk_migration.source.adapter import STANDARD_TABLES
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import get_logger, read_config
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import get_logger
 
 DROPDOWN_TYPES = ("tagger", "multiselect")
 PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
@@ -29,9 +29,6 @@ def connect_source():
     """A read-only connection to the export, under the active profile's source mapping."""
     from zendesk_to_frappe_helpdesk.zendesk_migration.source.adapter import connect
 
-    config = read_config() or {}
-    if (config.get("env") or {}).get("db_type", "postgres") != "postgres":
-        raise ValueError('discover reads a Postgres export: set db_type = "postgres" under [env] in config.toml')
     return connect()
 
 

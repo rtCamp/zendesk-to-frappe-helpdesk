@@ -13,8 +13,9 @@ import frappe
 from frappe import _
 from psycopg2 import sql
 
+from zendesk_to_frappe_helpdesk.connector import jobs
 from zendesk_to_frappe_helpdesk.connector import settings as conf
-from zendesk_to_frappe_helpdesk.zendesk_migration import custom_fields
+from zendesk_to_frappe_helpdesk.zendesk_migration import custom_fields, targets
 from zendesk_to_frappe_helpdesk.zendesk_migration.discover import Discovery
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import (
     ZENDESK_STATUS_CATEGORY,
@@ -75,9 +76,7 @@ def sections() -> dict:
     """Section -> (label, kind, target) for this site, in the order the page lists them."""
     columns = {entity: (conf.LABELS[entity], "Columns", ENTITIES[entity].table) for entity in conf.entities()}
     fixed = {
-        section: spec
-        for section, spec in FIXED_SECTIONS.items()
-        if conf.targets.extended() or section not in RULE_SECTIONS
+        section: spec for section, spec in FIXED_SECTIONS.items() if targets.extended() or section not in RULE_SECTIONS
     }
     return {**columns, **fixed}
 
@@ -101,7 +100,14 @@ MAPPING_ONLY = {"user_field_definitions"}
 
 
 def source_mapping() -> dict:
-    tables = {entity: table for entity, table in conf.mapped_tables().items() if table or entity not in MAPPING_ONLY}
+    saved = conf.mapped_tables()
+    if conf.settings().source == conf.ZENDESK:
+        # A pull writes every kind of data to its standard table, so the data reads from there even when the mapping
+        # was decided from the fields pull alone, before those tables existed. A stream that was not pulled reads as
+        # empty, as any missing table does.
+        tables = {entity: ENTITIES[entity].table for entity in saved}
+    else:
+        tables = {entity: table for entity, table in saved.items() if table or entity not in MAPPING_ONLY}
     rows = section_rows()
     columns = {
         entity: {row.source: row.value or None for row in rows.get(entity, []) if row.value != row.source}
@@ -113,7 +119,7 @@ def source_mapping() -> dict:
     }
 
 
-def refresh() -> dict:
+def refresh() -> list[dict]:
     """Suggest every section again from the export. Rows the user mapped keep their value."""
     conf.require_unlocked()
     tables = conf.mapped_tables()
@@ -150,8 +156,7 @@ def refresh() -> dict:
     if conf.settings().source == conf.ZENDESK:
         add_zendesk_values(inventory)
     for section, rows in field_sections(inventory).items():
-        if section in sections():
-            save_suggestions(section, rows)
+        save_suggestions(section, rows)
     save_suggestions("ticket_type", ticket_type_rows(inventory))
     return summary()
 
@@ -211,7 +216,7 @@ def existing_fields(doctype: str, zendesk_type: str | None = None) -> dict[str, 
         for field in frappe.get_meta(doctype).fields
         if field.get("is_custom_field")
         and field.fieldtype in fits
-        and not field.fieldname.startswith(conf.targets.FIELD_PREFIX)
+        and not field.fieldname.startswith(targets.FIELD_PREFIX)
     }
 
 
@@ -229,22 +234,23 @@ def row_choices(section: str, row) -> list[dict] | None:
     if section == "custom_fields":
         zendesk_type = (row.info or "").split(",")[0]
         existing = existing_fields("HD Ticket", zendesk_type)
-        ticket_type = [{"name": "ticket_type", "label": "Ticket type"}] if zendesk_type == "tagger" else []
-        targets = [{"name": fieldname, "label": label} for fieldname, label in existing.items()]
-        new = [{"name": f"{NEW}HD Ticket", "label": "Create a new field on HD Ticket"}]
+        ticket_type = [{"name": "ticket_type", "label": _("Ticket type")}] if zendesk_type == "tagger" else []
+        fields = [{"name": fieldname, "label": label} for fieldname, label in existing.items()]
+        new = [{"name": f"{NEW}HD Ticket", "label": _("Create a new field on {0}").format("HD Ticket")}]
     elif section == "user_fields":
         ticket_type = []
-        targets = [
+        fields = [
             {"name": f"{doctype}.{fieldname}", "label": f"{doctype}: {label}"}
             for doctype in USER_FIELD_DOCTYPES
             for fieldname, label in existing_fields(doctype).items()
         ]
         new = [
-            {"name": f"{NEW}{doctype}", "label": f"Create a new field on {doctype}"} for doctype in USER_FIELD_DOCTYPES
+            {"name": f"{NEW}{doctype}", "label": _("Create a new field on {0}").format(doctype)}
+            for doctype in USER_FIELD_DOCTYPES
         ]
     else:
         return None
-    return [*ticket_type, *targets, *new, {"name": SKIP, "label": "Not migrated: listed in the plan"}]
+    return [*ticket_type, *fields, *new, {"name": SKIP, "label": _("Not migrated: listed in the plan")}]
 
 
 def same_name(label: str, choices) -> str:
@@ -341,7 +347,7 @@ def field_sections(inventory: dict) -> dict:
             if value
         ],
     }
-    if conf.targets.extended():
+    if targets.extended():
         from zendesk_to_frappe_helpdesk.zendesk_migration.rule_translation import PLACEHOLDERS
 
         used = {
@@ -446,6 +452,27 @@ def save_suggestions(section: str, rows: list[dict], choices: list | None = None
             },
         )
     doc.save()
+
+
+def add_values(found: dict[str, dict[str, int]]) -> int:
+    """Add rows for values tickets use that a value section does not list yet, each waiting for a decision.
+
+    *found* is section ("status", "priority" or "zendesk_type") -> value -> tickets. A pull and migrate run calls
+    this for the values it parks tickets on, so a person who pauses the run and unlocks the mapping sees them.
+    Rows already there keep their value. Returns how many rows were added."""
+    added = 0
+    for section, values in found.items():
+        if not values or not frappe.db.exists(MAPPING, section):
+            continue
+        doc = frappe.get_doc(MAPPING, section)
+        present = {row.source for row in doc.rows}
+        new = {value: count for value, count in values.items() if value and value not in present}
+        for value, count in sorted(new.items()):
+            doc.append("rows", {"source": value, "count": count, "required": 1, "value": "", "status": "Unresolved"})
+        if new:
+            doc.save(ignore_permissions=True)
+            added += len(new)
+    return added
 
 
 # ---------------------------------------------------------------------------
@@ -577,14 +604,14 @@ def save_section(name: str, values: dict) -> dict:
 
 def blockers() -> list[str]:
     """Why the mapping cannot be locked yet: missing tables, unresolved rows and sections not suggested yet."""
-    out = [f"{table['label']}: no table" for table in conf.tables() if table["status"] == "Not found"]
+    out = [_("{0}: no table").format(table["label"]) for table in conf.tables() if table["status"] == "Not found"]
     rows = section_rows()
     for name, (label, _kind, _target) in sections().items():
         if name not in rows and name != "ticket_type":
-            out.append(f"{label}: not suggested yet")
+            out.append(_("{0}: not suggested yet").format(label))
         unresolved = sum(row.status == "Unresolved" for row in rows.get(name, []))
         if unresolved:
-            out.append(f"{label}: {unresolved} unresolved")
+            out.append(_("{0}: {1} unresolved").format(label, unresolved))
     return out
 
 
@@ -599,12 +626,17 @@ def lock() -> None:
 
 def drop_plans() -> None:
     """Delete the plans that have not run. They describe a mapping or a site that is about to change."""
-    for name in frappe.get_all("Zendesk Migration Run", {"status": ["in", ["Planned", "Approved"]]}, pluck="name"):
-        frappe.delete_doc("Zendesk Migration Run", name, force=True)
+    for name in frappe.get_all(jobs.RUN, {"status": ["in", ["Planned", "Approved"]]}, pluck="name"):
+        frappe.delete_doc(jobs.RUN, name, force=True)
 
 
 def unlock() -> None:
-    """Unlock the mapping and drop the plans made from it that have not run."""
+    """Unlock the mapping and drop the plans made from it that have not run.
+
+    A running pull and migrate run keeps the mapping locked. Paused, it may be unlocked to add value maps for
+    parked tickets; the run takes the new mapping only if nothing already mapped changed."""
+    if frappe.db.exists(jobs.RUN, {"run_type": "Pull and migrate", "status": ["in", ["Queued", "Running"]]}):
+        raise conf.ConnectorError(_("Pause the pull and migrate run first, to add value maps."))
     drop_plans()
     doc = conf.settings()
     doc.update({"mapping_locked": 0, "mapping_locked_by": None, "mapping_locked_on": None})
@@ -698,8 +730,9 @@ def field_targets(rows: dict) -> dict:
             out["category"] = row.source
         elif value.startswith(NEW):
             fieldtype = custom_fields.created_fieldtype(zendesk_type)
+            # A blank first option, so a ticket raised in Helpdesk starts with no value rather than the first label.
             options = (
-                "\n".join(label for label in labels.get(row.source, {}).values() if label)
+                "\n".join(["", *(label for label in labels.get(row.source, {}).values() if label)])
                 if fieldtype == "Select"
                 else None
             )
@@ -714,7 +747,7 @@ def field_targets(rows: dict) -> dict:
                 doctype, frappe.unscrub(row.source), row.source, custom_fields.DEFAULT_FIELDTYPE
             )
         elif value and value != SKIP:
-            doctype, _, fieldname = value.partition(".")
+            doctype, fieldname = value.split(".", 1)
             out[doctype][row.source] = fieldname
     return out
 

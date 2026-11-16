@@ -36,7 +36,7 @@
       />
       <Badge v-if="S.test" :theme="S.test.ok ? 'green' : 'red'" :label="S.test.ok ? 'Connected' : 'Not connected'" />
     </div>
-    <div v-if="S.test?.error" class="rounded-lg bg-surface-red-1 p-3 font-mono text-p-sm text-ink-red-4">
+    <div v-if="S.test?.error" class="rounded-lg bg-surface-red-1 p-3 font-mono text-p-sm text-ink-red-8">
       {{ S.test.error }}
     </div>
     <div v-if="S.test?.ok" class="max-w-lg overflow-hidden rounded-lg border border-outline-gray-2">
@@ -95,7 +95,7 @@
           <span class="w-44">
             <Badge
               :theme="!needsExtended || extended ? 'green' : 'gray'"
-              :label="!needsExtended || extended ? 'Yes' : 'Needs helpdesk_extended'"
+              :label="!needsExtended || extended ? 'Yes' : 'Needs Helpdesk Extended'"
             />
           </span>
         </div>
@@ -103,13 +103,13 @@
     </div>
   </section>
 
-  <StepNav label="Continue" :enabled="reachable(1)" :hint="zendesk && !pulled ? 'Pull the account\'s fields first' : ''" @next="go(1)" />
+  <StepNav label="Continue" :enabled="reachable(1)" :hint="hint" @next="go(1)" />
 </template>
 
 <script setup>
 import { Badge, Button, Checkbox } from "frappe-ui";
 import { computed } from "vue";
-import { POSTGRES, S, ZENDESK, actions, anyLive, fmt, fromZendesk, go, pulled, reachable } from "../connector";
+import { POSTGRES, S, ZENDESK, actions, anyLive, fmt, fromZendesk, go, pulled, pullRun, reachable } from "../connector";
 import FieldInput from "./FieldInput.vue";
 import PullPanel from "./PullPanel.vue";
 import StepNav from "./StepNav.vue";
@@ -138,7 +138,7 @@ const OPTIONAL = [
   ["pull_metric_events", "Also pull ticket metric events (response and resolution times; slow: 100 a request)"],
   ["pull_email_notifications", "Also pull email notifications (email threading)"],
 ];
-// [record type, needs helpdesk_extended]
+// [record type, needs frappe_helpdesk_extended]
 const CAPABILITIES = [
   ["Tickets, comments, attachments", false],
   ["Customers, agents, teams", false],
@@ -148,6 +148,10 @@ const CAPABILITIES = [
 ];
 
 const zendesk = computed(() => (S.settings.source || POSTGRES) === ZENDESK);
+const hint = computed(() => {
+  if (!zendesk.value || pulled.value) return "";
+  return pullRun.value?.file_deleted_on ? "The pulled fields were deleted: pull them again" : "Pull the account's fields first";
+});
 const extended = computed(() => S.server.site.extended);
 const facts = computed(() =>
   fromZendesk.value

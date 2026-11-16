@@ -12,7 +12,7 @@
         </p>
         <p>
           There is no undo: take a backup first if the data matters
-          (<span class="font-mono text-p-sm">bench --site {{ SITE }} backup</span>).
+          (<span class="font-mono text-p-sm">bench --site {{ SITE }} backup --with-files</span>).
         </p>
         <TextInput v-model="S.resetConfirm" :label="`Type ${SITE} to confirm`" autocomplete="off" autofocus />
       </div>

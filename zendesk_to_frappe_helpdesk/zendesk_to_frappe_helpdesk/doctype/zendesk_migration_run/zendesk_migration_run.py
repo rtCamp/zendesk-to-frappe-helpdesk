@@ -10,9 +10,9 @@ def _data(value) -> dict:
 
 
 class ZendeskMigrationRun(Document):
-    """A migration run from its plan to its reconciliation, a pull, or a reset.
+    """A migration run from its plan to its reconciliation, a pull, a pull and migrate run, or a reset.
 
-    See connector/runs.py, connector/pull.py and connector/reset.py.
+    See connector/runs.py, connector/pull.py, connector/live.py and connector/reset.py.
     """
 
     def before_save(self):

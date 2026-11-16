@@ -253,9 +253,10 @@ class RuleTranslator:
             }[raw]
             if not chosen:
                 raise Untranslatable(f"priority {raw} {value}: no priority matches")
-            return leaf(
-                "Ticket", "priority", "in", ",".join(self.profile.priority_map[priority] for priority in chosen)
-            )
+            priorities = [self.profile.priority_map.get(priority) for priority in chosen]
+            if not all(priorities):
+                raise Untranslatable(f"priority {raw} {value}: a priority it covers is not mapped")
+            return leaf("Ticket", "priority", "in", ",".join(priorities))
         return self._ticket("priority", raw, value, self.profile.priority_map.get)
 
     def _ticket_type(self, value):
@@ -666,7 +667,7 @@ class RuleMigrationMixin:
             )
             row = cursor.fetchone()
         if not row:
-            self._logger.warning(f"No user found in postgres for assignee_id: {assignee_id}")
+            self._logger.warning("No user in the export for assignee_id %s", assignee_id)
             return ""
         user = frappe.db.get_value("User", {"email": row[0]}, "name")
         if not user and row[0] in getattr(self, "planned_users", ()):

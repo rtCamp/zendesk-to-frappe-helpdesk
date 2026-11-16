@@ -19,7 +19,7 @@ from psycopg2.extras import RealDictCursor
 from rich.progress import Progress
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import team_names, valid_email
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, clip, plain, team_names, valid_email
 
 from .. import custom_fields
 from ..base import ZendeskMigrationBase
@@ -43,6 +43,7 @@ RATING_MAP = {"good": 0.8, "bad": 0.2}
 LOAD_INDEX_DOCTYPES = ("HD Ticket", "Communication", "File")
 RANGE_JOB_METHOD = "zendesk_to_frappe_helpdesk.zendesk_migration.ticket.parallel.run_range"
 POLL_SECONDS = 5
+URL_UPLOAD_WORKERS = 8  # Parallel inline-image downloads in the --only-files pass
 # Parallel range jobs can deadlock on shared rows such as Tag records and unique keys, so a page is retried.
 PAGE_RETRIES = 5
 
@@ -93,6 +94,14 @@ def comment_order(comment: dict):
     """Sort key that orders comments by creation time, with any comment that has none first."""
     created_at = comment.get("created_at")
     return (created_at is not None, created_at if created_at is not None else 0)
+
+
+def ticket_tags(tags) -> list[str]:
+    """A ticket's tags as Helpdesk can hold them: each cut to a Tag's name length, empty ones and repeats left out.
+
+    Zendesk allows longer tags than a Tag's name holds, and a tag names its Tag, so it loses any angle brackets.
+    Reset cleans them the same way when it looks them up."""
+    return [tag for tag in dict.fromkeys(plain(str(tag))[:NAME_LENGTH] for tag in tags or [] if tag) if tag]
 
 
 def safe_file_name(name: str) -> str:
@@ -190,9 +199,8 @@ class TicketMigration(ZendeskMigrationBase):
         kwargs.setdefault("only_files", False)
         kwargs.setdefault("only_missing", False)
         kwargs.setdefault("only_missing_communications", False)
-        # Inline images are downloaded by the separate --only-files pass, never during the load.
+        # Inline images are downloaded by the --only-files pass with --save-files-from-url, after the load.
         kwargs.setdefault("save_files_from_url", False)
-        kwargs.setdefault("url_upload_workers", 8)
         kwargs.setdefault("from_attachment", False)
         # What to do with a source ticket id that the site already uses for another ticket. "stop" stops
         # before writing anything and "skip" skips that ticket. None uses the profile's tickets.on_collision.
@@ -227,8 +235,6 @@ class TicketMigration(ZendeskMigrationBase):
                     delete_old_file=True,
                 ),
             )
-        # Record names are taken from a pool of hashes generated up front, which is cheaper than one at a time.
-        self._hash_pool_size = 5000
         super().__init__("HD Ticket", **kwargs)
         self.profile = active_profile()
         self.on_collision, self.unknown_assignee = self.resolve_policies(
@@ -301,7 +307,7 @@ class TicketMigration(ZendeskMigrationBase):
             doc = {
                 # Direct mappings
                 "name": ticket.get("id"),
-                "subject": ticket.get("subject")[0:140] if ticket.get("subject") else "",
+                "subject": (ticket.get("subject") or "")[:NAME_LENGTH],
                 "description": ticket.get("description"),
                 "creation": created_at,
                 "opening_date": getdate(created_at) if created_at else None,
@@ -376,11 +382,9 @@ class TicketMigration(ZendeskMigrationBase):
             "tickets", select, start, limit, conditions=conditions, params=params, cursor_factory=RealDictCursor
         )
 
-    def _ticket_filters(self, apply_filters: bool = True, resume: bool = True) -> tuple[list, list]:
+    def _ticket_filters(self, resume: bool = True) -> tuple[list, list]:
         """WHERE terms and values for --status, --updated-at-from/-to, the id range and the resume point."""
         conditions, params = [], []
-        if not apply_filters:
-            return conditions, params
         if self.id_from is not None:
             conditions.append(sql.SQL("id >= %s"))
             params.append(int(self.id_from))
@@ -556,10 +560,6 @@ class TicketMigration(ZendeskMigrationBase):
             ignore_duplicates=True,
         )
 
-    # ------------------------------------------------------------------
-    # Ticket id collisions
-    # ------------------------------------------------------------------
-
     def find_collisions(self, conditions: list | None = None, params: list | None = None) -> list[int]:
         """Source ticket ids that the site already uses for a different ticket.
 
@@ -635,9 +635,9 @@ class TicketMigration(ZendeskMigrationBase):
 
         if is_backfill:
             if self.only_tags:
-                self.add_tags(apply_filters=True)
+                self.add_tags()
             if self.only_follower:
-                self.add_follower(apply_filters=True)
+                self.add_follower()
             if self.only_files:
                 self.add_files_from_url()
             if self.only_missing:
@@ -754,10 +754,6 @@ class TicketMigration(ZendeskMigrationBase):
         if checkpoint:
             checkpoint.finish()
             db.commit()  # nosemgrep
-
-    # ------------------------------------------------------------------
-    # Parallel load over id ranges
-    # ------------------------------------------------------------------
 
     def split_ranges(self, parts: int) -> list[tuple[int, int]]:
         """Contiguous id ranges holding about the same number of selected tickets each."""
@@ -890,7 +886,7 @@ class TicketMigration(ZendeskMigrationBase):
             assigned_to = doc.pop("assignee", None)
             owner = doc.pop("submitter", None) or session.user
             requester = doc.pop("requester", None)
-            tags = [tag for tag in dict.fromkeys(doc.pop("_zd_tags", None) or []) if tag]
+            tags = ticket_tags(doc.pop("_zd_tags", None))
             follower_users = (
                 self.get_agent_user(follower_id, "follower") for follower_id in doc.pop("_zd_followers", None) or []
             )
@@ -936,18 +932,14 @@ class TicketMigration(ZendeskMigrationBase):
                 )
 
             comment_rows, urls = self.build_communications(
-                comments,
-                ticket_name,
-                frappe_doc["subject"],
-                requester,
-                notification_map.get(str(ticket_name), []),
+                comments, ticket_name, frappe_doc["subject"], notification_map.get(str(ticket_name), [])
             )
             for doctype, docs in comment_rows.items():
                 rows[doctype].extend(docs)
             url_attachments.update(urls)
 
             rows[self.doctype].append(frappe_doc)
-            title = (frappe_doc["subject"] or "")[:140]
+            title = (frappe_doc["subject"] or "")[:NAME_LENGTH]
             for tag in tags:
                 rows["Tag Link"].append(
                     {
@@ -1164,7 +1156,6 @@ class TicketMigration(ZendeskMigrationBase):
                                 missing_comments,
                                 ticket_name,
                                 doc.get("subject", ""),
-                                doc.get("requester"),
                                 notification_map.get(ticket_name, []),
                             )
 
@@ -1178,8 +1169,7 @@ class TicketMigration(ZendeskMigrationBase):
 
                 current_start += page_size
 
-        print(f"Missing communications found and imported: {missing_communication_count}")
-        self._logger.info("Completed import of missing communications.")
+        self._logger.info("Missing communications found and imported: %s", missing_communication_count)
 
     def get_assignee_doc(self, user: str | None, ticket, frappe_doc: dict):
         """The ToDo that makes *user* the ticket's assignee in Helpdesk.
@@ -1206,14 +1196,7 @@ class TicketMigration(ZendeskMigrationBase):
         }
 
     def _apply_tags_page(self, ticket_tag_map: dict[str, list[str]], ticket_title_map: dict[str, str]):
-        """Apply tags to a batch of tickets in bulk, with one query per step rather than one per tag.
-
-        1. Create the Tag records that do not exist yet.
-        2. Read the current _user_tags of every ticket.
-        3. Read the existing Tag Link records of every ticket.
-        4. Update _user_tags once per ticket and collect the missing Tag Links.
-        5. Insert the missing Tag Links.
-        """
+        """Apply tags to a batch of tickets in bulk, with one query per step rather than one per tag."""
         from frappe.utils import unique
 
         if not ticket_tag_map:
@@ -1270,7 +1253,7 @@ class TicketMigration(ZendeskMigrationBase):
             db.set_value(self.doctype, ticket_name, "_user_tags", merged_str, update_modified=False)
 
             existing = existing_tag_links.get(ticket_name, set())
-            title = (ticket_title_map.get(ticket_name) or "")[:140]
+            title = (ticket_title_map.get(ticket_name) or "")[:NAME_LENGTH]
             for tag in merged - existing:
                 tag_link_batch.append(
                     {
@@ -1287,10 +1270,10 @@ class TicketMigration(ZendeskMigrationBase):
         if tag_link_batch:
             self.bulk_insert(tag_link_batch, doctype="Tag Link")
 
-    def add_tags(self, apply_filters: bool = False):
+    def add_tags(self):
         page_size = self.limit or 1000
-        current_start = self.start if apply_filters else 0
-        conditions, params = self._status_and_date_filters() if apply_filters else ([], [])
+        current_start = self.start
+        conditions, params = self._status_and_date_filters()
         total = self._count_source_tickets(conditions, params)
 
         with Progress() as progress:
@@ -1310,11 +1293,11 @@ class TicketMigration(ZendeskMigrationBase):
                 for ticket_id, tags, subject in page:
                     if isinstance(tags, str):
                         tags = json.loads(tags)
-                    tags = [tag for tag in (tags or []) if tag]
+                    tags = ticket_tags(tags)
                     if tags:
                         ticket_name = str(ticket_id)
                         ticket_tag_map[ticket_name] = tags
-                        ticket_title_map[ticket_name] = (subject or "")[:140]
+                        ticket_title_map[ticket_name] = (subject or "")[:NAME_LENGTH]
 
                 if not self.dry_run:
                     self._apply_tags_page(ticket_tag_map, ticket_title_map)
@@ -1333,10 +1316,10 @@ class TicketMigration(ZendeskMigrationBase):
         """The site's name for a source ticket, or None when it has none."""
         return str(ticket_id)
 
-    def add_follower(self, apply_filters: bool = False):
+    def add_follower(self):
         page_size = self.limit or 1000
-        current_start = self.start if apply_filters else 0
-        conditions, params = self._status_and_date_filters() if apply_filters else ([], [])
+        current_start = self.start
+        conditions, params = self._status_and_date_filters()
         total = self._count_source_tickets(conditions, params)
 
         with Progress() as progress:
@@ -1360,7 +1343,7 @@ class TicketMigration(ZendeskMigrationBase):
                             for follower_id in follower_ids:
                                 user = self.get_agent_user(follower_id, "follower")
                                 if user:
-                                    self._toggle_like(self.doctype, ticket_name, user)
+                                    self._follow(self.doctype, ticket_name, user)
                     progress.update(task, advance=1)
 
                 if not self.dry_run:
@@ -1448,7 +1431,10 @@ class TicketMigration(ZendeskMigrationBase):
     def get_customer(self, name: str):
         return self.customer_map.get(name, None)
 
-    def _toggle_like(self, doctype, name, user):
+    def _follow(self, doctype, name, user):
+        """Make *user* follow the document, as Helpdesk records a follower: a Document Follow and _liked_by."""
+        if self.dry_run:
+            return
         liked_by = db.get_value(doctype, name, "_liked_by")
 
         if liked_by:
@@ -1470,11 +1456,9 @@ class TicketMigration(ZendeskMigrationBase):
 
         db.set_value(doctype, name, "_liked_by", json.dumps(liked_by), update_modified=False)
 
-    def add_communication(
-        self, comments: list[dict], ticket_name: str, subject: str, raised_by: str, notifications: list[dict]
-    ):
+    def add_communication(self, comments: list[dict], ticket_name: str, subject: str, notifications: list[dict]):
         """Insert one ticket's comments and their attachment Files, then commit."""
-        rows, url_attachments = self.build_communications(comments, ticket_name, subject, raised_by, notifications)
+        rows, url_attachments = self.build_communications(comments, ticket_name, subject, notifications)
         self.insert_communications(rows)
         if self.dry_run:
             return
@@ -1488,7 +1472,7 @@ class TicketMigration(ZendeskMigrationBase):
                 self.bulk_insert(rows[doctype], doctype=doctype)
 
     def build_communications(
-        self, comments: list[dict], ticket_name, subject: str, raised_by: str, notifications: list[dict]
+        self, comments: list[dict], ticket_name, subject: str, notifications: list[dict]
     ) -> tuple[dict[str, list[dict]], dict]:
         """Communications (public), HD Ticket Comments (internal) and attachment Files for one ticket.
 
@@ -1550,7 +1534,7 @@ class TicketMigration(ZendeskMigrationBase):
                         "cc": ", ".join([cc for cc in ccs if cc]) if ccs else None,
                         "communication_date": created_at,
                         "creation": created_at,
-                        "sender_full_name": via_from.get("name") or self.user_name_map.get(author_id) or "",
+                        "sender_full_name": clip(via_from.get("name") or self.user_name_map.get(author_id) or ""),
                         "modified": created_at,
                         "owner": author,
                         "in_reply_to": in_reply_to,
@@ -1712,7 +1696,7 @@ class TicketMigration(ZendeskMigrationBase):
                     # Each downloaded item is (file_name, content, docname, ticket_name).
                     downloaded: list[tuple[str, bytes, str, str]] = []
                     if work_items:
-                        with ThreadPoolExecutor(max_workers=self.url_upload_workers) as executor:
+                        with ThreadPoolExecutor(max_workers=URL_UPLOAD_WORKERS) as executor:
                             future_to_item = {
                                 executor.submit(self._download_attachment, url): (url, docname, ticket_name)
                                 for url, docname, ticket_name in work_items
@@ -1774,16 +1758,18 @@ class TicketMigration(ZendeskMigrationBase):
 
         import requests
 
+        from zendesk_to_frappe_helpdesk.zendesk_migration.attachments import TIMEOUT
+
         if not url.startswith(self.profile.attachment_url_prefixes):
             raise ValueError(f"{url} is not an attachment URL on the account's hosts (zendesk.hosts)")
         email = self.config.get("zendesk", {}).get("email")
         api_token = self.config.get("zendesk", {}).get("token")
-        auth = (f"{email}/token", api_token)
+        auth = (f"{email}/token", api_token) if email and api_token else None
 
         parsed = urlparse(url)
         file_name = safe_file_name(parse_qs(parsed.query).get("name", [None])[0] or parsed.path.rstrip("/"))
 
-        with requests.get(url, auth=auth, timeout=60) as response:
+        with requests.get(url, auth=auth, timeout=TIMEOUT) as response:
             if response.status_code != 200:
                 self._logger.warning(
                     "Attachment %s not downloaded: Zendesk answered HTTP %s", url, response.status_code

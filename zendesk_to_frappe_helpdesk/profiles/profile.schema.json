@@ -51,7 +51,7 @@
       }
     },
     "values": {
-      "description": "Zendesk value -> the Helpdesk record it becomes, where it differs from the built-in map.",
+      "description": "Zendesk value -> the Helpdesk record it becomes, laid over default.yaml's maps.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

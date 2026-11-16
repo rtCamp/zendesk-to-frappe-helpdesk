@@ -1,12 +1,11 @@
 """The connector page's API for System Managers. Each method is one action of connector/."""
 
 import functools
-import os
 
 import frappe
 import frappe.utils.scheduler
 
-from zendesk_to_frappe_helpdesk.connector import jobs, mapping, pull, reset, runs
+from zendesk_to_frappe_helpdesk.connector import jobs, live, mapping, pull, reset, runs
 from zendesk_to_frappe_helpdesk.connector import settings as conf
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
 
@@ -62,7 +61,7 @@ def get_state() -> dict:
         "run": runs.view(runs.latest("Migration")),
         "reset": runs.view(runs.latest("Reset")),
         "pull": runs.view(runs.latest("Pull")),
-        "pull_file": os.path.exists(pull.pull_path()),
+        "live": runs.view(runs.latest("Pull and migrate")),
         "data_pulled": doc.source == conf.ZENDESK and pull.data_pulled(),
         "labels": conf.LABELS,
         "scheduler_off": frappe.utils.scheduler.is_scheduler_inactive(),
@@ -236,6 +235,39 @@ def start_pull(scope: str = pull.DATA) -> dict:
     """
     _guard()
     return pull.start(scope)
+
+
+@frappe.whitelist(methods=["GET"])
+@frappe.read_only()
+@surfaced
+def get_live_preflight() -> dict:
+    """What stops a pull and migrate run from starting, what to know first, and what it will do."""
+    _guard()
+    return live.preflight()
+
+
+@frappe.whitelist(methods=["POST"])
+@surfaced
+def delete_live_sample_tickets() -> dict:
+    """Delete Helpdesk's sample tickets, whose IDs Zendesk tickets may use, and check again before the start."""
+    _guard()
+    return live.delete_sample_tickets()
+
+
+@frappe.whitelist(methods=["POST"])
+@surfaced
+def start_live() -> dict:
+    """Pull the Zendesk account and migrate it together, from the locked mapping."""
+    _guard()
+    return live.start()
+
+
+@frappe.whitelist(methods=["POST"])
+@surfaced
+def retry_failed(name: str) -> dict:
+    """Give a pull and migrate run's failed tickets another try."""
+    _guard()
+    return live.retry_failed(name)
 
 
 @frappe.whitelist(methods=["GET"])

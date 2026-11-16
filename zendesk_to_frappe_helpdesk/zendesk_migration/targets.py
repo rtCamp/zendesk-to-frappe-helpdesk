@@ -1,7 +1,7 @@
 """What the target site can hold: stock Helpdesk, with or without the helpdesk_extended app.
 
 Every doctype and field name helpdesk_extended provides lives in this module, and nowhere else in the
-migrator. The app is detected once per process. Without it, rules, macros, view team restrictions, AI
+migrator. The app is detected once per site and process. Without it, rules, macros, view team restrictions, AI
 triage and the extended ticket timestamps are skipped, and `plan` lists each with SKIP_REASON.
 The migrator never creates these doctypes or fields, and never writes the app's settings.
 """
@@ -66,6 +66,7 @@ SOLVED_ON = "hdx_solved_on"
 DIRECT_CLOSED_ON = "hdx_direct_closed_on"
 SATISFACTION_OFFERED = "hdx_satisfaction_offered"
 TICKET_TIMESTAMPS = (STATUS_CHANGED_ON, SOLVED_ON, DIRECT_CLOSED_ON, SATISFACTION_OFFERED)
+CREATED_PASS_PENDING = "hdx_created_pass_pending"  # The app's own bookkeeping: no rule action may set it.
 
 # Views ------------------------------------------------------------------------
 
@@ -119,22 +120,6 @@ ICON_FIELD = "icon"
 SETTINGS = "HDX Settings"
 AUTO_TRIAGE = ("ai_enabled", "auto_triage_on_create")
 
-# Every doctype the app provides that the migrator writes.
-DOCTYPES = (
-    TRIGGER_CATEGORY,
-    TRIGGER,
-    TRIGGER_ACTION,
-    AUTOMATION,
-    AUTOMATION_ACTION,
-    MACRO,
-    MACRO_ACTION,
-    MACRO_TEAM,
-    VIEW_TEAM,
-    INTENT,
-    SUB_INTENT,
-    SENTIMENT,
-)
-
 # What is skipped without the app, for the reconciliation report.
 FEATURES = (
     "trigger categories",
@@ -146,21 +131,21 @@ FEATURES = (
     "extended ticket timestamps",
 )
 
-_installed: bool | None = None
+_installed: dict[str, bool] = {}
 
 
 def extended() -> bool:
-    """Return whether helpdesk_extended is installed on this site. The check runs once per process."""
-    global _installed
-    if _installed is None:
-        _installed = APP in frappe.get_installed_apps()
-    return _installed
+    """Return whether helpdesk_extended is installed on this site. The check runs once per site and process: one
+    web or worker process serves many sites, so one site's answer must never stand for another's."""
+    site = getattr(frappe.local, "site", None)
+    if site not in _installed:
+        _installed[site] = APP in frappe.get_installed_apps()
+    return _installed[site]
 
 
 def reset():
-    """Forget the cached check. Tests switch it, and another site may differ."""
-    global _installed
-    _installed = None
+    """Forget the cached checks. Tests switch them."""
+    _installed.clear()
 
 
 def auto_triage_problem() -> str:

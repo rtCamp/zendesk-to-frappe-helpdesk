@@ -454,10 +454,10 @@ class Planner:
 # ---------------------------------------------------------------------------
 
 
-def source_counts(conn, tables=None) -> dict:
+def source_counts(conn) -> dict:
     from zendesk_to_frappe_helpdesk.zendesk_migration.discover import Discovery
 
-    return Discovery(conn, tables).table_counts()
+    return Discovery(conn).table_counts()
 
 
 def body_hash(plan: dict) -> str:
@@ -577,11 +577,16 @@ def summary(plan: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
-def run_steps(plan: dict, on_step=None, skip=(), on_page=None) -> int:
+def run_steps(plan: dict, on_step=None, skip=(), on_page=None, activate=True) -> int:
     """Run the plan's steps in order, except those in *skip*, and return the number of errors logged.
 
     *on_step(step, "start" | "end")*, when given, is called as each step starts and ends. *on_page()* is
-    called after each page of tickets is committed."""
+    called after each page of tickets is committed.
+
+    Triggers and automations are always written disabled, so none can act on tickets while the run is still
+    writing them: the triggers miss the bulk inserts, but the hourly automations would not. When the plan keeps
+    rules active, the ones active in Zendesk are turned on after the last step, unless *activate* is False (a
+    pull and migrate run turns them on when it finishes)."""
     from zendesk_to_frappe_helpdesk.zendesk_migration.attachments import AttachmentMigration
     from zendesk_to_frappe_helpdesk.zendesk_migration.automation.migrate import AutomationMigration
     from zendesk_to_frappe_helpdesk.zendesk_migration.custom_fields import create_fields
@@ -601,8 +606,8 @@ def run_steps(plan: dict, on_step=None, skip=(), on_page=None) -> int:
         "agents": lambda: AgentMigration().run(),
         "customers": lambda: CustomerMigration().run(),
         "trigger_categories": lambda: TriggerCategoryMigration().run(),
-        "triggers": lambda: TriggerMigration(keep_active=options["rules_active"]).run(),
-        "automations": lambda: AutomationMigration(keep_active=options["rules_active"]).run(),
+        "triggers": lambda: TriggerMigration(keep_active=False).run(),
+        "automations": lambda: AutomationMigration(keep_active=False).run(),
         "macros": lambda: MacrosMigration().run(),
         "tickets": lambda: TicketMigration(
             on_collision=options["on_collision"],
@@ -622,10 +627,29 @@ def run_steps(plan: dict, on_step=None, skip=(), on_page=None) -> int:
         if on_step:
             on_step(step, "start")
         steps[step]()
-        frappe.db.commit()
+        frappe.db.commit()  # nosemgrep
         if on_step:
             on_step(step, "end")
+    if activate and options.get("rules_active"):
+        activate_rules(plan["steps"])
     return ERROR_COUNTER.count - before
+
+
+def activate_rules(steps) -> dict:
+    """Turn on the migrated triggers and automations that are active in Zendesk, for the rule steps in *steps*."""
+    from zendesk_to_frappe_helpdesk.zendesk_migration.automation.migrate import (
+        AutomationMigration,
+        activate_automations,
+    )
+    from zendesk_to_frappe_helpdesk.zendesk_migration.triggers.migrate import TriggerMigration, activate_triggers
+
+    out = {}
+    if "triggers" in steps:
+        out["triggers"] = activate_triggers(TriggerMigration())
+    if "automations" in steps:
+        out["automations"] = activate_automations(AutomationMigration())
+    frappe.db.commit()  # nosemgrep
+    return out
 
 
 def apply(plan: dict, on_step=None, resume: bool = False, skip=(), on_page=None) -> dict:
@@ -653,11 +677,11 @@ def apply(plan: dict, on_step=None, resume: bool = False, skip=(), on_page=None)
     }
 
 
-def apply_plan(path: str, sample: int = 25, on_step=None) -> dict:
+def apply_plan(path: str, sample: int = 25) -> dict:
     """Apply an approved plan file and reconcile, then write the result beside it and return it."""
     from zendesk_to_frappe_helpdesk.zendesk_migration.reconcile import reconcile
 
-    result = apply(read_plan(path), on_step=on_step)
+    result = apply(read_plan(path))
     result["reconciliation"] = reconcile(sample)
     write_plan(result, path.removesuffix(".json") + ".result.json")
     for doctype, difference in result["differences"].items():

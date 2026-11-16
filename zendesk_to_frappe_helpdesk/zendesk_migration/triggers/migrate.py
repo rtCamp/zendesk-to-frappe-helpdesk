@@ -7,7 +7,7 @@ from rich.progress import Progress
 
 from zendesk_to_frappe_helpdesk.zendesk_migration.utils import team_names
 
-from .. import targets
+from .. import custom_fields, targets
 from ..base import ZendeskMigrationBase
 from ..intent import IntentMigration
 from ..rule_translation import TRIGGER, RuleMigrationMixin
@@ -136,14 +136,8 @@ class TriggerMigration(RuleMigrationMixin, ZendeskMigrationBase):
             self.group_id_map = team_names(cursor.fetchall())
 
     def _prefetch_ticket_field_ids(self):
-        from psycopg2 import sql
-
         with self.postgres_conn.cursor() as cursor:
-            cursor.execute(
-                sql.SQL("SELECT id, key, title FROM {}").format(sql.Identifier(self.ticket_fields_collection_name))
-            )
-            columns = [desc[0] for desc in cursor.description]
-            self.ticket_field_id_map = {str(row[0]): dict(zip(columns, row, strict=False)) for row in cursor.fetchall()}
+            self.ticket_field_id_map = custom_fields.rule_fields(cursor, self.ticket_fields_collection_name)
 
 
 def activate_triggers(conn_owner: "ZendeskMigrationBase") -> list[str]:

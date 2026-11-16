@@ -1,6 +1,5 @@
 import hashlib
 import json
-from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Any, ClassVar
 
@@ -8,24 +7,35 @@ import frappe
 from frappe.contacts.doctype.address.address import make_autoname
 
 from zendesk_to_frappe_helpdesk.zendesk_migration.csv_generator import CSVGenerator
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import get_logger, read_config
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import get_logger, plain, read_config
 
 # One INSERT stays well under MariaDB's max_allowed_packet (16 MB by default). The limit is in bytes of
 # the UTF-8 statement, which can be four times its length in characters.
 INSERT_MAX_BYTES = 4 * 1024 * 1024
 INSERT_MAX_ROWS = 1000
+HASH_POOL_SIZE = 50000  # Record names generated at a time: a pool is cheaper than one hash per record.
+
+
+# Values the migration sanitised itself before the insert: comment HTML. Sanitising it again only costs time.
+SANITISED = {("Communication", "content"), ("HD Ticket Comment", "content")}
+# Columns that hold a document's name, matched exactly wherever the name is used.
+NAME_COLUMNS = {"name", "parent", "_user_tags"}
+NAME_FIELDTYPES = {"Link", "Dynamic Link"}
+# Fields Frappe stores as typed, and structured values that are not HTML.
+KEPT_FIELDTYPES = {"Attach", "Attach Image", "Barcode", "Code", "JSON"}
 
 
 def insert_ignore(doctype: str, fields: list[str], values: list[list]):
     """INSERT IGNORE the rows in as few statements as fit, as frappe.db.bulk_insert(ignore_duplicates=True) does.
 
     The rows are rendered with the driver's own escaping. The query builder creates an object per value,
-    which costs about a quarter of the time of a ticket load.
+    which costs about a quarter of the time of a ticket load. Text is made safe first, as a normal save would.
     """
     from pymysql.converters import escape_item
 
     if not values:
         return
+    values = safe_values(doctype, fields, values)
     head = "INSERT IGNORE INTO `tab{}` ({}) VALUES ".format(doctype, ", ".join(f"`{field}`" for field in fields))
     chunk, size = [], 0
     for row in values:
@@ -37,6 +47,45 @@ def insert_ignore(doctype: str, fields: list[str], values: list[list]):
         chunk.append(rendered)
         size += rendered_bytes + 1
     frappe.db.sql(head + ",".join(chunk))  # nosemgrep
+
+
+def safe_values(doctype: str, fields: list[str], values: list[list]) -> list[list]:
+    """The rows with the markup in their text made harmless, as Frappe does to every value on a normal save.
+
+    A raw insert skips that, and Desk shows titles, names and link values as HTML, so a Zendesk subject or user
+    name holding a script would run in an agent's browser. Text gets Frappe's own sanitising. A name, or a value
+    that links to one, loses its angle brackets instead, the same way every step names it (utils.plain).
+    """
+    from functools import partial
+
+    from frappe.utils.html_utils import sanitize_html
+
+    meta = frappe.get_meta(doctype)
+    cleaners = []
+    for index, field in enumerate(fields):
+        if (doctype, field) in SANITISED:
+            continue
+        if field in NAME_COLUMNS:
+            cleaners.append((index, plain))
+            continue
+        df = meta.get_field(field)
+        if not df or df.get("ignore_xss_filter") or df.fieldtype in KEPT_FIELDTYPES or df.options == "Email":
+            continue
+        if df.fieldtype in NAME_FIELDTYPES:
+            cleaners.append((index, plain))
+        else:
+            cleaners.append((index, partial(sanitize_html, linkify=df.fieldtype == "Text Editor")))
+    if not cleaners:
+        return values
+    rows = []
+    for row in values:
+        for index, clean in cleaners:
+            value = row[index]
+            if isinstance(value, str) and ("<" in value or ">" in value):
+                row = list(row)
+                row[index] = clean(value)
+        rows.append(row)
+    return rows
 
 
 def _sql_value(value):
@@ -81,9 +130,6 @@ class ZendeskMigrationBase:
         self.dry_run = dry_run
         self._logger = get_logger()
         self.config = self.get_config()
-        db_type = self.config.get("env", {}).get("db_type")
-        if db_type and db_type != "postgres":
-            frappe.throw(frappe._("Only Postgres exports are supported."))
         self.postgres_conn = self.connect_postgres()
         self.error_csv = error_csv or CSVGenerator(
             columns=self.ERROR_CSV_COLUMNS,
@@ -157,14 +203,12 @@ class ZendeskMigrationBase:
 
         Generating the hashes in bulk is cheaper than one per record.
         """
-        if not hasattr(self, "_hash_pool_size"):
-            return make_autoname("hash")
         if not self._hash_pool:
-            self._hash_pool = [make_autoname("hash") for _ in range(self._hash_pool_size)]
+            self._hash_pool = [make_autoname("hash") for _ in range(HASH_POOL_SIZE)]
         return self._hash_pool.pop()
 
     def get_config(self) -> dict[str, Any]:
-        """Read config.toml from the site root or the bench root."""
+        """The migration config from read_config(). Throws when there is none."""
         config = read_config()
         if config is None:
             frappe.throw(frappe._("config.toml not found in site or bench root."))
@@ -240,10 +284,6 @@ class ZendeskMigrationBase:
             self._logger.error("[%s] Failed to insert record '%s': %s", doctype or self.doctype, record_id, error_msg)
             self.error_csv.add_row([record_id, error_msg, json.dumps(record, default=str)])
 
-    # ------------------------------------------------------------------
-    # Index management helpers
-    # ------------------------------------------------------------------
-
     def _get_table_indexes(self, doctype: str) -> list[dict]:
         """Return all non-PRIMARY indexes on *tab{doctype}* as a list of dicts.
 
@@ -276,7 +316,7 @@ class ZendeskMigrationBase:
     def _index_column(column) -> str:
         """One column of an index definition, with its prefix length and direction.
 
-        Definitions recorded before the collation was kept have three elements and are ascending.
+        A recorded definition of three elements has no collation and is ascending.
         """
         _, name, sub_part, *rest = column
         text = f"`{name}`({sub_part})" if sub_part else f"`{name}`"
@@ -319,11 +359,6 @@ class ZendeskMigrationBase:
         Unique indexes stay, because INSERT IGNORE relies on them to skip records already present. The
         definitions are recorded before any index is dropped, so `ticket restore-indexes` recovers them
         after a run that was killed.
-
-        Usage::
-
-            with self.managed_indexes(self.doctype, "HD Agent"):
-                ...  # bulk inserts
         """
         from zendesk_to_frappe_helpdesk.zendesk_migration.load_state import IndexGuard
 

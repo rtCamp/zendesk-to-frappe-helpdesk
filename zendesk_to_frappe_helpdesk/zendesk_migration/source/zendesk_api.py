@@ -9,6 +9,7 @@ export that timed out, as Zendesk advises. A request Zendesk refuses with any ot
 """
 
 import time
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
 import requests
@@ -25,10 +26,6 @@ class ZendeskError(Exception):
 
 class Refused(ZendeskError):
     """Zendesk refused the request (4xx). Retrying will not help until a person fixes the cause."""
-
-
-class SignInRefused(Refused):
-    pass
 
 
 class RateLimited(ZendeskError):
@@ -53,7 +50,16 @@ def account_url(value: str) -> str:
 
 class Client:
     def __init__(
-        self, url: str, email: str, token: str, session=None, sleep=None, on_wait=None, retries=RETRIES, timeout=TIMEOUT
+        self,
+        url: str,
+        email: str,
+        token: str,
+        session=None,
+        sleep=None,
+        on_wait=None,
+        retries=RETRIES,
+        timeout=TIMEOUT,
+        max_sleep=MAX_SLEEP,
     ):
         if not (email and token):
             raise Refused("Set the Zendesk admin email and API token.")
@@ -65,6 +71,8 @@ class Client:
         self.on_wait = on_wait or (lambda seconds: None)  # Called before each rate-limit sleep.
         self.retries = retries  # Tries after the first, for connection errors, timeouts and 5xx answers.
         self.timeout = timeout  # Seconds per request.
+        self.max_sleep = max_sleep  # Longer rate-limit waits raise RateLimited instead of sleeping.
+        self.headers = {}  # The last answer's headers, which carry Zendesk's rate-limit budget.
 
     def url(self, path: str) -> str:
         """Return the URL for an API path or a next-page URL Zendesk gave, only ever on the account's own host."""
@@ -85,13 +93,13 @@ class Client:
                 continue
             if response.status_code == 429:
                 seconds = int(float(response.headers.get("Retry-After") or 60))
-                if seconds > MAX_SLEEP:
+                if seconds > self.max_sleep:
                     raise RateLimited(seconds)
                 self.on_wait(seconds)
                 self.sleep(seconds)
                 continue
             if response.status_code in (401, 403):
-                raise SignInRefused(
+                raise Refused(
                     f"Zendesk refused the sign-in (HTTP {response.status_code}): check the email and API token."
                 )
             if response.status_code >= 500:
@@ -99,7 +107,15 @@ class Client:
                 continue
             if response.status_code != 200:
                 raise Refused(f"Zendesk answered HTTP {response.status_code} for {path}: {response.text[:300]}")
+            self.headers = response.headers
             return response.json()
+
+    def served_at(self) -> float | None:
+        """When Zendesk answered the last request, by its own clock (the Date header), in Unix seconds."""
+        try:
+            return parsedate_to_datetime(self.headers["Date"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def retry(self, failures: int, reason: str, params: dict) -> int:
         """Wait before another try, with a smaller page. Raises once the tries are used up.

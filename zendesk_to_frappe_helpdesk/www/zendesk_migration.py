@@ -14,5 +14,5 @@ def get_context(context):
         raise frappe.Redirect
     frappe.only_for("System Manager")
     context.no_cache = 1
-    # Read by the page as window.csrf_token and window.site_name.
+    # frappe-ui reads window.csrf_token for its requests, and the page reads window.site_name.
     context.boot = {"csrf_token": frappe.sessions.get_csrf_token(), "site_name": frappe.local.site}

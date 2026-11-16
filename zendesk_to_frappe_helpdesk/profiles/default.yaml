@@ -82,7 +82,7 @@ tickets:
 teams:
   assignment_rule:
     name: "{team} - Support Rotation"
-    # Worded as Helpdesk words the rule it creates for a new team.
+    # The same wording Helpdesk uses for the rule it creates for a new team.
     condition: "status == 'Open' and agent_group == '{team}'"
     condition_json: '[["status","==","Open"],"and",["agent_group","==","{team}"]]'
     priority: 1

@@ -5,7 +5,7 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.utils import init_site_context
 from .indexes import SourceIndexMigration
 
 
-@click.group("source", help="Commands that prepare the Zendesk export.")
+@click.group("source")
 @init_site_context
 def source(ctx):
     """Commands that prepare the Zendesk export."""

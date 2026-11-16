@@ -6,6 +6,7 @@ suggestion, if any, comes with the question.
 """
 
 import mimetypes
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -81,11 +82,7 @@ def normalise(text: str) -> str:
 def site_schema() -> dict:
     import frappe
 
-    return {
-        "apps": frappe.get_installed_apps(),
-        "customer_columns": sorted(frappe.db.get_table_columns("HD Customer")),
-        "ticket_columns": sorted(frappe.db.get_table_columns("HD Ticket")),
-    }
+    return {"customer_columns": sorted(frappe.db.get_table_columns("HD Customer"))}
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +319,13 @@ def build_suggestions(inventory: dict, site: dict, name: str) -> Suggestions:
 
 
 def apply_answers(out: Suggestions, answers: dict) -> list[Question]:
-    """Set each answered question's value, and return the questions still open."""
+    """Set each answered question's value, and return the questions still open. An answer to no question is
+    reported, since it is most likely a misspelt key."""
+    from zendesk_to_frappe_helpdesk.zendesk_migration.utils import get_logger
+
+    unknown = sorted(set(answers) - {question.key for question in out.questions})
+    if unknown:
+        get_logger().warning("Answers that match no question, ignored: %s", ", ".join(unknown))
     open_questions = []
     for question in out.questions:
         if question.key in answers:
@@ -356,14 +359,20 @@ def render(out: Suggestions, open_questions: list[Question]) -> str:
     return "\n".join(lines) + "\n\n" + yaml.safe_dump(ordered, sort_keys=False, allow_unicode=True, width=120)
 
 
-def write_profile(found: Suggestions, answers: dict, policies: dict | None, path: str) -> list:
-    """Answer the questions, set the policies, write the profile and check it. Returns the open questions."""
+def write_profile(found: Suggestions, answers: dict, path: str) -> list:
+    """Answer the questions, write the profile and check it. Returns the open questions."""
     from zendesk_to_frappe_helpdesk.zendesk_migration.profile import load_profile
 
     open_questions = apply_answers(found, answers)
-    for key, value in (policies or {}).items():
-        found.set(tuple(key.split(".")), value)
-    with open(path, "w") as f:  # nosemgrep
+    # Checked before it replaces anything: a profile that does not match the schema raises ProfileError and is not
+    # left behind.
+    draft = f"{os.path.abspath(path)}.part.yaml"
+    with open(draft, "w") as f:  # nosemgrep
         f.write(render(found, open_questions))
-    load_profile(path)  # Raises ProfileError when the file does not match the schema.
+    try:
+        load_profile(draft)
+    except Exception:
+        os.remove(draft)
+        raise
+    os.replace(draft, path)
     return open_questions

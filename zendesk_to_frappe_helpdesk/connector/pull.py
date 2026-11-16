@@ -26,6 +26,7 @@ from frappe.utils import convert_utc_to_system_timezone, get_datetime, now
 
 from zendesk_to_frappe_helpdesk.connector import jobs, runs
 from zendesk_to_frappe_helpdesk.connector import settings as conf
+from zendesk_to_frappe_helpdesk.zendesk_migration import ledger
 from zendesk_to_frappe_helpdesk.zendesk_migration.source import staging, streams
 from zendesk_to_frappe_helpdesk.zendesk_migration.source.zendesk_api import (
     Client,
@@ -75,9 +76,11 @@ def start(scope: str = DATA) -> dict:
     if jobs.busy():
         raise conf.ConnectorError(_("A run is already in progress."))
     try:
-        client()
+        api = client()
     except ZendeskError as e:
         raise conf.ConnectorError(str(e)) from e
+    if problem := ledger.refusal(api.base):
+        raise conf.ConnectorError(problem)
     cursors = saved_cursors()
     run = frappe.get_doc(
         {
@@ -145,11 +148,14 @@ def require_mapping():
 
 
 def saved_cursors() -> dict:
-    """Stream -> its cursor, from the latest pull that read the stream. A fields pull reads only some streams."""
+    """Stream -> its cursor, from the latest pull (or pull and migrate run) that read the stream. A fields pull reads
+    only some streams."""
     cursors = {}
-    for name in frappe.get_all(RUN, {"run_type": "Pull"}, pluck="name", order_by="creation desc"):
+    entities = {stream.entity for stream in streams.STREAMS}
+    kinds = ["Pull", "Pull and migrate"]
+    for name in frappe.get_all(RUN, {"run_type": ["in", kinds]}, pluck="name", order_by="creation desc"):
         for row in frappe.get_doc(RUN, name).steps:
-            if row.step != SEAL:
+            if row.step in entities:
                 cursors.setdefault(row.step, row.cursor)
         if len(cursors) >= len(streams.STREAMS):
             break
@@ -187,6 +193,7 @@ def run_pull(lease: jobs.Lease):
         lease.check()
 
     api = client(on_wait=waiting)
+    ledger.claim(api.base)  # A pull of another account than the site's migrated tickets came from is refused.
     rows = [row for row in run.steps if row.step != SEAL]
     with staging.Writer(pull_path()) as writer:
         file_id = writer.identify(api.base)
@@ -224,8 +231,13 @@ def check_mapping(run):
     try:
         conf.detect_tables()  # The data's tables exist now.
         mapping.refresh()
-    except Exception as e:
-        jobs.note(run.name, _("The mapping could not be checked against the data: {0}").format(e))
+    except Exception as e:  # The pull succeeded; the mapping stays unlocked, since it was not checked.
+        jobs.note(
+            run.name,
+            _("The mapping could not be checked against the data: {0}. Check it and lock it again.").format(e),
+        )
+        frappe.db.commit()
+        return
     problems = mapping.blockers()
     if problems:
         jobs.note(
@@ -281,6 +293,7 @@ def seal(run, row):
     name = staging.sealed_name(run.name)
     counts = staging.seal(pull_path(), staging.path_of(name))
     row.update({"status": "Succeeded", "completed_on": now(), "ok": sum(counts.values()), "target": name})
+    row.db_update()
     run.staging_file = name
     frappe.db.set_single_value(conf.SETTINGS, "staging_file", name)
     jobs.note(
@@ -295,7 +308,7 @@ def seal(run, row):
 
 
 def files() -> list[dict]:
-    """The files on the site for the All runs list: each pull's pulled file, and the pull file."""
+    """The files on the site for the All runs list: each pulled file a run sealed, and the pull file."""
     active = conf.settings().staging_file
     out = [
         {
@@ -306,7 +319,11 @@ def files() -> list[dict]:
         }
         for run in frappe.get_all(
             RUN,
-            {"run_type": "Pull", "staging_file": ["is", "set"], "file_deleted_on": ["is", "not set"]},
+            {
+                "run_type": ["in", ["Pull", "Pull and migrate"]],
+                "staging_file": ["is", "set"],
+                "file_deleted_on": ["is", "not set"],
+            },
             ["name", "staging_file"],
             order_by="creation desc",
         )

@@ -28,7 +28,7 @@
               <td class="px-3.5 py-2"><Badge :theme="THEMES[stepStatus(run, step)]" :label="stepStatus(run, step)" /></td>
               <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-8">{{ fmt(step.ok) }}</td>
               <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-6">{{ fmt(step.skipped) }}</td>
-              <td class="px-3.5 py-2 text-right tabular-nums" :class="step.failed ? 'text-ink-red-4' : 'text-ink-gray-6'">
+              <td class="px-3.5 py-2 text-right tabular-nums" :class="step.failed ? 'text-ink-red-8' : 'text-ink-gray-6'">
                 {{ fmt(step.failed) }}
               </td>
               <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-5">{{ step.seconds ? `${step.seconds} s` : "" }}</td>

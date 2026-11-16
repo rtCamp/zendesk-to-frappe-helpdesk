@@ -6,10 +6,6 @@ database = "zendesk"
 username = ""
 password = ""
 
-
-[env]
-db_type = "postgres"
-
 [migration]
 # Client profile: a path to a YAML file built by `zendesk-to-frappe-helpdesk init` (README: Client profile).
 # profile = "sites/acme.localhost/acme.yaml"

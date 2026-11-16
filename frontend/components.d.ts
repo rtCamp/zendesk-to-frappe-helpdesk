@@ -14,6 +14,8 @@ declare module 'vue' {
     ConnectorHeader: typeof import('./src/components/ConnectorHeader.vue')['default']
     ConnectorSidebar: typeof import('./src/components/ConnectorSidebar.vue')['default']
     FieldInput: typeof import('./src/components/FieldInput.vue')['default']
+    LiveConfirm: typeof import('./src/components/LiveConfirm.vue')['default']
+    LivePanel: typeof import('./src/components/LivePanel.vue')['default']
     MappingOptions: typeof import('./src/components/MappingOptions.vue')['default']
     MappingSection: typeof import('./src/components/MappingSection.vue')['default']
     PullPanel: typeof import('./src/components/PullPanel.vue')['default']

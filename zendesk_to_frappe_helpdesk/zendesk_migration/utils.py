@@ -35,8 +35,6 @@ def init_site_context(function):
     @pass_context
     @wraps(function)
     def wrap_function(context, *args, **kwargs):
-        if not hasattr(context, "obj"):
-            context.obj = {}
         # Without a site the command stops: pass_context turns the missing site into a usage error.
         site = get_site(context)
         try:
@@ -63,8 +61,8 @@ class ErrorCounter(logging.Handler):
 ERROR_COUNTER = ErrorCounter()
 
 
-def get_logger(force=False) -> logging.Logger:
-    """Get or create the Zendesk migration logger."""
+def get_logger() -> logging.Logger:
+    """The app's logger: Rich output, and the error counter that sets the command's exit code."""
     logging.basicConfig(
         level="INFO",
         format="%(message)s",
@@ -78,6 +76,17 @@ def get_logger(force=False) -> logging.Logger:
 
 
 NAME_LENGTH = 140  # characters in a Frappe document name or Data field
+MARKUP = str.maketrans("", "", "<>")
+
+
+def plain(text: str) -> str:
+    """*text* without angle brackets, for a document name or a value a Link holds.
+
+    Desk shows names and link titles as HTML, so a name from Zendesk must carry no markup. A name is matched
+    exactly wherever it is used, so every step cleans it with this same function: dropping the two characters
+    gives the same text everywhere, which sanitising HTML would not.
+    """
+    return text.translate(MARKUP)
 
 
 def clip(text, length: int = NAME_LENGTH) -> str:
@@ -89,15 +98,15 @@ def clip(text, length: int = NAME_LENGTH) -> str:
 def team_names(groups) -> dict[str, str]:
     """Zendesk group id -> the name of its HD Team, from the export's (id, name) rows of groups.
 
-    A name loses the quotes Frappe refuses, keeps one line and 140 characters, and is never blank. MariaDB
-    compares names ignoring case and accents, and treats all emoji as equal. A group whose name compares
+    A name loses the quotes Frappe refuses and any angle brackets, keeps one line and 140 characters, and is
+    never blank. MariaDB compares names ignoring case and accents, and treats all emoji as equal. A group whose name compares
     equal to an earlier group's gets " (2)", " (3)" and so on, so two groups never become one team. Groups
     are numbered in id order, so every step and every run names them alike.
     """
     teams, taken = {}, set()
     groups = sorted(((str(group_id), name) for group_id, name in groups), key=lambda group: (len(group[0]), group[0]))
     cleaned = {
-        group_id: " ".join(str(name or "").replace("'", "").replace('"', "").split())[:NAME_LENGTH]
+        group_id: " ".join(plain(str(name or "")).replace("'", "").replace('"', "").split())[:NAME_LENGTH]
         for group_id, name in groups
     }
     keys = collation_keys([*cleaned.values()])

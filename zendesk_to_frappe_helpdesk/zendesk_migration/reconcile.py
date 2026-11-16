@@ -15,7 +15,7 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.discover import connect_source
 from zendesk_to_frappe_helpdesk.zendesk_migration.plan import STEPS, Planner
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
 from zendesk_to_frappe_helpdesk.zendesk_migration.user.constant import CUSTOMER
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import email_ok, valid_email
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, email_ok, valid_email
 
 
 def sample_tickets(planner: Planner, size: int) -> dict:
@@ -75,7 +75,7 @@ def sample_tickets(planner: Planner, size: int) -> dict:
             "File", {"attached_to_doctype": "HD Ticket Comment", "attached_to_name": ["in", notes or [""]]}
         )
         expected = {
-            "subject": (subject or "")[:140],
+            "subject": (subject or "")[:NAME_LENGTH],
             "status": status_map.get(status or "", ("Open", "Open"))[0],
             "priority": active_profile().priority_map.get(priority or ""),
             "creation": local_datetime(created),
@@ -136,12 +136,12 @@ def sample_customers(planner: Planner, size: int) -> dict:
     return {"checked": len(emails), "mismatches": mismatches}
 
 
-def reconcile(sample: int = 25, steps=STEPS) -> dict:
+def reconcile(sample: int = 25) -> dict:
     """Compare the site with the export and return the report."""
     conn = connect_source()
     try:
         planner = Planner(conn, {"on_collision": "skip"})
-        planned = planner.run(steps)
+        planned = planner.run(STEPS)
         tickets = sample_tickets(planner, sample)
         customers = sample_customers(planner, sample)
     finally:

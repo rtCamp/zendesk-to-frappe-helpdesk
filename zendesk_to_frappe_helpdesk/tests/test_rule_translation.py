@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from frappe.tests import UnitTestCase
 
-from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration import custom_fields, targets
 from zendesk_to_frappe_helpdesk.zendesk_migration.automation.migrate import AutomationMigration
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import use_profile
 from zendesk_to_frappe_helpdesk.zendesk_migration.rule_translation import (
@@ -362,7 +362,7 @@ class TestFlatAutomations(UnitTestCase):
             return USERS.get(user_id, "")
 
         for context, zendesk_condition in (
-            (TRIGGER, {"field": "assignee_id", "operator": "value", "value": ""}),  # Changed to unassigned.
+            (TRIGGER, {"field": "assignee_id", "operator": "value", "value": ""}),  # Changed to no assignee.
             (AUTOMATION, {"field": "assignee_id", "operator": "is", "value": "x"}),
             (TRIGGER, {"field": "requester_id", "operator": "is", "value": "{{ticket.requester.id}}"}),
         ):
@@ -442,6 +442,35 @@ class TestRuleConditionMeaning(UnitTestCase):
                 ]
             ],
         )
+
+    def test_a_drop_down_condition_compares_the_label_the_ticket_holds(self):
+        options = [
+            {"name": "Payout Delay", "value": "payout_delay"},
+            {"name": "Payout Denied", "value": "payout_denied"},
+        ]
+
+        class Cursor:
+            def execute(self, query):
+                pass
+
+            def fetchall(self):
+                return [(26440354760475, None, "Payout Subcategory", "tagger", options)]
+
+        # What the trigger and automation steps read of each ticket field.
+        fields = custom_fields.rule_fields(Cursor())
+        rules = RuleTranslator(
+            TRIGGER,
+            DUMMY,
+            group_id_map={},
+            ticket_field_id_map=fields,
+            user_email=USERS.get,
+            ticket_columns={"zendesk_payout_subcategory"},
+        )
+        with patch.object(type(DUMMY), "ticket_field_target", return_value="zendesk_payout_subcategory"):
+            translated = rules.conditions(
+                [{"field": "custom_fields_26440354760475", "operator": "is", "value": "payout_delay"}]
+            )
+        self.assertEqual(translated, [["Ticket", "zendesk_payout_subcategory", "==", "Payout Delay"]])
 
     def test_actions_never_look_up_a_user_that_is_no_id(self):
         def users_export(user_id):

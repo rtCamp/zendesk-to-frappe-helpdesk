@@ -27,7 +27,6 @@ VIEW_CONDITION_FIELD_MAP = {
     "group_id": "agent_group",
     # Helpdesk keeps a ticket's assignees in its `_assign` JSON list.
     "assignee_id": "_assign",
-    "current_tags": "_user_tags",
     "updated_at": "modified",
     "satisfaction_score": "feedback_rating",
     "description_includes_word": "description",
@@ -53,7 +52,6 @@ VIEW_COLUMN_MAP = {
     "requester_updated_at": "last_customer_response",
     "satisfaction_score": "feedback_rating",
 }
-SKIP_COLUMN_IDS = {"custom_status_id", "due_date", "solved"}
 
 VIEW_SORT_MAP = {
     "updated": "modified",
@@ -63,7 +61,6 @@ VIEW_SORT_MAP = {
     "updated_requester": "last_customer_response",
     "nice_id": "name",
 }
-SKIP_SORT = {"solved"}
 
 OPERATOR_TRANSLATION = {
     "is": "=",
@@ -151,10 +148,6 @@ class ViewsMigration(ZendeskMigrationBase):
         self._prefetch_users()
         self._prefetch_ticket_field_keys()
 
-    # ------------------------------------------------------------------
-    # Prefetch / data iteration
-    # ------------------------------------------------------------------
-
     def _prefetch_ticket_field_keys(self):
         with self.postgres_conn.cursor() as cursor:
             self.ticket_fields = custom_fields.definitions(cursor, self.ticket_fields_collection_name)
@@ -199,10 +192,6 @@ class ViewsMigration(ZendeskMigrationBase):
                     view[field] = json.loads(view[field])
             yield view
 
-    # ------------------------------------------------------------------
-    # HD Ticket Status ordering (live from DB)
-    # ------------------------------------------------------------------
-
     def _load_hd_status_order(self):
         if self._hd_status_order:
             return self._hd_status_order
@@ -227,10 +216,6 @@ class ViewsMigration(ZendeskMigrationBase):
                 return name
         return None
 
-    # ------------------------------------------------------------------
-    # Condition → filter translation
-    # ------------------------------------------------------------------
-
     def translate_value(self, zd_field, value):
         if zd_field in ("status", "custom_status_id"):
             status = str(value).lower() if value else ""
@@ -247,10 +232,6 @@ class ViewsMigration(ZendeskMigrationBase):
             return self.user_id_map.get(str(value), str(value))
         if zd_field == "group_id":
             return self._translate_group_filter_value(value)
-        if zd_field == "current_tags":
-            if isinstance(value, str):
-                return ",".join(value.split())
-            return value
         if zd_field == "description_includes_word":
             return f"%{value}%"
         if zd_field == "satisfaction_score":
@@ -260,14 +241,12 @@ class ViewsMigration(ZendeskMigrationBase):
     def _translate_group_filter_value(self, value):
         """Map a Zendesk group_id condition value to an HD Team name.
 
-        Returns "" for an empty value and "current_groups" for Zendesk's dynamic placeholder. Returns None
-        when the group is not in the export, and records its id in unmapped_group_ids.
+        Returns "" for an empty value, and None when the group is not in the export, recording its id in
+        unmapped_group_ids. Zendesk's "current_groups" never reaches here: no view filter can express it.
         """
         if value in (None, ""):
             return ""
         group_id = str(value)
-        if group_id == "current_groups":
-            return "current_groups"
         team_name = self.group_id_map.get(group_id)
         if not team_name:
             self.unmapped_group_ids.add(group_id)
@@ -335,7 +314,10 @@ class ViewsMigration(ZendeskMigrationBase):
             chosen = PRIORITY_ORDER[:position] if raw_op == "less_than" else PRIORITY_ORDER[position + 1 :]
             if not chosen:
                 raise Untranslatable(f"priority {raw_op} {value!r}: no priority matches")
-            return (target, "in", [active_profile().priority_map[priority] for priority in chosen]), None
+            priorities = [active_profile().priority_map.get(priority) for priority in chosen]
+            if not all(priorities):
+                raise Untranslatable(f"priority {raw_op} {value!r}: a priority it covers is not mapped")
+            return (target, "in", priorities), None
 
         mapped_value = self.translate_value(field, value)
         if field == "group_id" and mapped_value is None:
@@ -425,10 +407,6 @@ class ViewsMigration(ZendeskMigrationBase):
             return (target, op, custom_fields.ticket_value(self.ticket_fields.get(field_id), value)), None
         raise Untranslatable(f"custom field {field_id}: not migrated")
 
-    # ------------------------------------------------------------------
-    # Merge / serialize
-    # ------------------------------------------------------------------
-
     def merge_all(self, conds):
         """AND-merge the conditions on each field into one filter per field."""
         merged = {}
@@ -482,15 +460,14 @@ class ViewsMigration(ZendeskMigrationBase):
     def _coerce_assign_entry(self, op, value):
         """Operator and value of an `_assign` filter.
 
-        The field holds a JSON list of users, so a user matches by `like`.
+        The field holds a JSON list of users, so a user matches by `like`. build_filters sends a condition on
+        several users to manual review, so *value* names one user at most.
         """
         negate = op in NEGATIVE_OPERATORS
         assignees = [item for item in _as_list(value) if item not in ("", None)]
         if not assignees:
             return "is", ("set" if negate else "not set")
-        if len(assignees) == 1:
-            return ("not like" if negate else "like"), f"%{assignees[0]}%"
-        return ("not in" if negate else "in"), ",".join(assignees)
+        return ("not like" if negate else "like"), f"%{assignees[0]}%"
 
     def serialize_filters(self, merged):
         filters = {}
@@ -547,12 +524,13 @@ class ViewsMigration(ZendeskMigrationBase):
             all_merged = self.merge_all(all_parsed)
         except FilterConflict as e:
             return None, [*reasons, f"all[] conflict: {e}"]
+        assign = all_merged.get("_assign")
+        if assign and len([user for user in _as_list(assign[1]) if user not in ("", None)]) > 1:
+            # `_assign` holds a JSON list, matched with `like`, and a view has one filter per field: "assignee is A
+            # or B" and "assignee is neither A nor B" have no filter.
+            return None, [*reasons, "assignee: a condition on several assignees has no Helpdesk filter"]
 
         return self.serialize_filters(all_merged), reasons
-
-    # ------------------------------------------------------------------
-    # Validation
-    # ------------------------------------------------------------------
 
     def _validate_single_value(self, field, value):
         validator = FILTER_VALUE_VALIDATORS.get(field)
@@ -591,14 +569,8 @@ class ViewsMigration(ZendeskMigrationBase):
                     issues.append(issue)
         return issues
 
-    # ------------------------------------------------------------------
-    # Columns / rows / order / access
-    # ------------------------------------------------------------------
-
     def _map_column(self, item):
         column_id = str(item.get("id"))
-        if column_id in SKIP_COLUMN_IDS:
-            return None
         fieldname = VIEW_COLUMN_MAP.get(column_id) or active_profile().view_custom_columns.get(column_id)
         if not fieldname:
             return None
@@ -632,8 +604,6 @@ class ViewsMigration(ZendeskMigrationBase):
     def build_order_by(self, view):
         execution = view.get("execution") or {}
         sort_key = execution.get("sort_by")
-        if not sort_key or sort_key in SKIP_SORT:
-            return ""
         fieldname = VIEW_SORT_MAP.get(sort_key)
         if not fieldname:
             return ""
@@ -700,10 +670,6 @@ class ViewsMigration(ZendeskMigrationBase):
             self.left_out_items.append(item)
             self._logger.warning("Left out: %s", item)
 
-    # ------------------------------------------------------------------
-    # Per-view migrate
-    # ------------------------------------------------------------------
-
     def migrate_view(self, view):
         label = clip(view.get("title") or view.get("raw_title") or f"Zendesk View {view.get('id')}")
         if not self.dry_run and frappe.db.exists(DOCTYPE, str(view.get("id"))):
@@ -744,10 +710,6 @@ class ViewsMigration(ZendeskMigrationBase):
         doc.insert(ignore_permissions=True, ignore_if_duplicate=True)
         return {"status": "migrated", "label": label, "name": doc.name, "payload": payload, "warnings": warnings}
 
-    # ------------------------------------------------------------------
-    # Entry point
-    # ------------------------------------------------------------------
-
     def iter_views(self):
         start = self.start
         while True:
@@ -771,7 +733,7 @@ class ViewsMigration(ZendeskMigrationBase):
     def migrate(self):
         views = list(self.iter_views())
         total = len(views)
-        self._logger.info(f"Starting views migration: {total} view(s) (dry_run={self.dry_run})")
+        self._logger.info("Starting views migration: %s views%s", total, " (dry run)" if self.dry_run else "")
 
         self.unmapped_group_ids.clear()
         self._hd_status_order = []  # reload the site's statuses on each run
@@ -816,7 +778,7 @@ class ViewsMigration(ZendeskMigrationBase):
             self._logger.info("  [warn] %s: %s", result["label"], "; ".join(result.get("warnings") or []))
         if self.unmapped_group_ids:
             self._logger.warning(
-                "%d group id(s) not found in groups collection — affected conditions were skipped: %s",
+                "%d group id(s) not found in the groups: views with such a condition went to manual review, and such a restriction group was dropped: %s",
                 len(self.unmapped_group_ids),
                 sorted(self.unmapped_group_ids),
             )

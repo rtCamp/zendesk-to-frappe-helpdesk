@@ -3,7 +3,7 @@
 A Frappe app that migrates a Zendesk instance into Frappe Helpdesk.
 
 It reads Zendesk from one of two sources and bulk-inserts it into stock Helpdesk's doctypes, plus the
-optional `helpdesk_extended` app's when the site has it:
+optional `frappe_helpdesk_extended` app's when the site has it:
 
 - **The Zendesk account itself.** A pull reads it through the Zendesk API (an admin email and API token)
   into a DuckDB file in the site's private folder, in the background (see [Pulling from
@@ -14,7 +14,7 @@ optional `helpdesk_extended` app's when the site has it:
 Zendesk account ──pull──► sealed DuckDB file ─┐
                                               ├──► migration ──►  HD Ticket, HD Agent, HD Customer,
 Zendesk export (PostgreSQL) ──────────────────┘                   HD Team, HD View, Tag, …
-                                                                  with helpdesk_extended: triggers,
+                                                                  with frappe_helpdesk_extended: triggers,
                                                                   automations, macros, AI triage, …
 ```
 
@@ -26,7 +26,7 @@ as a File, so whatever the site stores files in (its disk, an S3 or Azure app, F
 team that has placed the files somewhere itself sets `attachments.file_url` instead, and the Files link
 there.
 
-Run it from the connector page on the site (`/zendesk_migration`) or from the command line: both run the same code and write the same files.
+Run it from the connector page on the site (`/zendesk_migration`) or from the command line: both run the same code and write the same records.
 
 ---
 
@@ -51,9 +51,9 @@ Work through this checklist before running anything.
 
 | # | Requirement | Why |
 |---|---|---|
-| 1 | A Frappe bench on **Python ≥ 3.14**, Frappe `>=15.40.4,<17` | The app targets `py314` |
+| 1 | A Frappe bench on **Python ≥ 3.14**, Frappe `>=16.0.0,<17` | The app targets `py314` |
 | 2 | `helpdesk` installed on the site | Owns the `HD *` doctypes |
-| 3 | Optional: `helpdesk_extended` installed on the site | Holds rules, macros, view team restrictions and AI triage; without it they are skipped and reported (see [Target](#target-stock-helpdesk-with-or-without-helpdesk-extended)) |
+| 3 | Optional: `frappe_helpdesk_extended` installed on the site | Holds rules, macros, view team restrictions and AI triage; without it they are skipped and reported (see [Target](#target-stock-helpdesk-with-or-without-helpdesk-extended)) |
 | 4 | A Zendesk admin email and API token, or your Zendesk export loaded into PostgreSQL | The pull reads the account through the API; an export in PostgreSQL is read as it is. With an export, the token is optional: it downloads attachments from an account that requires sign-in (sent only to its own hosts) |
 | 5 | Network access from the site to the Zendesk account | Attachments are downloaded from Zendesk into the site's storage |
 | 6 | A running scheduler on the site | Resumes pulls and migrations after a restart, a handover or a wait (see [Runs that outlive the page](#runs-that-outlive-the-page)) |
@@ -79,8 +79,13 @@ cd $PATH_TO_YOUR_BENCH
 # Fetch the app
 bench get-app $URL_OF_THIS_REPO --branch main
 
-# Install onto your site
+# Install onto your site, and build the connector page
 bench --site $SITE install-app zendesk_to_frappe_helpdesk
+bench build --app zendesk_to_frappe_helpdesk
+
+# Runs work in background jobs: the site needs its scheduler on and a worker on the long queue
+bench --site $SITE enable-scheduler
+bench restart
 ```
 
 If `install-app` reports a missing dependency, install the apps listed in `required_apps` in
@@ -135,9 +140,6 @@ Settings saved on the [connector page](#7-the-connector-page) are laid over the 
 ### What each section does
 
 ```toml
-[env]
-db_type = "postgres"      # PostgreSQL is the only supported source.
-
 [postgres]                # The database holding the Zendesk export
 host = "localhost"
 port = 5432
@@ -201,18 +203,18 @@ bench --site $SITE zendesk-to-frappe-helpdesk --profile sites/$SITE/acme.yaml pr
 
 ### Target: stock Helpdesk, with or without Helpdesk Extended
 
-The migrator needs only `helpdesk`. The optional `helpdesk_extended` app holds what stock Helpdesk has no
+The migrator needs only `helpdesk`. The optional `frappe_helpdesk_extended` app holds what stock Helpdesk has no
 place for; the migrator checks for it once at start-up:
 
-| Feature | With `helpdesk_extended` | Without it |
+| Feature | With `frappe_helpdesk_extended` | Without it |
 |---|---|---|
 | Users, agents, teams, customers, tickets, comments, emails, attachments, tags, ticket types, statuses, priorities, plain views | imported | imported |
 | Trigger categories, triggers, automations, macros | imported (rules disabled) | skipped and listed |
 | View team restrictions and disabling | imported | view imported without them; each one listed |
-| Intents, sub-intents, sentiments and each ticket's AI triage (its `hdx_*` triage fields, seen by agents only) | imported (even with AI triage switched off in its settings) | skipped and listed |
+| Intents, sub-intents, sentiments and each ticket's AI triage (Helpdesk Extended's triage fields, seen by agents only) | imported (even with AI triage switched off in its settings) | skipped and listed |
 | Extended ticket timestamps (status changed, solved, closed directly, satisfaction offered) | set | not set |
 
-`plan` and `reconcile` list every skipped feature with the reason "helpdesk_extended not installed";
+`plan` and `reconcile` list every skipped feature with the reason "frappe_helpdesk_extended not installed";
 skipping is not an error. The migrator never creates the app's doctypes or fields and never writes its
 settings; their names live in `zendesk_migration/targets.py`. While its settings have AI triage and
 "auto triage on create" both on, `plan` and the ticket step refuse: the app would send every migrated
@@ -429,13 +431,13 @@ graph LR
 | 1 | `tag run` | `Tag` | — |
 | 2 | `user migrate-agents` | `User`, `HD Agent`, **`HD Team`**, `HD Team Member`, `Assignment Rule` | — |
 | 3 | `user migrate-customers` | `User`, `Contact`, `HD Customer` | — |
-| 4 | `trigger-category run` | trigger categories (with `helpdesk_extended`) | — |
-| 5 | `trigger run` | triggers and their actions (with `helpdesk_extended`), plus the `HD Ticket Type` of each category value a condition uses; a condition on another custom field needs that field in `ticket_fields.fields` and is reported otherwise | steps 2, 4 |
-| 6 | `automation run` | automations and their actions (with `helpdesk_extended`) | step 2 |
-| 7 | `macros run` | macros, their actions and teams (with `helpdesk_extended`) | step 2 |
-| 8 | `ticket run` | `HD Ticket`, `Communication`, `HD Ticket Comment`, `File` (linked, when `attachments.file_url` is set), `Tag Link`, `Document Follow`, `ToDo`, plus **`HD Ticket Status`**, `HD Ticket Type` and the AI intent / sub-intent / sentiment records and the tickets' triage fields (with `helpdesk_extended`) | steps 1, 2, 3 |
+| 4 | `trigger-category run` | trigger categories (with `frappe_helpdesk_extended`) | — |
+| 5 | `trigger run` | triggers and their actions (with `frappe_helpdesk_extended`), plus the `HD Ticket Type` of each category value a condition uses; a condition on another custom field needs that field in `ticket_fields.fields` and is reported otherwise | steps 2, 4 |
+| 6 | `automation run` | automations and their actions (with `frappe_helpdesk_extended`) | step 2 |
+| 7 | `macros run` | macros, their actions and teams (with `frappe_helpdesk_extended`) | step 2 |
+| 8 | `ticket run` | `HD Ticket`, `Communication`, `HD Ticket Comment`, `File` (linked, when `attachments.file_url` is set), `Tag Link`, `Document Follow`, `ToDo`, plus **`HD Ticket Status`**, `HD Ticket Type` and the AI intent / sub-intent / sentiment records and the tickets' triage fields (with `frappe_helpdesk_extended`) | steps 1, 2, 3 |
 | 9 | `ticket attachments` | `File`: each attachment downloaded from Zendesk and saved into the site's storage, on its message (and its ticket with `--ticket-file-copies`). Nothing to do when `attachments.file_url` is set: `ticket run` linked them. A failed download is logged with the attachment and its ticket; a re-run fetches only what is missing | step 8 |
-| 10 | `views run` | `HD View`, and their team restrictions with `helpdesk_extended` | steps 2, 8 |
+| 10 | `views run` | `HD View`, and their team restrictions with `frappe_helpdesk_extended` | steps 2, 8 |
 
 Re-running a step is safe: migrated rows are named after their Zendesk ids (or derived from them),
 or are skipped when the site already has them, so a second run adds and changes nothing. A record
@@ -446,7 +448,7 @@ tickets it shows, and never drops a condition: `group_id is current_groups` (no 
 specific organization, several tags in one condition, an OR across fields or with "unassigned",
 satisfaction values other than good and bad, "hours since" conditions with "greater than" (a Frappe
 timespan reaches up to now, so it cannot hold "longer ago than"), and hours-since-status conditions
-without `helpdesk_extended` (with it they filter on its status timestamps). Those views are listed as
+without `frappe_helpdesk_extended` (with it they filter on its status timestamps). Those views are listed as
 `[manual]` in the log and by `plan`, to be rebuilt by hand. An "hours since" condition with "less than"
 becomes the nearest timespan that reaches up to now (today, or the last 7, 14, 30 or 90 days), with a
 warning, because a timespan counts whole days rather than hours. Status and priority ranges ("less than
@@ -466,7 +468,7 @@ a run from the command line writes (a test checks this against the baseline):
 | Connect | Chooses the source. **Zendesk account**: the account URL, admin email and API token, a sign-in test that counts tickets and users, and the pull of the account's fields ([below](#pulling-from-zendesk)). **PostgreSQL export**: the export's settings and a read-only connection test. The form shows the settings in effect; secrets are never sent to the page, and an empty secret keeps the saved one. | edit `config.toml` |
 | Tables | Which table of the export holds each kind of Zendesk data. **Detect tables** picks the standard Airbyte names; any table can be chosen instead. Tickets, comments, users, groups, memberships and ticket fields are required. From a Zendesk account, the tables the data pull writes read **To be pulled** until it has run. | `source.tables` in the profile |
 | Mapping | Per table, which column holds each field the migration reads, with a sample value; then every ticket and user custom field (each to an existing field of a fitting type, to a new field created on the doctype you choose, or not migrated; one that has values must be decided), rule placeholders, and role, status, priority and ticket type values. A role, status or priority the export uses that is not Zendesk's own starts empty and must be chosen (a role is never Agent by default). **Refresh suggestions** fills what the export decides (same names, the fields' own options) and keeps every row you set. Lock it to plan. From a Zendesk account it is decided before the data is pulled, from the fields alone: Zendesk's own statuses, priorities, types and roles are offered, and every active ticket and user field must be decided. | `source.columns`, `values` and the rest of the profile |
-| Pull | Zendesk account only. A rough estimate of the disk the data takes (from Zendesk's counts of tickets and users) and the disk free; once you confirm it, the data pull ([below](#pulling-from-zendesk)). If the data holds values the fields did not show, the mapping is unlocked for them; otherwise it stays locked. | the page only |
+| Pull | Zendesk account only. A rough estimate of the disk the data takes (from Zendesk's counts of tickets and users) and the disk free; once you confirm it, the data pull ([below](#pulling-from-zendesk)). If the data holds values the fields did not show, the mapping is unlocked for them; otherwise it stays locked. Here you also choose whether to pull first or to [pull and migrate together](#pull-and-migrate-together). | the page only |
 | Review | The plan: what will be created and skipped, what is left out and why, and ticket numbers already taken (Helpdesk's sample ticket can be deleted from here). Approve it. | `plan`, `approve` |
 | Run | Applies the approved plan in the background, with live progress per step, and resumes it after any interruption ([below](#runs-that-outlive-the-page)); then reconciles and offers a Markdown report. "Enable rules" and "Set customer from contact" are here for going live | `apply`, `trigger activate`, `automation activate` |
 
@@ -476,7 +478,7 @@ Everything the page saves is in the site's doctypes, under the module *Zendesk t
 |---|---|
 | Zendesk Migration Settings | The connection and API settings (laid over `config.toml`, section by section), the run options, the tables and the mapping lock |
 | Zendesk Migration Mapping | One record per mapping section, with a row per field or value: Auto (suggested), Mapped (set by you), Unresolved or Skipped |
-| Zendesk Migration Run | Each pull, plan, run and reset: a row per step (or stream) with its counts, timing and cursor; the plan, the profile it was built from and the reconciliation; the attempt, heartbeat and wait; a pull's file; and, as comments, its timeline |
+| Zendesk Migration Run | Each pull, plan, run, pull and migrate run, and reset: a row per step (or stream) with its counts, timing and cursor; the plan, the profile it was built from and the reconciliation; the attempt, heartbeat and wait; a pull's file; and, as comments, its timeline |
 
 The profile a run uses is built from these records when you plan, and stored on the run. Columns and
 tables that are named differently are read through temporary views under the standard names, so the
@@ -498,7 +500,9 @@ them) and email notifications (email threading).
   stream's cursor is saved on the run in the site database. A pull resumes from the last page saved, and a
   new pull starts each stream where the last one left it, so a top-up before cutover fetches only what
   changed. The pull file records its account, and its cursors are only used with it: a pull whose pull
-  file was deleted pulls everything again, and a pull file of another account must be deleted first.
+  file was deleted pulls everything again, and a pull file of another account must be deleted first. The
+  ledger records its account too: while it holds one account's migrated tickets, a pull or run of another
+  account is refused until a reset with the first account clears it, because both accounts use the same ticket IDs.
 - **Rate limits.** Zendesk allows 10 incremental-export requests a minute (30 with its High Volume
   add-on); the pull follows `Retry-After`. A wait over a minute ends the job, and the run resumes when the
   wait is over. At 1,000 records a request, 1.5M tickets take about 2.5 hours, and comments take at least
@@ -512,10 +516,77 @@ them) and email notifications (email threading).
   a pull's own form has **Delete file**. While a run is live, the file it reads and the pull file are
   refused. Deleting the pull file makes the next pull start from the beginning.
 
+### Pull and migrate together
+
+For a Zendesk account, the Pull step asks how to move the data once the mapping is locked:
+
+- **Pull first, then migrate** (the default): the whole account is pulled and sealed, then planned, approved
+  and run, as above. A ticket shows its state at the end of the pull, and the plan gives exact counts first.
+- **Pull and migrate together**: one run, of type *Pull and migrate*, pulls the account and migrates it as it
+  arrives, so the migration is done shortly after the pull. There is no plan to approve and no cutover: the
+  page asks for a confirmation (the locked mapping, Zendesk's counts, the disk, a backup) and shows exact counts
+  as the run goes.
+
+The run has three phases, recorded on it so any attempt carries on:
+
+1. **Master data.** The lists and every user are pulled, then custom fields, tags, agents and teams,
+   customers, trigger categories, triggers, automations, macros and views are migrated.
+2. **Pull and migrate.** One job pulls a page of the stream that has reached least far whenever Zendesk's rate
+   limit allows, and migrates ready tickets in the time it would spend waiting. A ticket is ready when every
+   comment it had at its last update is pulled (every new comment updates its ticket, so the comments stream
+   having passed that time is enough), as are its ratings, metric events and notifications when pulled; when
+   its requester, submitter and assignee are among the pulled users; and when its status, priority and type
+   are mapped. Each ticket moves as it was when pulled, whatever its status, with the comments it had then.
+   Users are pulled again every 10 minutes and new ones migrated.
+3. **Finish.** Once every stream has caught up with Zendesk, the last tickets move (a user that never came
+   does not hold a ticket back from here on), the pull file is sealed as a pull's is, and the reconciliation runs.
+
+A ticket is written once and never updated. If Zendesk sends a newer copy of a migrated ticket, the newer copy
+is counted as *Changed after migration* and listed, not applied; teams that need every ticket's latest state
+should pull first.
+
+**Built for failures.** Each round copies its ready tickets into a small slice file, sorted the way the seal
+sorts, and the ticket step reads it as it reads any pulled file. Then:
+
+- **Batches** are 1,000 tickets by default (*Tickets per batch*, 25 to 2,000). A batch is one transaction: the
+  tickets with every row they need, a row per ticket in the ledger (`__zendesk_migration_ledger`), and the
+  step's counters. Before it commits, it counts what it wrote per doctype against what it built. A ticket is in
+  Helpdesk with all its rows or not at all, and nothing falls back to row-by-row inserts.
+- **Before writing**, each ticket's rows are checked against the database's column sizes; a ticket the
+  database would refuse is recorded as Failed with the field, and the rest carry on.
+- **A deadlock, a lock timeout or a lost connection** rolls the batch back and tries it again, up to five
+  attempts in all, with a growing wait. **Bad data** (a duplicate key, a refused value, rows that did not land) splits the
+  batch in halves until the ticket at fault is alone; it is Failed with its error, and the others are written.
+- **Waiting tickets** (a value the mapping does not cover, a user not pulled yet) are parked with the reason,
+  not failed. The run adds each such value to its section of the mapping, waiting for a decision. Pause the run,
+  unlock the mapping, decide those values and lock it again: the run takes the new mapping on resume only if
+  nothing already mapped changed, and the parked tickets move. **Retry failed
+  tickets** on a paused or finished run gives the failed tickets another try.
+- **Zendesk** being slow, down or rate limiting only delays pulling, with a growing wait, and migrating carries
+  on meanwhile. How far a stream's data is complete is measured by Zendesk's own clock (the `Date` of its
+  answers), never by this server's. A refused sign-in stops pulling, lets the ready tickets finish, then asks for a person.
+- **The breaker** pauses the run with Needs attention when more than 5% of the last 1,000 tickets failed (at
+  least 20), when 25 tickets in a row failed for the same reason, when a sample of migrated tickets read back
+  differs from the source, or when the database stays unreachable for 30 minutes. Every attempt starts with a
+  canary round of 25 tickets that are read back and compared before full rounds go on, and five tickets are
+  compared again every 50 batches.
+- **The job** runs without a time limit and never hands over. It keeps the lease, attempt number and heartbeat
+  of every run, so the watchdog starts a new attempt when its worker dies, and the attempt rebuilds what it knows
+  from the streams' cursors and the ledger: at most one page and one batch repeat, and neither writes twice.
+  It runs on a `zendesk_migration` queue when the bench has a worker for it (`workers` in
+  `common_site_config.json`), else on `long`; it holds that worker until it ends, so a bench with a single long
+  worker is warned before the start.
+- **Helpdesk's sample ticket** holds a ticket ID a Zendesk ticket may use. The confirmation warns about it and
+  offers to delete it, as the Review step does for a plan; otherwise that Zendesk ticket fails as an ID the site
+  already uses.
+- **Reset** after a pull and migrate run reads a sealed copy of the pull file (every copy of each user, so a user
+  whose email changed during the run is found under both emails) and also deletes every ticket the ledger
+  records as migrated.
+
 ### Runs that outlive the page
 
 Pulls, migrations and resets are runs of the site, not of the page: each works in background jobs on the
-`long` queue and saves its progress as it goes (a pull after each page, a migration after each step and
+`long` queue (a pull and migrate run on its own queue when the bench has one, see above) and saves its progress as it goes (a pull after each page, a migration after each step and
 each ticket batch, a reset after each batch it deletes). At every scheduler tick (4 minutes by default in
 Frappe 16), the watchdog starts the next attempt of any run whose job the queue no longer has: after a
 pull's 50-minute handover, the queue's time limit, a rate-limit wait, a pull's transient error (retried
@@ -580,12 +651,27 @@ by mistake:
 clean_sites = ["scratch.localhost"]
 ```
 
+### Top-level commands
+
+These take the form `bench --site $SITE zendesk-to-frappe-helpdesk [--profile <path or name>] <command>`.
+`--profile` defaults to `profile` under `[migration]` in `config.toml`, else the defaults alone.
+
+| Command | Options |
+|---|---|
+| `discover` | `--output` (default `zendesk_inventory.json` in the site folder), `--table name=table` (repeatable) |
+| `init` | `--name` (required), `--output` (default `<name>.yaml` in the site folder), `--inventory` (default: run `discover` now), `--answers`, `--non-interactive`, `--table name=table` |
+| `plan` | `--output` (default `zendesk_plan.json`), `--steps`, `--on-collision stop\|skip`, `--unknown-assignee unassigned\|administrator`, `--ticket-file-copies`, `--keep-rules-active` |
+| `approve <plan>` | none |
+| `apply <plan>` | `--sample` (default 25: tickets and customers checked in the reconciliation) |
+| `reconcile` | `--sample` (default 25), `--output` (default `zendesk_reconciliation.json`) |
+| `profile` | none: prints the profile as the migration reads it |
+
 ### Options shared by every `run` command
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--start` | `0` | Records to skip (offset) |
-| `--limit` | `1000` | Page size: records read and inserted per batch |
+| `--limit` | `1000` | Page size: source rows read and inserted per batch |
 | `--dry-run` | off | Read and transform, do not insert |
 | `--collection-name` | per group | Source collection/table override |
 
@@ -600,7 +686,7 @@ clean_sites = ["scratch.localhost"]
 
 | Command | Options |
 |---|---|
-| `user migrate-customers` | shared, `--migrate-unsubscribe` (also import `Email Unsubscribe`) |
+| `user migrate-customers` | shared |
 | `user migrate-agents` | shared, `--group-name` (`zendesk_groups`), `--group-membership-name` (`zendesk_group_memberships`) |
 | `user clean-customers` | truncates `HD Customer`, `Contact`; **deletes all non-System Users** |
 | `user clean-agents` | truncates `HD Agent`, `HD Team`, `HD Team Member`; **deletes all Users except Administrator/Guest** |
@@ -614,37 +700,37 @@ customer on the site already has, gets the email appended: `Jane Doe (jane@examp
 | Command | Options |
 |---|---|
 | `trigger-category run` | shared (`--collection-name` default `zendesk_trigger_categories`) |
-| `trigger-category clean` | truncates the trigger categories (with `helpdesk_extended`) |
+| `trigger-category clean` | truncates the trigger categories (with `frappe_helpdesk_extended`) |
 
 ### `trigger`
 
 | Command | Options |
 |---|---|
 | `trigger run` | shared, `--group-collection-name`, `--user-collection-name`, `--ticket-fields-collection-name`, `--with-intent`, `--keep-active` |
-| `trigger activate` | turns on the migrated triggers that are active in Zendesk (nothing without `helpdesk_extended`) |
-| `trigger clean` | truncates the triggers and their actions (with `helpdesk_extended`) |
+| `trigger activate` | turns on the migrated triggers that are active in Zendesk (nothing without `frappe_helpdesk_extended`) |
+| `trigger clean` | truncates the triggers and their actions (with `frappe_helpdesk_extended`) |
 
 ### `automation`
 
 | Command | Options |
 |---|---|
 | `automation run` | shared, `--group-collection-name`, `--user-collection-name`, `--ticket-fields-collection-name`, `--with-intent`, `--keep-active` |
-| `automation activate` | turns on the migrated automations that are active in Zendesk (nothing without `helpdesk_extended`) |
-| `automation clean` | truncates the automations and their actions (with `helpdesk_extended`) |
+| `automation activate` | turns on the migrated automations that are active in Zendesk (nothing without `frappe_helpdesk_extended`) |
+| `automation clean` | truncates the automations and their actions (with `frappe_helpdesk_extended`) |
 
 ### `macros`
 
 | Command | Options |
 |---|---|
 | `macros run` | shared, `--group-collection-name`, `--user-collection-name` |
-| `macros clean` | truncates the macros, their actions and teams (with `helpdesk_extended`) |
+| `macros clean` | truncates the macros, their actions and teams (with `frappe_helpdesk_extended`) |
 
 ### `views`
 
 | Command | Options |
 |---|---|
 | `views run` | shared, `--group-collection-name`, `--user-collection-name` |
-| `views clean` | deletes `HD View` rows scoped to `HD Ticket`, and their team rows (with `helpdesk_extended`) |
+| `views clean` | deletes `HD View` rows scoped to `HD Ticket`, and their team rows (with `frappe_helpdesk_extended`) |
 
 ### `ticket`
 
@@ -713,8 +799,9 @@ Comment authors without an email get the sender `zendesk-user-<id>@invalid`.
 | `ticket run` | Main import. Reuses Zendesk ticket IDs as `HD Ticket` names. |
 | `ticket run-missing` | Same import but with **Frappe-assigned IDs**, for backfilling into a site where the Zendesk IDs are already taken. Writes a mapping log — `--id-map-filename`, default `zendesk_ticket_id_map.jsonl` under the site directory. Each ticket commits with its comments before it is logged, and a ticket committed but not yet logged is found again by its source note, so a re-run never inserts it twice. Requesters get no acknowledgement email. |
 | `ticket post-load` | Refresh what a bulk load leaves stale: Helpdesk's per-document attachment cache. Queued automatically at the end of `ticket run`; `--now` runs it in place |
-| `ticket restore-indexes` | Rebuild indexes that a killed `ticket run --drop-indexes` left dropped (the definitions are kept in the site database before any index is dropped) |
-| `ticket clean` | Truncates `HD Ticket`, the triage log (with `helpdesk_extended`), `Communication`, `HD Ticket Comment`; deletes their `File` attachments and the `Tag Link`, `Document Follow` and `ToDo` rows of tickets. `--yes` skips the prompt. |
+| `ticket restore-indexes` | Rebuild indexes that a killed ticket or customer load left dropped (the definitions are kept in the site database before any index is dropped) |
+| `ticket attachments` | Copy each attachment of the migrated tickets into the site's storage (step 9); a re-run downloads only what is missing. `--workers` downloads that many at a time (default 8), `--ticket-file-copies` also attaches each file to its ticket, `--dry-run` downloads but saves nothing |
+| `ticket clean` | Truncates `HD Ticket`, the triage log (with `frappe_helpdesk_extended`), `Communication`, `HD Ticket Comment`; deletes their `File` attachments and the `Tag Link`, `Document Follow` and `ToDo` rows of tickets. `--yes` skips the prompt. |
 
 ### `source`
 
@@ -732,7 +819,7 @@ app installed (`bench --site <site> set-config allow_tests true` once):
 
 ```bash
 bench --site zdtest-stock.localhost run-tests --app zendesk_to_frappe_helpdesk   # stock Helpdesk
-bench --site zdtest-hdx.localhost run-tests --app zendesk_to_frappe_helpdesk     # with helpdesk_extended
+bench --site zdtest-hdx.localhost run-tests --app zendesk_to_frappe_helpdesk     # with frappe_helpdesk_extended
 ```
 
 | Kind | Files | What they need |
@@ -745,7 +832,7 @@ bench --site zdtest-hdx.localhost run-tests --app zendesk_to_frappe_helpdesk    
 Step tests delete the rows they check before running, because the migrator commits as it goes. Run
 them only on scratch sites. They use the `dummy` profile (`tests/fixtures/dummy.yaml`), built by `init`
 from the dummy export with the answers in `tests/fixtures/dummy_answers.yaml`. Tests of
-`helpdesk_extended`'s features skip with "install helpdesk_extended on zdtest-hdx.localhost first" on a
+`frappe_helpdesk_extended`'s features skip with "install frappe_helpdesk_extended on zdtest-hdx.localhost first" on a
 site without it.
 
 To run the whole suite on DuckDB, stage the dummy export and name the file in the site's `config.toml`,
@@ -762,4 +849,3 @@ is recorded again; record it only for such a change:
 ```bash
 bench --site zdtest-stock.localhost execute zendesk_to_frappe_helpdesk.tests.fingerprint.record --kwargs "{'force': True}"
 ```
-

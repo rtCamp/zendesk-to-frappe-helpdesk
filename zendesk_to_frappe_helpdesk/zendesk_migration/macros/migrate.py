@@ -7,6 +7,7 @@ from rich.progress import Progress
 
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
 from zendesk_to_frappe_helpdesk.zendesk_migration.utils import (
+    NAME_LENGTH,
     ensure_ticket_type,
     team_names,
     valid_email,
@@ -208,7 +209,7 @@ class MacrosMigration(ZendeskMigrationBase):
             return self._custom_field_action(field.removeprefix("custom_fields_"), value)
         action_field = ACTION_FIELD_MAP.get(field)
         if not action_field:
-            raise MacroActionSkipped("Skipped because field is not mapped in ACTION_FIELD_MAP.")
+            raise MacroActionSkipped(f"{field}: no macro action in Helpdesk sets it")
         text = str(value) if value is not None else ""
         if field in ("current_tags", "set_tags", "remove_tags"):
             # One row per field, with the tags comma-separated.
@@ -300,10 +301,10 @@ class MacrosMigration(ZendeskMigrationBase):
         Returns:
             parent: Dict for the macro
             actions: List[dict] for its action rows
-            stats: Counters + diagnostics metadata
+            stats: The macro's id and title, and the actions and placeholders left out, for report_partial
         """
         zendesk_id = macro["id"]
-        title = (macro.get("title") or macro.get("raw_title") or "Untitled")[:140]
+        title = (macro.get("title") or macro.get("raw_title") or "Untitled")[:NAME_LENGTH]
         enabled = macro.get("active", True)
         created_at = macro.get("created_at")
         updated_at = macro.get("updated_at")
@@ -319,7 +320,6 @@ class MacrosMigration(ZendeskMigrationBase):
         actions = []
         response_html = None
         response_type = "Communication"  # a public reply
-        stats = {"mapped": 0, "skipped": 0}
         skipped_actions = []
 
         for action in macro.get("actions", []):
@@ -329,19 +329,15 @@ class MacrosMigration(ZendeskMigrationBase):
             # The HTML response wins over the plain-text one when both are present.
             if field == "comment_value_html":
                 response_html = value
-                stats["mapped"] += 1
                 continue
             if field == "comment_value" and not response_html:
                 response_html = value
-                stats["mapped"] += 1
                 continue
             if field == "comment_mode_is_public":
                 response_type = "Communication" if value in (True, "true") else "Comment"
-                stats["mapped"] += 1
                 continue
 
             if field in SKIP_FIELDS:
-                stats["skipped"] += 1
                 if field == "comment_value":
                     reason = "Skipped because comment_value_html is already present and takes precedence."
                 else:
@@ -352,21 +348,15 @@ class MacrosMigration(ZendeskMigrationBase):
             try:
                 row = self.macro_action(field, value)
             except MacroActionSkipped as e:
-                stats["skipped"] += 1
                 skipped_actions.append({"field": field, "value_preview": _preview(value), "reason": str(e)})
                 continue
             actions.append({MACRO_ACTION["field"]: row[0], MACRO_ACTION["value"]: row[1]})
-            stats["mapped"] += 1
 
-        jinja_replaced = 0
-        jinja_unmapped = 0
         unmapped_jinja_tokens = []
         has_response = 0
         if response_html:
             has_response = 1
-            response_html, jinja_replaced, jinja_unmapped, unmapped_jinja_tokens = convert_jinja_variables(
-                response_html
-            )
+            response_html, _replaced, _unmapped, unmapped_jinja_tokens = convert_jinja_variables(response_html)
 
         parent = {
             MACRO["title"]: title,
@@ -385,12 +375,6 @@ class MacrosMigration(ZendeskMigrationBase):
             parent,
             actions,
             {
-                "active": macro.get("active", True),
-                "mapped": stats["mapped"],
-                "skipped": stats["skipped"],
-                "jinja_replaced": jinja_replaced,
-                "jinja_unmapped": jinja_unmapped,
-                "available_for": available_for,
                 "macro_id": zendesk_id,
                 "macro_title": title,
                 "skipped_actions": skipped_actions,
@@ -418,7 +402,6 @@ class MacrosMigration(ZendeskMigrationBase):
             )
 
     def migrate(self):
-        """Main migration entry point."""
         if not targets.extended():
             self._logger.info("Macros skipped: %s.", targets.SKIP_REASON)
             return
@@ -479,16 +462,16 @@ class MacrosMigration(ZendeskMigrationBase):
                                         targets.MACRO_TEAM_FIELD: group_name,
                                         "parenttype": targets.MACRO,
                                         "parentfield": MACRO["teams"],
-                                        "creation": parent.get("creation", now),
-                                        "modified": parent.get("modified", now),
+                                        "creation": parent.get("creation") or now,
+                                        "modified": parent.get("modified") or now,
                                     }
                                 )
 
                     macro_batch.append(
                         {
                             "name": name,
-                            "creation": parent.get("creation", now),
-                            "modified": parent.get("modified", now),
+                            "creation": parent.get("creation") or now,
+                            "modified": parent.get("modified") or now,
                             "modified_by": admin,
                             "owner": admin,
                             "docstatus": 0,
@@ -500,8 +483,8 @@ class MacrosMigration(ZendeskMigrationBase):
                         action_batch.append(
                             {
                                 "name": self.deterministic_name("macro-action", name, idx),
-                                "creation": parent.get("creation", now),
-                                "modified": parent.get("modified", now),
+                                "creation": parent.get("creation") or now,
+                                "modified": parent.get("modified") or now,
                                 "modified_by": admin,
                                 "owner": admin,
                                 "docstatus": 0,
@@ -527,4 +510,4 @@ class MacrosMigration(ZendeskMigrationBase):
                 progress.update(task, advance=len(macros))
                 current_start += page_size
 
-        self._logger.info("Migration completed")
+        self._logger.info("Macros migrated.")

@@ -6,15 +6,15 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.utils import guard_destructive
 from .migrate import AutomationMigration
 
 
-@click.group("automation", help="Commands for automation migration.")
+@click.group("automation")
 @init_site_context
 def automation(ctx):
     """Commands for automation migration."""
 
 
 @automation.command("run")
-@click.option("--start", default=0, type=int, help="Number of documents to skip")
-@click.option("--limit", default=1000, type=int, help="Maximum number of documents to migrate")
+@click.option("--start", default=0, type=int, help="Source rows to skip")
+@click.option("--limit", default=1000, type=int, help="Page size: source rows read per query")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option("--collection-name", default="zendesk_automations", help="Source table name for automations")
 @click.option("--group-collection-name", default="zendesk_groups", help="Source table name for groups")
@@ -43,7 +43,7 @@ def run(
     with_intent: bool,
     keep_active: bool,
 ):
-    """Migrates Zendesk automations (with helpdesk_extended)."""
+    """Migrate Zendesk automations (needs Helpdesk Extended)."""
 
     migration = AutomationMigration(
         start=start,
@@ -71,10 +71,10 @@ def activate(ctx):
     click.echo(f"Turned on {len(names)} automation(s): {', '.join(names)}")
 
 
-@automation.command("clean", help="Clean up automation-related data.")
+@automation.command("clean", help="Delete every automation and its actions.")
 @click.confirmation_option(
     prompt="Are you sure you want to delete?",
-    help="Confirm before removing automation's data",
+    help="Delete without asking",
 )
 @init_site_context
 def clean(ctx):

@@ -24,9 +24,7 @@ from .views import views
 )
 @init_site_context
 def migrate_zendesk(context, profile_ref):
-    """Base group command for Zendesk to Frappe migration."""
-    frappe.init(site=context.sites[0])
-    frappe.connect()
+    """Migrate a Zendesk export or account into Frappe Helpdesk."""
     try:
         profile = use_profile(profile_ref)
     except ProfileError as e:
@@ -92,7 +90,7 @@ def init_command(ctx, name, output, inventory_path, answers_path, non_interactiv
             if reply.strip():
                 answers[question.key] = yaml.safe_load(reply)
     path = output or frappe.get_site_path(f"{name}.yaml")
-    open_questions = write_profile(suggestions, answers, None, path)
+    open_questions = write_profile(suggestions, answers, path)
     click.echo(f"Profile written to {path}; {len(open_questions)} open question(s).")
     for question in open_questions:
         click.echo(f"  {question.key}: {question.ask}")

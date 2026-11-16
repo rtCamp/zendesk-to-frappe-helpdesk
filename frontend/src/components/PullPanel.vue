@@ -31,6 +31,9 @@
         <span v-if="pull.staging_file && !pull.file_deleted_on" class="text-p-sm text-ink-gray-5">
           {{ pull.staging_file }} · {{ size(pull.file_size) }}
         </span>
+        <span v-else-if="pull.file_deleted_on" class="text-p-sm text-ink-amber-9">
+          Its file was deleted {{ when(pull.file_deleted_on) }}: pull again to continue.
+        </span>
         <span class="ms-auto tabular-nums text-ink-gray-5">{{ pct }}%</span>
       </div>
       <Progress :value="pct" size="sm" />

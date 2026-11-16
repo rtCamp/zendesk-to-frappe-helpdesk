@@ -32,6 +32,8 @@ class AttachmentMigration(ZendeskMigrationBase):
         # Each attachment gets one File on its comment. True also adds a copy on the ticket, for Desk's sidebar.
         kwargs.setdefault("ticket_file_copies", False)
         kwargs.setdefault("workers", WORKERS)
+        # Called after each committed page: a pull and migrate run beats its heartbeat and pulls meanwhile.
+        kwargs.setdefault("on_page", None)
         super().__init__("File", **kwargs)
         self.profile = active_profile()
 
@@ -55,6 +57,8 @@ class AttachmentMigration(ZendeskMigrationBase):
                         elif not self.dry_run:
                             copied += self.save(item, result)
                 frappe.db.commit()
+                if self.on_page:
+                    self.on_page()
         self._logger.info("Attachments: %s copied into the site's storage, %s failed.", copied, failed)
 
     def page(self, after) -> list[tuple]:

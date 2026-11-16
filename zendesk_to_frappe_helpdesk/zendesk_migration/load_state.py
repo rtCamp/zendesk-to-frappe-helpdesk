@@ -1,6 +1,6 @@
 """State the ticket load keeps in the site database: per-batch checkpoints and dropped indexes.
 
-The rows live in one small table, `__zendesk_helpdesk_migrator_state`, keyed by a job name. A checkpoint
+The rows live in one small table, `__zendesk_migration_state`, keyed by a job name. A checkpoint
 is written in the same transaction as the batch it describes. After a crash it therefore never claims a
 batch that was not committed, and a resumed run repeats at most the batch that was in flight.
 """
@@ -9,7 +9,7 @@ import json
 
 import frappe
 
-TABLE = "__zendesk_helpdesk_migrator_state"
+TABLE = "__zendesk_migration_state"
 
 
 def ensure_table():

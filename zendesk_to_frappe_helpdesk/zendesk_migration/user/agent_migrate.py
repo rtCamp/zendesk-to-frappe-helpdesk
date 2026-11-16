@@ -5,11 +5,11 @@ from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 from rich.progress import Progress
 
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import name_parts, team_names, valid_email
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, name_parts, team_names, valid_email
 
 from ..base import ZendeskMigrationBase
 from ..profile import active_profile
-from .constant import AGENT_KINDS, AGENT_ROLES, DIRECT_FIELD_MAP
+from .constant import AGENT_KINDS, AGENT_ROLES
 from .customer_migrate import unmapped_roles
 
 
@@ -31,14 +31,13 @@ class AgentMigration(ZendeskMigrationBase):
         kwargs.setdefault("zendesk_user_email_map", {})
 
         super().__init__("User", **kwargs)
-        self._hash_pool_size = 50000
 
     def get_data(self, start: int | None = None, limit: int | None = None):
         yield from self._get_data_postgres(
             self.start if start is None else start, self.limit if limit is None else limit
         )
 
-    def _get_data_postgres(self, start: int = 0, limit: int | None = 2000):
+    def _get_data_postgres(self, start: int, limit: int | None):
         # Read the latest row per user id, because Airbyte append syncs can hold older versions of a user.
         # A user is an agent when the role of their latest row is mapped to one.
         select = sql.SQL(
@@ -50,7 +49,7 @@ class AgentMigration(ZendeskMigrationBase):
         for user in rows:
             if not valid_email(user.get("email")):
                 reason = f"invalid email {user['email']!r}" if user.get("email") else "missing email"
-                self._logger.warning(f"Skipping user with ID {user.get('id')} due to {reason}")
+                self._logger.warning("Skipping user with ID %s due to %s", user.get("id"), reason)
                 continue
             yield user
 
@@ -86,13 +85,10 @@ class AgentMigration(ZendeskMigrationBase):
                 notification_settings_batch: list[dict] = []
                 agent_batch: list[dict] = []
                 for doc in self.get_data(start=current_start, limit=page_size):
-                    name = (doc.get("name") or "")[0:140]
+                    name = (doc.get("name") or "")[:NAME_LENGTH]
                     active = agent_active(doc)
                     frappe_doc = {
-                        **{
-                            frappe_field: doc.get(zendesk_field)
-                            for zendesk_field, frappe_field in DIRECT_FIELD_MAP.items()
-                        },
+                        "email": doc.get("email"),
                         "enabled": active,
                         "send_welcome_email": 0,
                         "user_type": "System User",
@@ -159,10 +155,10 @@ class AgentMigration(ZendeskMigrationBase):
                     self.bulk_insert(agent_batch, doctype="HD Agent")
                     db.commit()  # nosemgrep
 
+                progress.update(task, advance=len(user_batch))
                 if self._page_rows < page_size:
                     break
                 current_start += page_size
-                progress.update(task, advance=len(user_batch))
 
         self.migrate_user_roles()
         self.migrate_group_membership()
@@ -180,7 +176,7 @@ class AgentMigration(ZendeskMigrationBase):
         for group in groups:
             group_name = teams[str(group.get("id"))]
             if db.exists(doctype, group_name):
-                self._logger.info(f"Group '{group_name}' already exists. Skipping.")
+                self._logger.info("Group '%s' already exists. Skipping.", group_name)
                 self.zendesk_group_map[group.get("id")] = group_name  # an existing team still maps its group
                 continue
             doc = {
@@ -223,7 +219,9 @@ class AgentMigration(ZendeskMigrationBase):
                 # The agent's own User is named by the email. Without one, use the site's user with that email.
                 frappe_user = email if db.exists("User", email) else db.get_value("User", {"email": email}, "name")
                 if frappe_user == "Guest":  # an agent with the Guest user's email is never a team member
-                    self._logger.warning(f"Skipping the team memberships of user {user_id}: {email} is Guest's email")
+                    self._logger.warning(
+                        "Skipping the team memberships of user %s: %s is Guest's email", user_id, email
+                    )
                     continue
                 for membership in memberships:
                     group_id = membership.get("group_id")
@@ -289,7 +287,7 @@ class AgentMigration(ZendeskMigrationBase):
         for email, roles in self.zendesk_users_role_map.items():
             name = users.get(email.lower())
             if not name:
-                self._logger.warning(f"Skipping the roles of agent {email}: no User is named by the email")
+                self._logger.warning("Skipping the roles of agent %s: no User is named by the email", email)
                 continue
             for role in roles:
                 if (name.lower(), role) in present:

@@ -5,20 +5,20 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.utils import guard_destructive
 from .migrate import TagMigration
 
 
-@click.group("tag", help="Commands for tag migration.")
+@click.group("tag")
 @init_site_context
 def tag(ctx):
     """Commands for tag migration."""
 
 
 @tag.command("run")
-@click.option("--start", default=0, type=int, help="Number of documents to skip")
-@click.option("--limit", default=1000, type=int, help="Maximum number of documents to migrate")
+@click.option("--start", default=0, type=int, help="Source rows to skip")
+@click.option("--limit", default=1000, type=int, help="Page size: source rows read per query")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option("--collection-name", default="zendesk_tags", help="Source table name for tags")
 @init_site_context
 def run(ctx, start: int, limit: int, dry_run: bool, collection_name: str):
-    """Migrates Zendesk tags to Frappe Tag doctype."""
+    """Migrate Zendesk tags to Frappe Tag doctype."""
 
     migration = TagMigration(
         start=start,
@@ -29,10 +29,10 @@ def run(ctx, start: int, limit: int, dry_run: bool, collection_name: str):
     migration.run()
 
 
-@tag.command("clean", help="Clean up tag-related data.")
+@tag.command("clean", help="Delete every Tag.")
 @click.confirmation_option(
     prompt="Are you sure you want to delete?",
-    help="Confirm before removing tag's data",
+    help="Delete without asking",
 )
 @init_site_context
 def clean(ctx):

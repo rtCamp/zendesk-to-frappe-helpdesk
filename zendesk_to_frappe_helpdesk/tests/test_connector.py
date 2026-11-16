@@ -211,7 +211,10 @@ class TestConnector(StepTestCase):
         self.assertEqual(profile.contact_fields, {"amember_link": "zendesk_amember_link"})
         created = {field["fieldname"]: field for field in profile.get("create_fields")}
         self.assertEqual(created["zendesk_payout_subcategory"]["fieldtype"], "Select")
-        self.assertIn("Payout Delay", created["zendesk_payout_subcategory"]["options"].split("\n"))
+        options = created["zendesk_payout_subcategory"]["options"].split("\n")
+        self.assertIn("Payout Delay", options)
+        # Blank first, so a ticket raised in Helpdesk starts with no value instead of the first label.
+        self.assertEqual(options[0], "")
         self.assertEqual(created["zendesk_amember_link"]["doctype"], "Contact")
 
     def test_4_a_changed_row_is_the_users_and_unresolved_rows_block_the_lock(self):
@@ -268,7 +271,7 @@ class TestConnector(StepTestCase):
                 run_inline(method, **job_kwargs)
         if baseline:
             actual = fingerprint(self.src, baseline["volatile"])
-            self.assertEqual(differences(baseline["doctypes"], actual, baseline["unordered"]), {})
+            self.assertEqual(differences(baseline["doctypes"], actual), {})
         done = runs.view(frappe.get_doc(runs.RUN, run["name"]))
         self.assertEqual(done["status"], "Succeeded", done.get("error"))
         self.assertTrue(done["reconciliation"]["ok"])
@@ -321,7 +324,8 @@ class TestConnector(StepTestCase):
             reset.start(frappe.local.site)
         done = runs.view(runs.latest("Reset"))
         self.assertEqual(done["status"], "Succeeded", done.get("error"))
-        self.assertEqual(done["error"], f"Kept: {manager}")
+        self.assertFalse(done.get("error"))  # A reset that succeeded has no error; who was kept is in its timeline.
+        self.assertIn(f"Kept: {manager}.", [entry["content"] for entry in done["timeline"]])
         self.assertTrue(frappe.db.exists("User", manager))
         self.assertTrue(any(step["target"] == "HD Ticket" and step["ok"] for step in done["steps"]))
 
@@ -401,7 +405,7 @@ class TestPermissions(UnitTestCase):
             if callable(method) and getattr(method, "__module__", None) == api.__name__ and method in frappe.whitelisted
         }
         self.assertGreater(len(methods), 20)
-        refused = []
+        refused, reached = [], []
         # The connector's modules are replaced, so a method without the guard reaches a mock rather than the site.
         with (
             patch.object(api, "conf"),
@@ -424,10 +428,11 @@ class TestPermissions(UnitTestCase):
                         method(**arguments)
                     except frappe.PermissionError:
                         refused.append(name)
-                    except Exception:  # Got past the guard. The assertion below names the method.
-                        continue
+                    except Exception:  # Got past the guard, then failed on the made-up arguments.
+                        reached.append(name)
             finally:
                 frappe.set_user("Administrator")
+        self.assertEqual(reached, [])  # Every method refuses before it does anything.
         self.assertEqual(sorted(refused), sorted(methods))
 
     def test_the_app_is_listed_only_for_system_managers(self):

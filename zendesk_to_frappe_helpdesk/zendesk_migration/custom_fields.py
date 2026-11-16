@@ -66,6 +66,21 @@ def definitions(cursor, table: str = "zendesk_ticket_fields") -> dict[str, dict]
     }
 
 
+def rule_fields(cursor, table: str = "zendesk_ticket_fields") -> dict[str, dict]:
+    """Ticket field id -> what translating a rule needs of the field: its key, title, type and drop-down options.
+
+    A drop-down condition compares the option's label, which is what a ticket's field holds, so the type and
+    options are needed to turn the Zendesk value into it.
+    """
+    columns = ("id", "key", "title", "type", "custom_field_options")
+    cursor.execute(
+        sql.SQL("SELECT {} FROM {}").format(
+            sql.SQL(", ").join(sql.Identifier(column) for column in columns), sql.Identifier(table)
+        )
+    )
+    return {str(row[0]): dict(zip(columns, row, strict=True)) for row in cursor.fetchall()}
+
+
 def ticket_value(field: dict | None, value):
     """A ticket field value as its Helpdesk field holds it, or None for no value.
 

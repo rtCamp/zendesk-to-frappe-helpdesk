@@ -55,10 +55,6 @@ class TicketFrappeStyleMigration(TicketMigration):
         self._id_map_path = os.path.join(get_site_path(), self.id_map_filename)
         self._zendesk_to_frappe: dict[str, str] = {}
 
-    # ------------------------------------------------------------------
-    # ID map helpers
-    # ------------------------------------------------------------------
-
     def _load_existing_id_map(self) -> dict[str, str]:
         """Load the Zendesk to Frappe id mappings logged by earlier runs, so the run can resume."""
         return load_id_map(self._id_map_path)
@@ -89,10 +85,6 @@ class TicketFrappeStyleMigration(TicketMigration):
         with open(self._id_map_path, "a") as id_map_file:  # nosemgrep
             id_map_file.write(json.dumps(entry) + "\n")
         self._zendesk_to_frappe[zendesk_id] = frappe_name
-
-    # ------------------------------------------------------------------
-    # Ticket insertion
-    # ------------------------------------------------------------------
 
     def _insert_ticket_frappe_style(self, frappe_doc: dict) -> tuple[str, str]:
         """Insert one ticket with frappe.get_doc().insert() and return (zendesk_id, new_frappe_name).
@@ -136,10 +128,6 @@ class TicketFrappeStyleMigration(TicketMigration):
 
         return zendesk_id, new_name
 
-    # ------------------------------------------------------------------
-    # Source comment
-    # ------------------------------------------------------------------
-
     def _add_source_comment(self, ticket_name: str, zendesk_id: str) -> None:
         """Add an internal comment on the ticket that records the source Zendesk ticket id."""
         comment = {
@@ -156,24 +144,18 @@ class TicketFrappeStyleMigration(TicketMigration):
         }
         self.bulk_insert([comment], doctype="HD Ticket Comment")
 
-    # ------------------------------------------------------------------
-    # Per-ticket document builder
-    # ------------------------------------------------------------------
-
     def _build_single_ticket_docs(
         self,
         doc: dict,
         rating_map: dict,
         matrix_map: dict,
         comments: list[dict] | None = None,
-    ) -> tuple[dict, str, str | None]:
+    ) -> dict:
         """Build the HD Ticket document for one ticket, without writing to the database.
 
         frappe_doc carries the Zendesk id as 'name', which _insert_ticket_frappe_style removes so that
         Frappe assigns the id. With helpdesk_extended it carries the ticket's AI triage fields and its
         extended timestamps, as `ticket run` writes them.
-
-        Returns (frappe_doc, zendesk_id, requester).
         """
         zendesk_id = str(doc["name"])
         ticket_rating = rating_map.get(zendesk_id)
@@ -230,19 +212,11 @@ class TicketFrappeStyleMigration(TicketMigration):
                 frappe_doc, matrix_map.get(zendesk_id, []), zendesk_status, satisfaction, ticket_rating
             )
 
-        return frappe_doc, zendesk_id, requester
-
-    # ------------------------------------------------------------------
-    # Total count helper
-    # ------------------------------------------------------------------
+        return frappe_doc
 
     def _count_tickets(self) -> int:
         total = self._count_source_tickets(*self._status_and_date_filters())
         return max(0, total - self.start)
-
-    # ------------------------------------------------------------------
-    # Tags and followers: translate Zendesk ids to Frappe names
-    # ------------------------------------------------------------------
 
     def _apply_tags_page(self, ticket_tag_map: dict[str, list[str]], ticket_title_map: dict[str, str]):
         """Tag the migrated tickets by their Frappe names. Tickets missing from the id map are skipped: on a
@@ -259,10 +233,6 @@ class TicketFrappeStyleMigration(TicketMigration):
     def _follower_ticket_name(self, ticket_id) -> str | None:
         """The Frappe name of a migrated Zendesk ticket. Tickets missing from the id map are skipped."""
         return self._zendesk_to_frappe.get(str(ticket_id))
-
-    # ------------------------------------------------------------------
-    # Main migration loop
-    # ------------------------------------------------------------------
 
     def migrate(self):
         self.migrate_status()
@@ -285,7 +255,7 @@ class TicketFrappeStyleMigration(TicketMigration):
         total = self._count_tickets()
 
         if self.dry_run:
-            self._logger.info("Dry run — no DB changes will be made.")
+            self._logger.info("Dry run: nothing is written.")
 
         self._logger.info("Migrating %d tickets with Frappe-assigned IDs.", total)
         self._logger.info("ID map: %s", self._id_map_path)
@@ -316,7 +286,7 @@ class TicketFrappeStyleMigration(TicketMigration):
                         progress.update(task, advance=1)
                         continue
 
-                    frappe_doc, zendesk_id, requester = self._build_single_ticket_docs(
+                    frappe_doc = self._build_single_ticket_docs(
                         doc, rating_map, matrix_map, comment_map.get(zendesk_id, [])
                     )
                     self.ensure_intents({frappe_doc.get(targets.TRIAGE_FIELDS["intent"])} - {None})
@@ -325,18 +295,14 @@ class TicketFrappeStyleMigration(TicketMigration):
                     try:
                         self._logger.info("Inserting Zendesk ticket #%s ...", zendesk_id)
                         zendesk_id, new_name = self._insert_ticket_frappe_style(frappe_doc)
-                        self._logger.info("  → Frappe ticket #%s created (Zendesk #%s)", new_name, zendesk_id)
+                        self._logger.debug("Ticket %s created for Zendesk ticket %s", new_name, zendesk_id)
 
                         self._add_source_comment(new_name, zendesk_id)
 
                         comments = comment_map.get(zendesk_id, [])
-                        self._logger.info("  → Adding %d communication(s) for Frappe #%s", len(comments), new_name)
+                        self._logger.debug("Adding %d communications to ticket %s", len(comments), new_name)
                         rows, url_attachments = self.build_communications(
-                            comments,
-                            new_name,
-                            frappe_doc.get("subject", ""),
-                            requester,
-                            notification_map.get(zendesk_id, []),
+                            comments, new_name, frappe_doc.get("subject", ""), notification_map.get(zendesk_id, [])
                         )
                         self.insert_communications(rows)
 
@@ -344,7 +310,7 @@ class TicketFrappeStyleMigration(TicketMigration):
                         # as migrated, so a failure rolls the whole ticket back and a later run retries it.
                         db.commit()  # nosemgrep
                         self._log_id_mapping(zendesk_id, new_name)
-                        self._logger.info("  ✓ Committed Zendesk #%s → Frappe #%s", zendesk_id, new_name)
+                        self._logger.debug("Committed Zendesk ticket %s as ticket %s", zendesk_id, new_name)
                         self.save_url_attachments(url_attachments)
 
                     except Exception as error:
@@ -358,8 +324,8 @@ class TicketFrappeStyleMigration(TicketMigration):
 
                 current_start += page_size
 
-        self.add_tags(apply_filters=True)
-        self.add_follower(apply_filters=True)
+        self.add_tags()
+        self.add_follower()
 
         self._logger.info("Migration complete.")
-        self._logger.info("Zendesk→Frappe ID map saved to: %s", self._id_map_path)
+        self._logger.info("Zendesk to Helpdesk ticket ID map saved to %s", self._id_map_path)

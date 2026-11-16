@@ -41,8 +41,9 @@ def bare(cls, **attrs):
     migration = object.__new__(cls)
     migration._logger = get_logger()
     migration.dry_run = False
-    migration.config = {"env": {"db_type": "postgres"}}
+    migration.config = {}
     migration._keyset_after = {}
+    migration._hash_pool = []
     for key, value in attrs.items():
         setattr(migration, key, value)
     return migration
@@ -274,7 +275,7 @@ class TestCommunications(UnitTestCase):
             self.comment(303, True, 1, utc(2026, 1, 1, 11)),
         ]
         rows, _ = ticket_migration().build_communications(
-            comments, 7, "Subject", CUSTOMER, [{"comment_id": 303, "message_id": "<m303@example.test>"}]
+            comments, 7, "Subject", [{"comment_id": 303, "message_id": "<m303@example.test>"}]
         )
         communications = {communication["name"]: communication for communication in rows["Communication"]}
         self.assertEqual(set(communications), {"301", "303"})
@@ -294,7 +295,7 @@ class TestCommunications(UnitTestCase):
 
     def test_author_without_email_gets_a_placeholder_sender(self):
         rows, _ = ticket_migration().build_communications(
-            [self.comment(401, True, 3, utc(2026, 1, 1, 9))], 7, "Subject", None, []
+            [self.comment(401, True, 3, utc(2026, 1, 1, 9))], 7, "Subject", []
         )
         communication = rows["Communication"][0]
         self.assertEqual(communication["sender"], "zendesk-user-3@invalid")
@@ -550,6 +551,15 @@ class TestCustomerNames(UnitTestCase):
         )
         self.assertEqual(
             CustomerMigration.customer_name("JANE DOE", "j2@example.test", duplicates), "JANE DOE (j2@example.test)"
+        )
+
+    def test_names_carry_no_markup(self):
+        self.assertEqual(
+            CustomerMigration.customer_name("<script>Acme</script>", "a@example.test", set()), "scriptAcme/script"
+        )
+        self.assertEqual(
+            CustomerMigration.customer_name("<b>Jane</b>", "j@example.test", {"<b>Jane</b>"}),
+            "bJane/b (j@example.test)",
         )
 
     def test_names_stay_within_140_characters(self):
@@ -902,6 +912,28 @@ class TestInsertIgnore(UnitTestCase):
         self.assertEqual(len(self.statements(rows, INSERT_MAX_BYTES=130)), 5)
         self.assertEqual(self.statements([]), [])
 
+    def test_text_is_made_safe_as_a_save_would(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.base import safe_values
+
+        script = '<b>Hi</b><script>alert(1)</script><img src=x onerror="alert(2)">'
+        fields = ["name", "subject", "customer", "raised_by", "description"]
+        ((name, subject, customer, raised_by, description),) = safe_values(
+            "HD Ticket", fields, [["<x>1", script, f"Acme {script}", "a<b@example.test", script]]
+        )
+        for text in (subject, description):
+            self.assertNotIn("<script", text)
+            self.assertNotIn("onerror", text)
+            self.assertIn("<b>Hi</b>", text)  # Harmless markup stays, as Frappe keeps it.
+        # A name and a link to one lose their angle brackets, the same way every step names the document.
+        self.assertEqual(name, "x1")
+        self.assertNotIn("<", customer)
+        self.assertEqual(raised_by, "a<b@example.test")  # Frappe leaves emails as typed.
+        # Plain text and the comment HTML the step sanitised already are left alone.
+        rows = [["1", "Price < 100", "Acme", "a@example.test", "plain"]]
+        self.assertEqual(safe_values("HD Ticket", fields, rows), rows)
+        html = [[script]]
+        self.assertEqual(safe_values("Communication", ["content"], html), html)
+
 
 class TestAutoTriage(UnitTestCase):
     """helpdesk_extended would send every migrated ticket to its AI provider and overwrite its triage."""
@@ -1039,7 +1071,6 @@ class TestCustomerStepWrites(UnitTestCase):
             collection_name="zendesk_incremental_users",
             start=0,
             limit=1000,
-            migrate_unsubscribe=False,
             dry_run=dry_run,
         )
         migration.postgres_conn = MagicMock()
@@ -1235,6 +1266,7 @@ class TestBulkInsertFallback(UnitTestCase):
         from zendesk_to_frappe_helpdesk.zendesk_migration import base
 
         sent = []
+        frappe.get_meta("Tag")  # The insert reads the doctype's fields; read them before the database is stubbed.
         with (
             patch.object(frappe.db, "sql", side_effect=lambda query, *args, **kwargs: sent.append(query)),
             patch.object(base, "INSERT_MAX_BYTES", 200),
@@ -1392,7 +1424,7 @@ class TestRunMissingTickets(UnitTestCase):
         }
         comments = [{"id": 1, "public": True, "author_id": 2, "created_at": utc(2026, 1, 1, 9)}]
         with patch.object(targets, "extended", return_value=True):
-            frappe_doc, _zendesk_id, _requester = self.frappe_style()._build_single_ticket_docs(doc, {}, {}, comments)
+            frappe_doc = self.frappe_style()._build_single_ticket_docs(doc, {}, {}, comments)
         self.assertEqual(frappe_doc["last_customer_response"], local(utc(2026, 1, 1, 9)))
         self.assertEqual(frappe_doc[targets.DIRECT_CLOSED_ON], modified)
         self.assertEqual(frappe_doc[targets.SATISFACTION_OFFERED], 1)
@@ -1435,7 +1467,7 @@ class TestCommentEdgeCases(UnitTestCase):
             return {"id": comment_id, "public": True, "author_id": 2, "created_at": created_at, "html_body": "x"}
 
         rows, _ = ticket_migration().build_communications(
-            [comment(301, utc(2026, 1, 1, 9)), comment(302, None)], 7, "Subject", CUSTOMER, []
+            [comment(301, utc(2026, 1, 1, 9)), comment(302, None)], 7, "Subject", []
         )
         self.assertEqual([row["name"] for row in rows["Communication"]], ["302", "301"])
 
@@ -1511,8 +1543,8 @@ class TestRunSelection(UnitTestCase):
             patch.object(TicketMigration, "log_unknown_users"),
         ):
             migration.migrate()
-        add_tags.assert_called_once_with(apply_filters=True)
-        add_follower.assert_called_once_with(apply_filters=True)
+        add_tags.assert_called_once_with()
+        add_follower.assert_called_once_with()
 
     def test_a_range_job_gone_from_the_queue_unfinished_is_reported(self):
         from unittest.mock import MagicMock
@@ -1626,5 +1658,26 @@ class TestCommentContent(UnitTestCase):
 
     def test_built_rows_hold_the_sanitised_html(self):
         comment = {"id": 1, "public": True, "html_body": "<p>Hi<script>x()</script></p>", "created_at": None}
-        rows, _ = ticket_migration().build_communications([comment], "5", "Subject", None, [])
+        rows, _ = ticket_migration().build_communications([comment], "5", "Subject", [])
         self.assertNotIn("script", rows["Communication"][0]["content"])
+
+
+class TestTicketTags(UnitTestCase):
+    """Zendesk allows tags longer than a Tag's name; Helpdesk gets each cut to fit, once."""
+
+    def test_long_tags_are_cut_and_repeats_and_blanks_dropped(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate import ticket_tags
+        from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH
+
+        long_tag = "x" * 204
+        tags = ticket_tags(["billing", "", None, "billing", long_tag, long_tag + "y"])
+        self.assertEqual(tags, ["billing", "x" * NAME_LENGTH])
+
+    def test_tags_and_team_names_carry_no_markup(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate import ticket_tags
+        from zendesk_to_frappe_helpdesk.zendesk_migration.utils import team_names
+
+        self.assertEqual(ticket_tags(["<script>x</script>", "<>"]), ["scriptx/script"])
+        self.assertEqual(
+            team_names([(1, "<img src=x onerror=alert(1)>Sales")]), {"1": "img src=x onerror=alert(1)Sales"}
+        )

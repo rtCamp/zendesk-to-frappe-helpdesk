@@ -25,6 +25,8 @@
   "zendesk_token",
   "pull_metric_events",
   "pull_email_notifications",
+  "migration_mode",
+  "batch_size",
   "section_tables_section",
   "tables",
   "section_options",
@@ -153,6 +155,22 @@
    "label": "Pull email notifications"
   },
   {
+   "default": "Pull first, then migrate",
+   "description": "Pull first: the whole account is pulled, then planned and migrated. Together: master data is migrated first, then each ticket as soon as it and its comments are pulled.",
+   "fieldname": "migration_mode",
+   "fieldtype": "Select",
+   "label": "How to move the data",
+   "options": "Pull first, then migrate\nPull and migrate together"
+  },
+  {
+   "default": "1000",
+   "description": "Tickets written in one transaction when pulling and migrating together, at most 2,000.",
+   "fieldname": "batch_size",
+   "fieldtype": "Int",
+   "label": "Tickets per batch",
+   "non_negative": 1
+  },
+  {
    "fieldname": "section_tables_section",
    "fieldtype": "Section Break",
    "label": "Tables"
@@ -242,7 +260,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-10-20 12:00:00.000000",
+ "modified": "2026-11-08 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Zendesk to Frappe Helpdesk",
  "name": "Zendesk Migration Settings",

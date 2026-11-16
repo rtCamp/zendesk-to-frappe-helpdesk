@@ -31,7 +31,6 @@ from .utils import DUMMY_PROFILE, StepTestCase
 FILE_URL = "/private/files/zendesk/{id}/{file_name}"
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_DIR = os.path.dirname(APP_DIR)
-CODE_DIR = os.path.join(APP_DIR, "zendesk_migration")
 FIXTURES_DIR = os.path.join(APP_DIR, "tests", "fixtures")
 DUMMY = load_profile(DUMMY_PROFILE)
 
@@ -116,6 +115,9 @@ class TestProfileLoading(UnitTestCase):
             "ai: {intents: intent__one}": "ai.intents: expected array",
             "teams: {assignment_rule: {priority: -1}}": "teams.assignment_rule.priority: -1 is below 0",
             "teams: {assignment_rule: {days: [Funday]}}": "teams.assignment_rule.days[0]: 'Funday' is not one of",
+            "create_fields: [{doctype: HD Ticket, fieldname: zendesk_x, fieldtype: Data}]": (
+                "create_fields[0]: label is required"
+            ),
         }
         for text, expected in cases.items():
             with self.subTest(text):
@@ -248,11 +250,24 @@ class TestTargets(UnitTestCase):
             self.assertEqual(bool(skipped), not extended)
             self.assertTrue(all(item.endswith(targets.SKIP_REASON) for item in skipped))
 
+    def test_each_site_is_checked_on_its_own(self):
+        # One web or worker process serves many sites: the first site's answer must not stand for the next's.
+        site = frappe.local.site
+        try:
+            for name, apps, extended in (("stock.test", ["helpdesk"], False), ("hdx.test", [targets.APP], True)):
+                frappe.local.site = name
+                with patch.object(frappe, "get_installed_apps", return_value=apps):
+                    self.assertEqual(targets.extended(), extended, name)
+            frappe.local.site = "stock.test"
+            self.assertFalse(targets.extended())
+        finally:
+            frappe.local.site = site
+
     def test_the_apps_names_live_only_in_targets(self):
         pattern = re.compile(r'"HDX |\bhdx_')
         found = {}
-        for path in app_files(include_tests=False):
-            if path.endswith(("targets.py", ".md")):
+        for path in app_files():
+            if path.endswith(("targets.py", ".md")) or os.path.abspath(path) == os.path.abspath(__file__):
                 continue
             with open(path) as app_file:
                 hits = pattern.findall(app_file.read())
@@ -317,8 +332,8 @@ class TestTicketStepReadsTheProfile(UnitTestCase):
             "created_at": "2026-01-01T09:00:00Z",
             "attachments": [{"id": 9001, "file_name": "a.pdf", "size": 10}],
         }
-        copied, _ = ticket_migration(profile=load_profile("default")).build_communications([comment], 7, "S", None, [])
-        linked, _ = ticket_migration().build_communications([comment], 7, "S", None, [])
+        copied, _ = ticket_migration(profile=load_profile("default")).build_communications([comment], 7, "S", [])
+        linked, _ = ticket_migration().build_communications([comment], 7, "S", [])
         self.assertEqual((len(copied["File"]), len(linked["File"])), (0, 1))
 
     def test_range_jobs_are_given_the_profile(self):
@@ -399,7 +414,7 @@ class TestDummyProfileBaseline(StepTestCase):
         use_profile(DUMMY_PROFILE)
         errors, actual = migrate_and_fingerprint(self.src, baseline["volatile"])
         self.assertEqual(errors, baseline["errors"])
-        self.assertEqual(differences(baseline["doctypes"], actual, baseline["unordered"]), {})
+        self.assertEqual(differences(baseline["doctypes"], actual), {})
 
 
 class TestProfilePath(UnitTestCase):

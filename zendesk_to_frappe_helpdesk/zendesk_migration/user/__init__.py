@@ -6,36 +6,34 @@ from .agent_migrate import AgentMigration
 from .customer_migrate import CustomerMigration
 
 
-@click.group("user", help="Commands for user migration.")
+@click.group("user")
 @init_site_context
 def user(ctx):
     """Commands for user migration."""
 
 
 @user.command("migrate-customers", help="Migrate customers from Zendesk to Frappe HD.")
-@click.option("--start", default=0, type=int, help="Number of documents to skip")
-@click.option("--limit", default=1000, type=int, help="Maximum number of documents to migrate")
+@click.option("--start", default=0, type=int, help="Source rows to skip")
+@click.option("--limit", default=1000, type=int, help="Page size: source rows read per query")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option("--collection-name", default="zendesk_incremental_users", help="Source table name for users")
-@click.option("--migrate-unsubscribe", is_flag=True, help="Also import Email Unsubscribe records")
 @init_site_context
-def run(ctx, start: int, limit: int, dry_run: bool, collection_name: str, migrate_unsubscribe: bool):
-    """Migrates Zendesk end users to HD Customers, Contacts and website Users."""
+def run(ctx, start: int, limit: int, dry_run: bool, collection_name: str):
+    """Migrate Zendesk end users to HD Customers, Contacts and website Users."""
 
     migration = CustomerMigration(
         start=start,
         limit=limit,
         dry_run=dry_run,
         collection_name=collection_name,
-        migrate_unsubscribe=migrate_unsubscribe,
     )
     migration.run()
 
 
-@user.command("clean-customers", help="Clean up user-related data.")
+@user.command("clean-customers", help="Delete every HD Customer and Contact, and every user who is not a System User.")
 @click.confirmation_option(
     prompt="Are you sure you want to delete?",
-    help="Confirm before removing user's data",
+    help="Delete without asking",
 )
 @init_site_context
 def clean(ctx):
@@ -55,8 +53,8 @@ def clean(ctx):
 
 
 @user.command("migrate-agents", help="Migrate agents from Zendesk to Frappe HD.")
-@click.option("--start", default=0, type=int, help="Number of documents to skip")
-@click.option("--limit", default=1000, type=int, help="Maximum number of documents to migrate")
+@click.option("--start", default=0, type=int, help="Source rows to skip")
+@click.option("--limit", default=1000, type=int, help="Page size: source rows read per query")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option("--collection-name", default="zendesk_incremental_users", help="Source table name for users")
 @click.option("--group-name", default="zendesk_groups", help="Source table name for group names")
@@ -67,7 +65,7 @@ def clean(ctx):
 def migrate_agents(
     ctx, start: int, limit: int, dry_run: bool, collection_name: str, group_name: str, group_membership_name: str
 ):
-    """Migrates Zendesk agents to Frappe HD."""
+    """Migrate Zendesk agents to Frappe HD."""
 
     migration = AgentMigration(
         start=start,
@@ -80,10 +78,13 @@ def migrate_agents(
     migration.run()
 
 
-@user.command("clean-agents", help="Clean up agent-related data.")
+@user.command(
+    "clean-agents",
+    help="Delete every HD Agent, HD Team and team member, and every user except Administrator and Guest.",
+)
 @click.confirmation_option(
     prompt="Are you sure you want to delete?",
-    help="Confirm before removing agent's data",
+    help="Delete without asking",
 )
 @init_site_context
 def clean_agents(ctx):

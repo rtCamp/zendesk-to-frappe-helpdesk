@@ -5,7 +5,7 @@
       <span class="lucide-arrow-right size-4 text-ink-gray-4" />
       <span class="text-base font-medium text-ink-gray-9">{{ section.target }}</span>
       <div class="ms-auto flex flex-wrap gap-1.5">
-        <Badge v-for="[status, count] in counts" :key="status" :theme="THEMES[status]" :label="`${count} ${status.toLowerCase()}`" />
+        <Badge v-for="[status, count] in counts" :key="status" :theme="ROW_THEMES[status]" :label="`${count} ${status.toLowerCase()}`" />
       </div>
     </div>
 
@@ -48,7 +48,7 @@
           <div v-if="columns" class="truncate text-p-sm text-ink-gray-6" :title="samples[row.value]">
             {{ samples[row.value] || "" }}
           </div>
-          <div><Badge :theme="THEMES[row.status]" :label="row.status" /></div>
+          <div><Badge :theme="ROW_THEMES[row.status]" :label="row.status" /></div>
         </div>
         <div v-if="!section.rows.length" class="border-t border-outline-gray-1 px-3.5 py-3 text-p-base text-ink-gray-5">
           Nothing to map.
@@ -63,7 +63,7 @@ import { Badge, Select } from "frappe-ui";
 import { computed } from "vue";
 import { NONE, S, actions, fmt, locked } from "../connector";
 
-const THEMES = { Auto: "blue", Mapped: "green", Unresolved: "orange", Skipped: "gray" };
+const ROW_THEMES = { Auto: "blue", Mapped: "green", Unresolved: "orange", Skipped: "gray" };
 const NOTHING = { Columns: "Not in this export", Fields: "Not migrated", Values: "Choose a value", Placeholders: "Leave as is" };
 
 const section = computed(() => S.section);

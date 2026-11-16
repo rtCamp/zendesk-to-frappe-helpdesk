@@ -34,6 +34,8 @@ EDITABLE = [field for fields in CONFIG.values() for field in fields.values()] + 
     "source",
     "pull_metric_events",
     "pull_email_notifications",
+    "migration_mode",
+    "batch_size",
     "on_collision",
     "unknown_assignee",
     "duplicate_name_suffix",
@@ -62,6 +64,8 @@ LABELS = {
     "notifications": "Email notifications",
 }
 RULE_ENTITIES = ("trigger_categories", "triggers", "automations", "macros")
+# Tickets per batch of a pull and migrate run: the default and the range a person may set.
+DEFAULT_BATCH, MIN_BATCH, MAX_BATCH = 1000, 25, 2000
 
 
 class ConnectorError(frappe.ValidationError):
@@ -90,7 +94,7 @@ def config() -> dict:
     }
     if pulled:
         return {"zendesk": out["zendesk"], "staging": {"file": values.get("staging_file") or ""}}
-    return {**out, "env": {"db_type": "postgres"}}
+    return out
 
 
 def zendesk_account() -> dict:
@@ -117,6 +121,7 @@ def read() -> dict:
     for field in SECRETS:
         out[f"{field}_set"] = bool(out.pop(field))
     out["staging_file"] = doc.staging_file
+    out["batch_limits"] = {"default": DEFAULT_BATCH, "min": MIN_BATCH, "max": MAX_BATCH}
     return out
 
 
@@ -126,6 +131,8 @@ def save(values: dict) -> dict:
     for field in EDITABLE:
         if field in values and not (field in SECRETS and not values[field]):
             doc.set(field, values[field])
+    if doc.batch_size and not MIN_BATCH <= int(doc.batch_size) <= MAX_BATCH:
+        raise ConnectorError(_("Tickets per batch must be between {0} and {1}.").format(MIN_BATCH, MAX_BATCH))
     doc.save()
     return read()
 
@@ -274,7 +281,6 @@ def tables() -> list[dict]:
             "rows": row.row_count,
             "status": row.status,
             "needed": ENTITIES[row.entity].needed,
-            "rules": row.entity in RULE_ENTITIES,
         }
         for row in settings().tables
     ]

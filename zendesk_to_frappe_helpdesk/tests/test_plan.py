@@ -62,7 +62,7 @@ class TestPlanFile(UnitTestCase):
             self.addCleanup(patcher.stop)
 
     def test_an_approved_plan_passes(self):
-        check_applicable(approve(fake_plan(), "reviewer"))
+        self.assertIsNone(check_applicable(approve(fake_plan(), "reviewer")))  # A plan that does not fit raises.
 
     def test_refusals(self):
         approved = approve(fake_plan(), "reviewer")

@@ -6,7 +6,7 @@ token. Tests can make it answer with rate limits or server errors.
 - Lists use cursor pagination with `page[size]`, `links.next` and `meta.has_more`, and take `start_time`
   where Zendesk does.
 - Tickets and users use the cursor-based incremental exports (`after_cursor`, `end_of_stream`).
-- Comments use the time-based ticket events export with `include=comment_events`, one event per comment.
+- Comments use the time-based ticket events export, one event per comment.
   As in Zendesk, a page reaches past `per_page` to keep the records of one second together.
 """
 
@@ -67,7 +67,7 @@ def seconds(value) -> int:
 class FakeZendesk:
     """The dummy export's rows (read once), served on 127.0.0.1 until stop()."""
 
-    def __init__(self, source, port: int = 0, host: str = "127.0.0.1"):
+    def __init__(self, source):
         self.tables = {}
         list_tables = {table for table, *_ in LISTS.values()}
         export_tables = {table for table, _ in CURSOR_EXPORTS.values()}
@@ -105,8 +105,8 @@ class FakeZendesk:
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer((host, port), Handler)
-        self.url = f"http://{host}:{self.server.server_address[1]}"
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def stop(self):

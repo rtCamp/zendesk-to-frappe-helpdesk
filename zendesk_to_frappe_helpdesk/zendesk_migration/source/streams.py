@@ -3,10 +3,10 @@
 Each stream writes the table and columns the source adapter reads (ENTITIES), so a pulled file reads like
 an Airbyte export. Zendesk pages in three ways, and a stream's `paging` names which one it uses.
 
-- "cursor": the cursor-based incremental exports (tickets, users). The saved `after_cursor` continues them,
-  on the next page or on the next pull.
+- "cursor": the cursor-based incremental exports (tickets, users). Zendesk's `after_cursor`, saved as
+  `cursor`, continues them, on the next page or on the next pull.
 - "time": the time-based ticket events export, whose comment events become the comments. The saved
-  `end_time` continues it. Records of the page's last second can come again, and the seal drops repeats.
+  `start_time` continues it. Records of the page's last second can come again, and the seal drops repeats.
 - "links": cursor pagination (`page[size]`, `links.next`). With a `since` field the stream asks only for
   records from the newest one it has (`start_time`). Without one it is read whole on every pull, and its
   table starts again.

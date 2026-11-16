@@ -1,7 +1,7 @@
 // The connector's state and actions. The steps are Connect (with the fields pull for a Zendesk account), Tables,
 // Mapping, Pull (a Zendesk account's data, once the mapping is locked), Review and Run, plus a reset. All state
-// lives in the site's doctypes, and each action is one call to zendesk_to_frappe_helpdesk.api. Runs work in
-// the background, and the page only starts, pauses and reads them.
+// lives in the site's doctypes, and the actions call zendesk_to_frappe_helpdesk.api. Runs work in the
+// background, and the page only starts, pauses, resumes and reads them.
 import { frappeRequest, toast } from "frappe-ui";
 import { computed, reactive } from "vue";
 
@@ -30,7 +30,6 @@ export const THEMES = {
   Succeeded: "green",
   Partial: "orange",
   Failed: "red",
-  Skipped: "gray",
   Stopped: "red",
 };
 // A Select option cannot have an empty value, so this one stands for "nothing" and is sent as "".
@@ -49,6 +48,8 @@ export const S = reactive({
   resetConfirm: "",
   storage: null,
   storageAgreed: false,
+  liveOpen: false,
+  liveCheck: null,
   now: Date.now(),
 });
 
@@ -97,19 +98,28 @@ export const isLive = (doc) => !!doc && LIVE.includes(doc.status) && !doc.stoppe
 export const run = computed(() => S.server?.run);
 export const resetRun = computed(() => S.server?.reset);
 export const pullRun = computed(() => S.server?.pull);
+// The latest run that pulls and migrates together.
+export const liveRun = computed(() => S.server?.live);
 export const runLive = computed(() => isLive(run.value));
 export const resetLive = computed(() => isLive(resetRun.value));
 export const pullLive = computed(() => isLive(pullRun.value));
+export const liveLive = computed(() => isLive(liveRun.value));
 // Whether the saved source is a Zendesk account, which the page reads through its pulled file.
 export const fromZendesk = computed(() => S.server?.settings.source === ZENDESK);
+// Whether a Zendesk account is migrated while it is pulled, with no plan to review and no separate run.
+export const together = computed(
+  () => fromZendesk.value && S.server?.settings.migration_mode === "Pull and migrate together"
+);
 export const pulled = computed(() => !!S.server?.settings.staging_file);
 // Whether the pulled file holds the account's data, not only its fields.
 export const dataPulled = computed(() => !!S.server?.data_pulled);
 // A data pull reads the tickets. A fields pull reads only the account's fields, settings and rules.
 export const isDataPull = (doc) => !!doc?.steps?.some((step) => step.step === "tickets");
-// The steps this source has, in order.
-export const shownSteps = computed(() => STEPS.map((_, i) => i).filter((i) => i !== PULL || fromZendesk.value));
-export const anyLive = computed(() => runLive.value || resetLive.value || pullLive.value);
+// The steps this source has, in order. Migrating while pulling has no plan to review and no separate run.
+export const shownSteps = computed(() =>
+  STEPS.map((_, i) => i).filter((i) => (i !== PULL || fromZendesk.value) && !(together.value && i > PULL))
+);
+export const anyLive = computed(() => runLive.value || resetLive.value || pullLive.value || liveLive.value);
 
 // A run's status as the page shows it. A run that nothing will restart shows as Stopped.
 export const statusLabel = (doc) => (doc.stopped ? "Stopped" : doc.status);
@@ -132,20 +142,24 @@ export async function boot() {
     S.step = firstStep();
     if (S.step === 1) await loadSourceTables();
     if (S.step === 2) await openSection(S.server.sections[0]?.section);
+    // The disk figures are a hint: without them the Pull step still works, and Check the disk loads them again.
     if (S.step === PULL) await loadStorage().catch(() => {});
   } catch (e) {
     S.loadError = e.message;
   }
 }
 
-// The step to open on load, where the work is. That is a live run, else the next step of an unlocked mapping,
-// else the plan or the run made under the current lock. A run from before the lock belongs to an earlier mapping.
+// The step to open on load, where the work is. That is a live run or pull, else Connect until a Zendesk account's
+// fields are pulled, else the next step of an unlocked mapping, else Pull while a Zendesk account's data is not
+// pulled (or it migrates with the pull), else the plan or the run made under the current lock. A run from before
+// the lock belongs to an earlier mapping.
 function firstStep() {
   if (runLive.value) return 5;
+  if (liveLive.value) return PULL;
   if (pullLive.value) return isDataPull(pullRun.value) ? PULL : 0;
   if (fromZendesk.value && !pulled.value) return 0;
   if (!locked.value) return suggested.value ? 2 : S.server.tables.length ? 1 : 0;
-  if (fromZendesk.value && !dataPulled.value) return PULL;
+  if (fromZendesk.value && (together.value || !dataPulled.value)) return PULL;
   return started.value && run.value.started_on > S.server.lock.on ? 5 : 4;
 }
 
@@ -154,6 +168,7 @@ function firstStep() {
 export const connected = () => (fromZendesk.value ? pulled.value : !!S.test?.ok || S.server.tables.length > 0);
 
 export function reachable(i) {
+  if (together.value && i > PULL) return false;
   const tabled = S.server.tables.length > 0;
   const planned = locked.value && (!fromZendesk.value || dataPulled.value);
   return [true, connected(), tabled && !missingTables.value.length, locked.value && fromZendesk.value, planned, !!run.value][i];
@@ -165,7 +180,7 @@ export function done(i) {
     connected(),
     tabled && !missingTables.value.length,
     locked.value,
-    dataPulled.value,
+    dataPulled.value || ["Succeeded", "Partial"].includes(liveRun.value?.status),
     started.value,
     run.value?.status === "Succeeded",
   ][i];
@@ -188,7 +203,7 @@ export async function go(step) {
 // they stand when it opens again.
 // ---------------------------------------------------------------------------
 
-const KINDS = ["run", "reset", "pull"];
+const KINDS = ["run", "reset", "pull", "live"];
 let timer = null;
 
 export function syncPolling() {
@@ -200,11 +215,15 @@ export function syncPolling() {
   }
 }
 
+// The records a reset deleted, counted over its steps.
+export const removedBy = (reset) => (reset?.steps || []).reduce((total, step) => total + (step.ok || 0), 0);
+
 async function poll() {
   S.now = Date.now();
   try {
     for (const kind of KINDS.filter((key) => isLive(S.server[key]))) {
       S.server[kind] = await api("get_run", { name: S.server[kind].name }, true);
+      if (kind === "reset" && !isLive(S.server.reset)) announceReset(S.server.reset);
     }
     if (!anyLive.value) await refresh();
   } catch {
@@ -213,12 +232,22 @@ async function poll() {
   syncPolling();
 }
 
+// A reset runs in the background, so the page says when it ends: the migrated records it deleted, or why it stopped.
+function announceReset(reset) {
+  if (reset.status === "Succeeded") toast.success(`Site reset: ${fmt(removedBy(reset))} records deleted.`);
+  else toast.error(`The reset ${reset.status === "Failed" ? "failed" : "stopped"}: ${reset.error || "see All runs"}`);
+}
+
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
 
 async function loadStorage() {
   S.storage = await api("get_storage", null, true);
+}
+
+async function loadLiveCheck() {
+  S.liveCheck = await api("get_live_preflight", null, true);
 }
 
 async function loadSourceTables() {
@@ -314,6 +343,27 @@ export const actions = {
       syncPolling();
     }),
   checkStorage: () => act("Checking the disk", loadStorage),
+  setMode: (mode, batchSize = S.settings.batch_size) =>
+    act("Saving", async () => {
+      S.settings = await api("save_settings", { values: { migration_mode: mode, batch_size: batchSize } });
+      S.server.settings = { ...S.settings };
+    }),
+  liveCheck: () => act("Checking before the start", loadLiveCheck),
+  deleteLiveSample: () =>
+    act("Deleting the sample ticket", async () => {
+      S.liveCheck = await api("delete_live_sample_tickets");
+    }),
+  startLive: () =>
+    act("Starting the pull and migration", async () => {
+      S.server.live = await api("start_live");
+      S.liveOpen = false;
+      syncPolling();
+    }),
+  retryFailed: () =>
+    act("Retrying the failed tickets", async () => {
+      S.server.live = await api("retry_failed", { name: liveRun.value.name });
+      syncPolling();
+    }),
   pause: (kind) =>
     act("Pausing", async () => {
       S.server[kind] = await api("pause_run", { name: S.server[kind].name });

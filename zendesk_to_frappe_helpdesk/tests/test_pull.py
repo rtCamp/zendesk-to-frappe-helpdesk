@@ -146,7 +146,7 @@ class TestPull(PullTestCase):
         pull.start()
         use_profile(DUMMY_PROFILE)
         errors, actual = migrate_and_fingerprint(self.src, baseline["volatile"])
-        self.assertEqual(differences(baseline["doctypes"], actual, baseline["unordered"]), {})
+        self.assertEqual(differences(baseline["doctypes"], actual), {})
         self.assertEqual(errors, baseline["errors"])
 
     def test_a_second_pull_fetches_only_what_changed(self):

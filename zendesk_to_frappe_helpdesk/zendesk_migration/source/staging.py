@@ -10,7 +10,8 @@ by (ticket_id, else id). `_seq` is kept as `ctid`, the order the steps break tie
 latest copy of each record is kept. A record is identified by its id, by its name for tags, else by all its
 values. The latest copy has the newest updated_at, then the highest `_seq`.
 
-Nothing here deletes a file on its own. Files go only when someone deletes them (delete()).
+No pull file or pulled file is deleted here on its own: they go only when someone deletes them (delete()). Only
+the module's own temporary files (a seal's part file, a spill folder) are removed as it works.
 
 DuckDB takes up to 80% of the machine's memory unless told otherwise. Here a writer and a seal each get a
 share (SETTINGS), and spill to a folder beside their file.
@@ -190,9 +191,8 @@ def sort_keys(columns: list[str]) -> list[str]:
 def seal(source: str, target: str, dedupe: bool = True) -> dict[str, int]:
     """Write *target* from the pull file *source* and return each table's row count.
 
-    Each table is sorted, `_seq` becomes `ctid`, and with *dedupe* only the latest copy of each record is
-    kept. The file is written beside *target* first, so a seal cut short leaves no half-written file under
-    its name."""
+    Each table is sorted, `_seq` becomes `ctid`, and with *dedupe* only the latest copy of each record is kept.
+    The file is written beside *target* first, so a seal cut short leaves no half-written file under its name."""
     partial = f"{target}.part"
     remove(partial)
     counts = {}

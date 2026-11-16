@@ -34,7 +34,7 @@ STEPS = {
 }
 
 
-def latest(run_type: str = "Migration"):
+def latest(run_type: str):
     names = frappe.get_all(RUN, {"run_type": run_type}, pluck="name", order_by="creation desc", limit=1)
     return frappe.get_doc(RUN, names[0]) if names else None
 
@@ -210,7 +210,7 @@ def run_job(name: str, attempt: int) -> None:
         use_profile(run.get_profile())
         result = apply(plan, on_step=on_step, resume=resumed, skip=finished, on_page=lambda: lease.beat(progress=True))
         lease.check()
-        run.reconciliation = reconcile(25)
+        run.reconciliation = reconcile()
         clean = not result["errors"] and not result["differences"] and run.reconciliation.get("ok")
         run.errors = result["errors"]
         jobs.finish(run, "Succeeded" if clean else "Partial")
@@ -218,7 +218,7 @@ def run_job(name: str, attempt: int) -> None:
         jobs.settle(name, attempt, e)
 
 
-def view(run) -> dict:
+def view(run) -> dict | None:
     """The run as the page shows it.
 
     This adds the running step's rows so far, the timeline and how long ago the job last updated its heartbeat. It
@@ -239,13 +239,16 @@ def view(run) -> dict:
         "left_out": {reason: items[:50] for reason, items in (plan.get("left_out") or {}).items()},
         "left_out_counts": {reason: len(items) for reason, items in (plan.get("left_out") or {}).items()},
         "options": plan.get("options") or {},
-        "created_at": plan.get("created_at"),
     }
     out["stopped"] = jobs.stopped(run)
     out["resumable"] = jobs.resumable(run)
     out["timeline"] = jobs.timeline(run.name)
     out["heartbeat_age"] = time_diff_in_seconds(now_datetime(), run.heartbeat) if run.heartbeat else None
-    if run.run_type == "Pull" and run.staging_file and not run.file_deleted_on:
+    if run.run_type == "Pull and migrate":
+        from zendesk_to_frappe_helpdesk.connector.live import details
+
+        out["live"] = details(run)
+    if run.run_type in ("Pull", "Pull and migrate") and run.staging_file and not run.file_deleted_on:
         out["file_size"] = staging.size_of(run.staging_file)  # Read from disk, because a file can pass 2 GB.
     out["sample_tickets"] = sample_tickets(run) if run.status == "Planned" else []
     # A running migration step shows what it wrote so far. A reset's steps keep their own counts.
@@ -267,6 +270,8 @@ def view(run) -> dict:
 def turn_on_rules() -> dict:
     if not targets.extended():
         raise conf.ConnectorError(_("Nothing to turn on: {0}.").format(targets.SKIP_REASON))
+    if jobs.busy():  # The rules would act on tickets while a run is still writing them.
+        raise conf.ConnectorError(_("A run or a reset is in progress: turn the rules on when it is over."))
     from zendesk_to_frappe_helpdesk.zendesk_migration.automation.migrate import (
         AutomationMigration,
         activate_automations,
@@ -300,7 +305,9 @@ def report(name: str) -> str:
         ),
     ]
     reconciliation = run.get_reconciliation()
-    if reconciliation:
+    if reconciliation.get("error"):  # It could not run, as when tickets use values the mapping has no target for.
+        lines += ["", f"Reconciliation: not run: {reconciliation['error']}"]
+    elif reconciliation:
         missing = sum((reconciliation.get("missing") or {}).values())
         differ = len(((reconciliation.get("samples") or {}).get("tickets") or {}).get("mismatches") or [])
         lines += [

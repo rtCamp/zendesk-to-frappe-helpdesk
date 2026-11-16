@@ -7,15 +7,14 @@ from .migrate import TicketMigration
 from .migrate_frappe_style import TicketFrappeStyleMigration
 
 
-@click.group("ticket", help="Commands for ticket migration.")
+@click.group("ticket")
 @init_site_context
 def ticket(ctx):
     """Commands for ticket migration."""
-    pass
 
 
 @ticket.command("run")
-@click.option("--start", default=0, type=int, help="Number of documents to skip")
+@click.option("--start", default=0, type=int, help="Source rows to skip")
 @click.option("--limit", default=1000, type=int, help="Number of tickets read and committed per page")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option(
@@ -55,14 +54,15 @@ def ticket(ctx):
     "--only-files",
     is_flag=True,
     default=False,
-    help="Only migrate URL-embedded attachments for already-migrated Communications",
+    help="Only add files to already-migrated Communications: inline images with --save-files-from-url, "
+    "attachments with --from-attachment. Without either it does nothing",
 )
 @click.option(
     "--save-files-from-url/--no-save-files-from-url",
     default=False,
     show_default=True,
     help="Download inline images from Zendesk during the load. Off by default: the load makes no network "
-    "calls; download them afterwards with `ticket run --only-files`",
+    "calls; download them afterwards with `ticket run --only-files --save-files-from-url`",
 )
 @click.option(
     "--updated-at-from",
@@ -171,7 +171,7 @@ def run(
     id_to: int | None,
     post_load: bool,
 ):
-    """Migrates Zendesk tickets to Frappe HD Ticket doctype."""
+    """Migrate Zendesk tickets to Frappe HD Ticket doctype."""
 
     migration = TicketMigration(
         start=start,
@@ -210,8 +210,8 @@ def run(
 
 
 @ticket.command("run-missing", help="Migrate tickets with Frappe-assigned IDs (avoids production ID conflicts).")
-@click.option("--start", default=0, type=int, help="Number of documents to skip")
-@click.option("--limit", default=1000, type=int, help="Maximum number of documents to process per page")
+@click.option("--start", default=0, type=int, help="Source rows to skip")
+@click.option("--limit", default=1000, type=int, help="Page size: source rows read per query")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just log what would happen")
 @click.option("--status", default=None, help="Only migrate tickets with this Zendesk status")
 @click.option("--collection-name", default="zendesk_incremental_tickets", help="Source table name for tickets")
@@ -255,7 +255,7 @@ def run(
     default=False,
     show_default=True,
     help="Download inline images from Zendesk during the load. Off by default: the load makes no network "
-    "calls; download them afterwards with `ticket run --only-files`",
+    "calls; download them afterwards with `ticket run --only-files --save-files-from-url`",
 )
 @click.option(
     "--id-map-filename",
@@ -339,10 +339,10 @@ def post_load(ctx, now: bool):
     enqueue_post_load(now=now)
 
 
-@ticket.command("clean", help="Clean up ticket-related data.")
+@ticket.command("clean", help="Delete every ticket, with its communications, comments and their rows.")
 @click.confirmation_option(
     prompt="Are you sure you want to delete?",
-    help="Confirm before removing ticket's data",
+    help="Delete without asking",
 )
 @init_site_context
 def clean(ctx):

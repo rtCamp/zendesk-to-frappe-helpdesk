@@ -6,15 +6,15 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.utils import guard_destructive
 from .migrate import MacrosMigration
 
 
-@click.group("macros", help="Commands for macros migration.")
+@click.group("macros")
 @init_site_context
 def macros(ctx):
     """Commands for macros migration."""
 
 
 @macros.command("run")
-@click.option("--start", default=0, type=int, help="Number of documents to skip")
-@click.option("--limit", default=1000, type=int, help="Maximum number of documents to migrate")
+@click.option("--start", default=0, type=int, help="Source rows to skip")
+@click.option("--limit", default=1000, type=int, help="Page size: source rows read per query")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option("--collection-name", default="zendesk_macros", help="Source table name for macros")
 @click.option("--group-collection-name", default="zendesk_groups", help="Source table name for groups")
@@ -29,7 +29,7 @@ def run(
     group_collection_name: str,
     user_collection_name: str,
 ):
-    """Migrate Zendesk macros (with helpdesk_extended)."""
+    """Migrate Zendesk macros (needs Helpdesk Extended)."""
     migration = MacrosMigration(
         start=start,
         limit=limit,
@@ -41,14 +41,13 @@ def run(
     migration.run()
 
 
-@macros.command("clean")
+@macros.command("clean", help="Delete every macro, with its actions and teams.")
 @click.confirmation_option(
-    prompt="Are you sure you want to delete all migrated macros data?",
-    help="Confirm before removing macros and macro actions data",
+    prompt="Are you sure you want to delete?",
+    help="Delete without asking",
 )
 @init_site_context
 def clean(ctx):
-    """Remove all migrated Zendesk macros and their actions."""
     guard_destructive()
     if not targets.extended():
         click.echo(f"Nothing to clean: {targets.SKIP_REASON}.")

@@ -41,9 +41,6 @@ TICKET_SIDE = ("HD Ticket", "Communication", "HD Ticket Comment")
 # rule moves whenever any ticket is created on the site.
 RUNTIME_COLUMNS = {"Assignment Rule": ("last_user", "modified")}
 
-# Doctypes whose rows come out in a different order in each process. Only their column hashes are compared.
-UNORDERED: dict[str, str] = {}
-
 # helpdesk_extended's doctypes the migration writes, each parent with its child tables.
 EXTENDED_TABLES = (
     (targets.TRIGGER, (targets.TRIGGER_ACTION,)),
@@ -221,12 +218,8 @@ def migrate_and_fingerprint(src: Source, exclude=None, **ticket_kwargs) -> tuple
     return errors, fingerprint(src, exclude)
 
 
-def differences(expected: dict, actual: dict, unordered=()) -> dict:
-    """Doctype -> what differs: the row count, the columns whose hashes differ, or else the row hash.
-
-    For an *unordered* doctype, a differing row hash alone is not a difference. Its rows come out in a
-    different order in each process, so only each column's values, compared as a multiset, must match.
-    """
+def differences(expected: dict, actual: dict) -> dict:
+    """Doctype -> what differs: the row count, the columns whose hashes differ, or else the row hash."""
     result = {}
     for doctype in sorted(set(expected) | set(actual)):
         want, got = expected.get(doctype), actual.get(doctype)
@@ -246,8 +239,6 @@ def differences(expected: dict, actual: dict, unordered=()) -> dict:
         if columns:
             diff["columns"] = columns
         if not diff:
-            if doctype in unordered:
-                continue
             diff["row_hash"] = "values moved between rows"
         result[doctype] = diff
     return result
@@ -280,7 +271,7 @@ def record(force=False):
     volatile = {doctype: columns for doctype, columns in volatile.items() if columns}
     stable = fingerprint(src, volatile)
     with open(path, "w") as baseline_file:
-        baseline = {"errors": errors_2, "volatile": volatile, "unordered": UNORDERED, "doctypes": stable}
+        baseline = {"errors": errors_2, "volatile": volatile, "doctypes": stable}
         json.dump(baseline, baseline_file, indent=1, sort_keys=True)
         baseline_file.write("\n")
     print(f"errors: {errors_1}, {errors_2}")

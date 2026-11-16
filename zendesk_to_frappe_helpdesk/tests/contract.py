@@ -51,7 +51,7 @@ ACTION_FORBIDDEN = {
     targets.SOLVED_ON,
     targets.DIRECT_CLOSED_ON,
     targets.STATUS_CHANGED_ON,
-    "hdx_created_pass_pending",
+    targets.CREATED_PASS_PENDING,
 }
 NOTIFY_USER_VALUES = {"Requester", "Requester CC", "Requester CCs", "Assigned Agent", "Current User", "All Agents"}
 ASSIGNEE_ACTION_SENTINELS = {

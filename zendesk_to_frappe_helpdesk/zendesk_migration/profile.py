@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass, field
 from functools import cached_property
 
+import frappe
 import yaml
 
 PROFILES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "profiles")
@@ -63,7 +64,7 @@ def _is_type(value, name) -> bool:
 def schema_errors(value, schema: dict, path: str = "") -> list[str]:
     """Return the problems with *value* against *schema*, as "path: problem" lines.
 
-    Checks type, enum, pattern, minimum, properties, additionalProperties, propertyNames and items."""
+    Checks type, enum, pattern, minimum, properties, required, additionalProperties, propertyNames and items."""
     where = path or "(top)"
     types = schema.get("type")
     if types is not None:
@@ -78,6 +79,7 @@ def schema_errors(value, schema: dict, path: str = "") -> list[str]:
     if _is_type(value, "integer") and "minimum" in schema and value < schema["minimum"]:
         errors.append(f"{where}: {value} is below {schema['minimum']}")
     if isinstance(value, dict):
+        errors += [f"{where}: {key} is required" for key in schema.get("required", []) if key not in value]
         properties = schema.get("properties", {})
         extra = schema.get("additionalProperties", True)
         names = schema.get("propertyNames")
@@ -188,10 +190,9 @@ def profile_from_data(data: dict, where: str) -> "Profile":
 def configured_profile() -> str | None:
     from zendesk_to_frappe_helpdesk.zendesk_migration.utils import read_config
 
-    try:
-        return (read_config().get("migration") or {}).get("profile")
-    except Exception:
-        return None  # Without a site context or a config.toml, the defaults apply.
+    if not getattr(frappe.local, "site", None):
+        return None  # Outside a site the defaults apply. A broken config.toml raises, rather than being ignored.
+    return ((read_config() or {}).get("migration") or {}).get("profile")
 
 
 # ---------------------------------------------------------------------------
@@ -387,10 +388,12 @@ class Profile:
         """Return the assignment rule settings for *team*, with {team} filled in.
 
         The rule's name takes only as much of the team's name as fits a 140-character document name."""
+        from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH
+
         rule = dict(self.get("teams", "assignment_rule", default={}))
         for key in ("condition", "condition_json"):
             rule[key] = rule[key].replace("{team}", team)
-        room = 140 - len(rule["name"].replace("{team}", ""))
+        room = NAME_LENGTH - len(rule["name"].replace("{team}", ""))
         rule["name"] = rule["name"].replace("{team}", team[: max(room, 1)])
         return rule
 

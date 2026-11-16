@@ -6,15 +6,15 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.utils import guard_destructive
 from .migrate import ViewsMigration
 
 
-@click.group("views", help="Commands for views migration.")
+@click.group("views")
 @init_site_context
 def views(ctx):
     """Commands for views migration."""
 
 
 @views.command("run")
-@click.option("--start", default=0, type=int, help="Number of documents to skip")
-@click.option("--limit", default=1000, type=int, help="Maximum number of documents to migrate")
+@click.option("--start", default=0, type=int, help="Source rows to skip")
+@click.option("--limit", default=1000, type=int, help="Page size: source rows read per query")
 @click.option("--dry-run", is_flag=True, help="Do not insert or delete data, just run the process")
 @click.option("--collection-name", default="zendesk_views", help="Source table name for views")
 @click.option("--group-collection-name", default="zendesk_groups", help="Source table name for groups")
@@ -45,10 +45,10 @@ def run(
     migration.run()
 
 
-@views.command("clean", help="Clean up migrated HD Views (scoped to HD Ticket).")
+@views.command("clean", help="Delete every HD Ticket view, migrated or not, and the views' team restrictions.")
 @click.confirmation_option(
     prompt="Are you sure you want to delete?",
-    help="Confirm before removing migrated HD View data",
+    help="Delete without asking",
 )
 @init_site_context
 def clean(ctx):

@@ -1,7 +1,10 @@
 import csv
+import logging
 import os
 
 from frappe.utils import get_site_path
+
+logger = logging.getLogger("zendesk_to_frappe_helpdesk")
 
 
 class CSVGenerator:
@@ -12,24 +15,14 @@ class CSVGenerator:
         columns: list[str],
         filename: str,
         output_dir: str | None = None,
-        encoding: str = "utf-8",
         buffer_size: int = 500,
         delete_old_file: bool = False,
     ):
-        """Set up the CSV file and write its header row if the file does not exist yet.
-
-        Args:
-            columns: Column names
-            filename: Name of the CSV file. ".csv" is added when missing.
-            output_dir: Directory to save the file in. Defaults to the site directory.
-            encoding: File encoding
-            buffer_size: Number of rows to buffer before writing
-            delete_old_file: Delete an existing file of the same name first
-        """
+        """Set up *filename* (".csv" is added when missing) in *output_dir*, the site folder by default, and write
+        its header row if the file does not exist yet. *delete_old_file* starts it afresh."""
         self.columns = columns
         self.filename = filename
         self.output_dir = output_dir or get_site_path()
-        self.encoding = encoding
         self.buffer_size = buffer_size
         self.buffer = []
         self.filepath = self._setup_csv_file(delete_old_file)
@@ -46,7 +39,7 @@ class CSVGenerator:
         if delete_old_file:
             if os.path.exists(filepath):
                 os.remove(filepath)
-                print(f"Deleted old CSV file: {filepath}")
+                logger.info("Deleted old CSV file: %s", filepath)
 
         if not os.path.exists(filepath):
             self._write(filepath, "w", [self.columns])
@@ -54,8 +47,8 @@ class CSVGenerator:
         return filepath
 
     def _write(self, filepath: str, mode: str, rows: list) -> None:
-        """Write *rows* with minimal quoting, an empty cell for None and the platform's line separator."""
-        with open(filepath, mode, newline="", encoding=self.encoding) as csv_file:
+        """Write *rows* as UTF-8 with minimal quoting, an empty cell for None and the platform's line separator."""
+        with open(filepath, mode, newline="", encoding="utf-8") as csv_file:
             csv.writer(csv_file, lineterminator=os.linesep).writerows(rows)
 
     def add_row(self, row: list):
@@ -74,13 +67,9 @@ class CSVGenerator:
             return
 
         self._write(self.filepath, "a", self.buffer)
-
-        print(f"Flushed {len(self.buffer)} rows to {self.filepath}")
-
+        logger.debug("Flushed %s rows to %s", len(self.buffer), self.filepath)
         self.buffer.clear()
 
     def force_flush(self):
         """Write out the buffered rows regardless of the buffer size."""
-        if self.buffer:
-            print(f"Force flushing {len(self.buffer)} remaining rows...")
-            self._flush_buffer()
+        self._flush_buffer()

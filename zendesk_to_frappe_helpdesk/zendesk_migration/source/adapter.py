@@ -396,14 +396,19 @@ def connect(readonly: bool = True, adapted: bool = True):
     """Open a connection to the export.
 
     The export is the sealed pulled file when the config names one ([staging] file), else PostgreSQL from
-    [postgres], in its `schema` when one is set. *adapted* adds the views for the active profile's `source`.
-    *readonly* makes a PostgreSQL session read only and autocommitting, while the steps' connections stay
+    [postgres], in its `schema` when one is set. A pull and migrate run's round sets frappe.flags.zendesk_source_file
+    to the slice file it migrates from, which then comes first. *adapted* adds the views for the active profile's
+    `source`. *readonly* makes a PostgreSQL session read only and autocommitting, while the steps' connections stay
     transactional. A pulled file is always read only."""
+    import frappe
+
     from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
     from zendesk_to_frappe_helpdesk.zendesk_migration.utils import read_config
 
     config = read_config() or {}
-    if "staging" in config:
+    if frappe.flags.zendesk_source_file:
+        conn = connect_staged(frappe.flags.zendesk_source_file)
+    elif "staging" in config:
         conn = connect_staged((config["staging"] or {}).get("file"))
     else:
         conn = connect_postgres(config.get("postgres") or {})

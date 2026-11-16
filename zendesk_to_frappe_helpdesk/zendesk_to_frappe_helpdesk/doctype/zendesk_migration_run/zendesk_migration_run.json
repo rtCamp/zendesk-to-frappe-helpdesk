@@ -2,7 +2,7 @@
  "actions": [],
  "autoname": "naming_series:",
  "creation": "2026-10-15 10:00:00.000000",
- "description": "A pull from Zendesk, a migration run from its plan to its reconciliation, or a reset of what a migration wrote.",
+ "description": "A pull from Zendesk, a migration run from its plan to its reconciliation, a pull and migrate run that does both together, or a reset of what a migration wrote.",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -24,6 +24,7 @@
   "section_progress",
   "heartbeat",
   "wait_reason",
+  "phase",
   "resume_at",
   "column_progress_1",
   "attempt",
@@ -54,7 +55,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Type",
-   "options": "Migration\nReset\nPull",
+   "options": "Migration\nReset\nPull\nPull and migrate",
    "read_only": 1
   },
   {
@@ -154,6 +155,13 @@
    "read_only": 1
   },
   {
+   "description": "For a pull and migrate run: Master data, Pull and migrate, or Finish.",
+   "fieldname": "phase",
+   "fieldtype": "Data",
+   "label": "Phase",
+   "read_only": 1
+  },
+  {
    "fieldname": "resume_at",
    "fieldtype": "Datetime",
    "label": "Resumes at",
@@ -237,7 +245,7 @@
  ],
  "in_create": 1,
  "links": [],
- "modified": "2026-10-20 16:00:00.000000",
+ "modified": "2026-11-08 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Zendesk to Frappe Helpdesk",
  "name": "Zendesk Migration Run",

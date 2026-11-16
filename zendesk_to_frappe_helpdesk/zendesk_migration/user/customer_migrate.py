@@ -7,8 +7,8 @@ from rich.progress import Progress
 from .. import custom_fields
 from ..base import ZendeskMigrationBase
 from ..profile import active_profile
-from ..utils import email_ok, name_parts
-from .constant import CUSTOMER, DIRECT_FIELD_MAP
+from ..utils import NAME_LENGTH, email_ok, name_parts, plain
+from .constant import CUSTOMER
 
 
 def latest_row(alias: str) -> str:
@@ -54,17 +54,15 @@ CUSTOMER_ROLE = "HD Customer"
 class CustomerMigration(ZendeskMigrationBase):
     def __init__(self, **kwargs):
         kwargs.setdefault("collection_name", "zendesk_incremental_users")
-        kwargs.setdefault("migrate_unsubscribe", False)
 
         super().__init__("User", **kwargs)
-        self._hash_pool_size = 50000
 
     def get_data(self, start: int | None = None, limit: int | None = None):
         yield from self._get_data_postgres(
             self.start if start is None else start, self.limit if limit is None else limit
         )
 
-    def _get_data_postgres(self, start: int = 0, limit: int | None = 1000):
+    def _get_data_postgres(self, start: int, limit: int | None):
         from psycopg2 import sql
         from psycopg2.extras import RealDictCursor
 
@@ -80,13 +78,7 @@ class CustomerMigration(ZendeskMigrationBase):
             conditions=[condition],
             cursor_factory=RealDictCursor,
         )
-        for user in rows:
-            yield {
-                **user,
-                "username": user.get("email"),
-                "send_welcome_email": 0,
-                "user_type": "Website User",
-            }
+        yield from rows
 
     def _duplicate_customer_names(self) -> set[str]:
         """Customer names that another migrated or existing customer also has, as HD Customer's unique index
@@ -136,14 +128,16 @@ class CustomerMigration(ZendeskMigrationBase):
     @staticmethod
     def customer_name(name: str, email: str, duplicates: set[str]) -> str:
         """Customer name, with the profile's customers.duplicate_name_suffix (" ({email})" by default)
-        appended when the plain name is not unique. A user without a name gets a customer named by the email."""
-        name = (name or "")[:140]
+        appended when the plain name is not unique. A user without a name gets a customer named by the email.
+        The name carries no angle brackets: Desk shows it as HTML."""
+        duplicated = (name or "")[:NAME_LENGTH] in duplicates
+        name = plain(name or "")[:NAME_LENGTH]
         if not name.strip():
-            return email[:140]
-        if name not in duplicates:
+            return plain(email)[:NAME_LENGTH]
+        if not duplicated:
             return name
-        suffix = active_profile().duplicate_name_suffix.replace("{email}", email)
-        return f"{name[: 140 - len(suffix)]}{suffix}".strip()
+        suffix = plain(active_profile().duplicate_name_suffix.replace("{email}", email))
+        return f"{name[: NAME_LENGTH - len(suffix)]}{suffix}".strip()
 
     def migrate(self):
         page_size = self.limit or 1000
@@ -177,15 +171,6 @@ class CustomerMigration(ZendeskMigrationBase):
         duplicate_names = self._duplicate_customer_names()
         # Helpdesk's portal role (Portal Settings' default role), which lets a customer see their tickets.
         customer_role = CUSTOMER_ROLE if db.exists("Role", CUSTOMER_ROLE) else None
-        existing_unsubscribes: set[str] = (
-            {
-                email.lower()
-                for email in db.get_all("Email Unsubscribe", filters={"global_unsubscribe": 1}, pluck="email")
-                if email
-            }
-            if self.migrate_unsubscribe
-            else set()
-        )
 
         # A dry run writes nothing, so it leaves the indexes alone.
         indexes = (
@@ -203,7 +188,6 @@ class CustomerMigration(ZendeskMigrationBase):
                     member_batch: list[dict] = []
                     notification_settings_batch: list[dict] = []
                     role_batch: list[dict] = []
-                    unsubscribe_batch: list[dict] = []
                     processed = 0
                     for doc in self.get_data(start=current_start, limit=page_size):
                         processed += 1
@@ -211,12 +195,9 @@ class CustomerMigration(ZendeskMigrationBase):
                         key = email.lower()
                         enabled = doc.get("active", False)
                         suspended = doc.get("suspended", False)
-                        name = (doc.get("name") or "")[0:140]
+                        name = (doc.get("name") or "")[:NAME_LENGTH]
                         frappe_doc = {
-                            **{
-                                frappe_field: doc.get(zendesk_field)
-                                for zendesk_field, frappe_field in DIRECT_FIELD_MAP.items()
-                            },
+                            "email": email,
                             "creation": convert_utc_to_system_timezone(get_datetime(created))
                             if (created := doc.get("created_at"))
                             else None,
@@ -311,16 +292,6 @@ class CustomerMigration(ZendeskMigrationBase):
                                 }
                             )
 
-                        if self.migrate_unsubscribe and doc.get("email_opt_out") and key not in existing_unsubscribes:
-                            unsubscribe_batch.append(
-                                {
-                                    "doctype": "Email Unsubscribe",
-                                    "name": self._get_hash(),
-                                    "email": email,
-                                    "global_unsubscribe": 1,
-                                }
-                            )
-
                     if not processed:
                         break
 
@@ -340,9 +311,6 @@ class CustomerMigration(ZendeskMigrationBase):
                         self.bulk_insert(member_batch, doctype="HD Customer Member")
                     if notification_settings_batch:
                         self.bulk_insert(notification_settings_batch, doctype="Notification Settings")
-                    if unsubscribe_batch:
-                        self.bulk_insert(unsubscribe_batch, doctype="Email Unsubscribe")
-                        existing_unsubscribes.update(u["email"].lower() for u in unsubscribe_batch)
                     db.commit()  # nosemgrep
 
                     progress.update(task, advance=processed)

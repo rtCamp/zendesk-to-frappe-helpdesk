@@ -36,7 +36,8 @@ class TestAgentStep(StepTestCase):
             "ORDER BY id, updated_at DESC NULLS LAST, ctid DESC) a ORDER BY id"
         )
         cls.page_size = next(position for position, agent in enumerate(agents, start=1) if not agent["email"])
-        assert cls.page_size < len(agents), "the dummy export needs an agent without an email before the last page"
+        if cls.page_size >= len(agents):
+            raise RuntimeError("the dummy export needs an agent without an email before the last page")
         cls.errors = cls.run_step(AgentMigration, limit=cls.page_size)
 
     @staticmethod

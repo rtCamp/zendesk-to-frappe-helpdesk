@@ -17,6 +17,7 @@
       </div>
     </div>
     <ResetDialog v-if="S.server" />
+    <LiveConfirm v-if="S.server" />
   </FrappeUIProvider>
 </template>
 
@@ -25,6 +26,7 @@ import { FrappeUIProvider, LoadingIndicator } from "frappe-ui";
 import { onMounted, watch } from "vue";
 import ConnectorHeader from "./components/ConnectorHeader.vue";
 import ConnectorSidebar from "./components/ConnectorSidebar.vue";
+import LiveConfirm from "./components/LiveConfirm.vue";
 import ResetDialog from "./components/ResetDialog.vue";
 import StepConnect from "./components/StepConnect.vue";
 import StepMapping from "./components/StepMapping.vue";
@@ -32,10 +34,10 @@ import StepPull from "./components/StepPull.vue";
 import StepReview from "./components/StepReview.vue";
 import StepRun from "./components/StepRun.vue";
 import StepTables from "./components/StepTables.vue";
-import { S, STEPS, boot, pullLive, resetLive, runLive, syncPolling } from "./connector";
+import { S, STEPS, boot, liveLive, pullLive, resetLive, runLive, syncPolling } from "./connector";
 
 const VIEWS = [StepConnect, StepTables, StepMapping, StepPull, StepReview, StepRun];
 
 onMounted(boot);
-watch([runLive, resetLive, pullLive], syncPolling);
+watch([runLive, resetLive, pullLive, liveLive], syncPolling);
 </script>

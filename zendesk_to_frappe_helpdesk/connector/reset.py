@@ -11,7 +11,7 @@ from frappe import _
 from zendesk_to_frappe_helpdesk.connector import jobs, mapping
 from zendesk_to_frappe_helpdesk.connector import settings as conf
 from zendesk_to_frappe_helpdesk.connector.runs import RUN, view
-from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration import ledger, targets
 from zendesk_to_frappe_helpdesk.zendesk_migration.discover import connect_source
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile, use_profile
 from zendesk_to_frappe_helpdesk.zendesk_migration.source.adapter import STANDARD_TABLES
@@ -64,7 +64,9 @@ def reset_job(name: str, attempt: int) -> None:
         kept = reset_site(counted)
         for row in run.steps:
             row.status = "Succeeded"
-        jobs.finish(run, "Succeeded", f"Kept: {', '.join(kept)}" if kept else None)
+        if kept:
+            jobs.note(name, _("Kept: {0}.").format(", ".join(kept)))
+        jobs.finish(run, "Succeeded")
     except Exception as e:
         jobs.settle(name, attempt, e)
 
@@ -78,7 +80,12 @@ def reset_site(note) -> list[str]:
     from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, team_names
 
     use_profile(mapping.draft_profile())
-    conn = connect_source()
+    copy = pulled_everything()
+    frappe.flags.zendesk_source_file = copy
+    try:
+        conn = connect_source()
+    finally:
+        frappe.flags.zendesk_source_file = None
     try:
         with conn.cursor() as cur:
 
@@ -126,6 +133,14 @@ def reset_site(note) -> list[str]:
                 last = ids[-1]
     finally:
         conn.close()
+        if copy:
+            from zendesk_to_frappe_helpdesk.zendesk_migration.source import staging
+
+            staging.remove(copy)
+    # Every ticket a pull and migrate run wrote, whatever the files hold now.
+    migrated = [str(ticket_id) for ticket_id in ledger.ids_migrated()]
+    for start in range(0, len(migrated), BATCH):
+        delete_tickets(migrated[start : start + BATCH], note)
 
     delete_in("HD View", "name", views, note)
     if targets.extended():
@@ -150,9 +165,33 @@ def reset_site(note) -> list[str]:
         {"tags": tuple(tags) or ("",)},
     )
     ensure_table()
-    frappe.db.sql(f"DELETE FROM `{TABLE}` WHERE job LIKE 'tickets|%%'")  # nosemgrep
+    frappe.db.sql(f"DELETE FROM `{TABLE}` WHERE job LIKE 'tickets|%%' OR job LIKE 'live|%%'")  # nosemgrep
+    ledger.clear()
     frappe.db.commit()
+    from zendesk_to_frappe_helpdesk.connector.live import remove_slices
+
+    remove_slices()  # The round files a failed run left behind.
     return kept
+
+
+def pulled_everything() -> str | None:
+    """For a Zendesk account, a sealed copy of the pull file to read, removed after the reset.
+
+    The pull file holds everything ever pulled, while the active file can be the fields pull alone, when a pull and
+    migrate run stopped before it sealed. The copy keeps the latest copy of each record, as a sealed file does, so
+    lists read once per pass count each record once; users keep every copy. None reads the active file."""
+    import os
+
+    from zendesk_to_frappe_helpdesk.connector import pull
+    from zendesk_to_frappe_helpdesk.zendesk_migration.source import staging
+
+    if conf.settings().source != conf.ZENDESK or not os.path.exists(pull.pull_path()):
+        return None
+    target = staging.path_of("reset-source.duckdb")
+    # Every copy of each user stays: a user whose email changed during a pull and migrate run can have been
+    # migrated under either email.
+    staging.seal(pull.pull_path(), target, keep_all=(STANDARD_TABLES["users"],))
+    return target
 
 
 def delete_in(doctype: str, field: str, values, note=lambda doctype, count: None) -> None:

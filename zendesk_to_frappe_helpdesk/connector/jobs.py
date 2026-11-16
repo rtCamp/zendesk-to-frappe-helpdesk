@@ -1,11 +1,11 @@
 """Background jobs for runs, and a watchdog that restarts them.
 
-A run (a pull, a migration or a reset) belongs to the site. Its work happens in background jobs, and each job is
-an attempt with a number stored on the run. Before it writes, a job checks that it is still the run's current
-attempt (Lease.check), so a job from an earlier attempt that wakes up stops without writing. A job also updates
-the run's heartbeat as it works. A pull checks after every page and hands over to a new attempt after HANDOVER
-seconds. A migration checks between steps, and its ticket step resumes from its own checkpoints. A reset checks
-after each batch it deletes.
+A run (a pull, a migration, a pull and migrate, or a reset) belongs to the site. Its work happens in background
+jobs, and each job is an attempt with a number stored on the run. Before it writes, a job checks that it is still
+the run's current attempt (Lease.check), so a job from an earlier attempt that wakes up stops without writing. A
+job also updates the run's heartbeat as it works. A pull checks after every page and hands over to a new attempt
+after HANDOVER seconds. A migration checks between steps, and its ticket step resumes from its own checkpoints. A
+reset checks after each batch it deletes.
 
 When a job stops before its run is done, end_attempt settles the run. The run becomes Paused when someone asked
 for a pause. It gets a resume time (`resume_at`) after a handover, a rate limit, a transient error or the queue's
@@ -34,6 +34,8 @@ from frappe.utils import add_to_date, get_datetime, now, now_datetime, time_diff
 from frappe.utils.background_jobs import is_job_enqueued
 from rq.timeouts import JobTimeoutException
 
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH
+
 RUN = "Zendesk Migration Run"
 LIVE = ("Queued", "Running")
 HANDOVER = 50 * 60  # Seconds a pull's job works before it hands over to the next attempt.
@@ -48,6 +50,8 @@ METHODS = {
     "Pull": ("zendesk_to_frappe_helpdesk.connector.pull.pull_job", 2 * 3600),
     "Migration": ("zendesk_to_frappe_helpdesk.connector.runs.run_job", 7 * 24 * 3600),
     "Reset": ("zendesk_to_frappe_helpdesk.connector.reset.reset_job", 7 * 24 * 3600),
+    # Pull and migrate runs for as long as the pull does, so it has no limit (-1) and never hands over.
+    "Pull and migrate": ("zendesk_to_frappe_helpdesk.connector.live.live_job", -1),
 }
 
 
@@ -76,7 +80,7 @@ class Wait(Stop):
 
     def __init__(self, seconds: int, reason: str, detail: str = ""):
         super().__init__(reason)
-        self.seconds, self.reason, self.detail = seconds, reason[:140], detail
+        self.seconds, self.reason, self.detail = seconds, reason[:NAME_LENGTH], detail
 
 
 class Retry(Stop):
@@ -155,9 +159,15 @@ def launch(run, text: str):
     note(run.name, text)
     frappe.db.commit()  # The job reads what this wrote.
     method, timeout = METHODS[run.run_type]
+    if run.run_type == "Pull and migrate":
+        from zendesk_to_frappe_helpdesk.connector.live import queue as live_queue
+
+        queue = live_queue()
+    else:
+        queue = "long"
     frappe.enqueue(
         method,
-        queue="long",
+        queue=queue,
         timeout=timeout,
         job_id=job_id(run.name, run.attempt),
         name=run.name,
@@ -319,8 +329,9 @@ def notify(run, subject: str, message: str):
 def pause(name: str):
     """Pause a run.
 
-    A run with no job pauses at once. Otherwise the job pauses at its next check, which is after the current
-    page for a pull and after the current step for a migration.
+    A run with no job pauses at once. Otherwise the job pauses at its next check: after the current page for a
+    pull, after the current step for a migration or a reset, and after the current page or batch for a pull and
+    migrate run.
     """
     run = frappe.get_doc(RUN, name)
     if run.status not in LIVE:
@@ -336,16 +347,14 @@ def pause(name: str):
 
 def resumable(run) -> bool:
     """Whether the run is paused, needs attention, failed, or is live with nothing to restart it."""
-    return run.run_type in METHODS and (
-        run.status in ("Paused", "Needs attention", "Failed") or (run.status in LIVE and stopped(run))
-    )
+    return run.status in ("Paused", "Needs attention", "Failed") or (run.status in LIVE and stopped(run))
 
 
 def stopped(run) -> bool:
     """Whether a live run will never restart, because its job is gone and the watchdog cannot take it on."""
     if run.status not in LIVE or job_live(run) or run.resume_at:
         return False
-    return not run.attempt or frappe.utils.scheduler.is_scheduler_inactive()
+    return frappe.utils.scheduler.is_scheduler_inactive()
 
 
 def resume(name: str):
@@ -355,9 +364,14 @@ def resume(name: str):
         raise frappe.ValidationError(_("This run cannot be resumed."))
     if busy(exclude=name):
         raise frappe.ValidationError(_("Another run is in progress."))
-    # A reset or a pull that worked after the migration started has changed what its plan counted.
+    # A reset, pull, or pull and migrate run that worked after the migration started has changed what its plan
+    # counted.
     if run.run_type == "Migration" and frappe.db.exists(
-        RUN, {"run_type": ["in", ["Reset", "Pull"]], "heartbeat": [">", run.started_on or run.creation]}
+        RUN,
+        {
+            "run_type": ["in", ["Reset", "Pull", "Pull and migrate"]],
+            "heartbeat": [">", run.started_on or run.creation],
+        },
     ):
         raise frappe.ValidationError(
             _("The site was reset or Zendesk pulled again after this run started: make a new plan.")
@@ -372,11 +386,9 @@ def job_live(run) -> bool:
 
 def watchdog():
     """Settle or restart each live run whose job is gone. The scheduler calls this at every tick."""
-    # Only runs launched as attempts. A live run without an attempt number is left for a person to resume.
-    live = {"status": ["in", list(LIVE)], "attempt": [">", 0]}
-    for name in frappe.get_all(RUN, live, pluck="name", order_by="creation"):
+    for name in frappe.get_all(RUN, {"status": ["in", list(LIVE)]}, pluck="name", order_by="creation"):
         run = frappe.get_doc(RUN, name)
-        if run.run_type not in METHODS or job_live(run):
+        if job_live(run):
             continue
         if run.pause_requested:  # Its job ended before it could pause.
             end_attempt(name, run.attempt, Paused())

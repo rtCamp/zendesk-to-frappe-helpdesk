@@ -30,7 +30,7 @@
           @click="go(i)"
         >
           <template #suffix>
-            <span v-if="done(i)" class="lucide-check me-2 size-4 text-ink-green-3" />
+            <span v-if="done(i)" class="lucide-check me-2 size-4 text-ink-green-6" />
           </template>
         </SidebarItem>
       </nav>
@@ -49,8 +49,11 @@
         <div v-if="resetLive" class="flex items-center gap-2 text-p-sm text-ink-gray-5">
           <LoadingIndicator class="size-3" /> Resetting · {{ fmt(removed) }} removed
         </div>
-        <div v-else-if="resetRun?.status === 'Failed'" class="text-p-sm text-ink-red-4">
+        <div v-else-if="resetRun?.status === 'Failed'" class="text-p-sm text-ink-red-8">
           Last reset failed: {{ resetRun.error }}
+        </div>
+        <div v-else-if="resetRun?.status === 'Succeeded'" class="text-p-sm text-ink-gray-5">
+          Last reset {{ when(resetRun.completed_on) }} · {{ fmt(removed) }} removed
         </div>
         <Button
           theme="red"
@@ -76,12 +79,15 @@ import {
   done,
   fmt,
   go,
+  liveLive,
   pullLive,
   reachable,
+  removedBy,
   resetLive,
   resetRun,
   runLive,
   shownSteps,
+  when,
 } from "../connector";
 
 // Narrow screens get the icon rail, as Helpdesk's sidebar does.
@@ -92,8 +98,8 @@ query.addEventListener("change", onQuery);
 onBeforeUnmount(() => query.removeEventListener("change", onQuery));
 
 const blocked = (i) => !!S.busy || !reachable(i);
-const resetBlocked = computed(() => !!S.busy || resetLive.value || runLive.value || pullLive.value);
-const removed = computed(() => (resetRun.value?.steps || []).reduce((total, step) => total + (step.ok || 0), 0));
+const resetBlocked = computed(() => !!S.busy || resetLive.value || runLive.value || pullLive.value || liveLive.value);
+const removed = computed(() => removedBy(resetRun.value));
 
 function openReset() {
   S.resetConfirm = "";

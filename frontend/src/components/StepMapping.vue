@@ -29,7 +29,7 @@
 
   <div
     v-if="fromZendesk && dataPulled && !locked && S.server.blockers.length"
-    class="rounded-lg bg-surface-amber-1 p-3 text-p-sm text-ink-amber-3"
+    class="rounded-lg bg-surface-amber-1 p-3 text-p-sm text-ink-amber-9"
   >
     The pulled data holds values the account's fields did not show. Decide them and lock the mapping again: nothing
     needs pulling again.
