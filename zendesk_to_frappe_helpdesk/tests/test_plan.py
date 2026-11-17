@@ -213,7 +213,7 @@ class TestPlanApply(StepTestCase):
     def test_the_plan_lists_what_it_leaves_out(self):
         left_out = self.plan["left_out"]
         self.assertEqual(len(left_out["agents without an email"]), 2)
-        # Views on "my teams", on a specific organization, and on hours since solved without frappe_helpdesk_xt.
+        # Views on "my teams", on a specific organization, and on hours since solved without frappe_helpdesk_essentials.
         self.assertEqual(len(left_out["views for manual review"]), 2 if targets.extended() else 3)
         self.assertEqual(len(left_out["end users without an email"]), 3)
 
@@ -245,11 +245,11 @@ class TestPlanApply(StepTestCase):
         self.assertEqual(frappe.db.count(targets.TRIGGER, {disabled: 0}), 0)
         self.assertEqual(frappe.db.count(targets.AUTOMATION, {disabled: 0}), 0)
 
-    def test_features_without_helpdesk_xt_are_listed(self):
+    def test_features_without_helpdesk_essentials_are_listed(self):
         targets.reset()
         if targets.extended():
-            self.skipTest("frappe_helpdesk_xt is installed on this site")
-        skipped = self.plan["left_out"]["skipped without frappe_helpdesk_xt"]
+            self.skipTest("frappe_helpdesk_essentials is installed on this site")
+        skipped = self.plan["left_out"][f"skipped without {targets.TITLE}"]
         for feature in ("trigger categories", "triggers", "automations", "macros", "AI triage fields"):
             self.assertTrue(any(feature in item for item in skipped), feature)
         self.assertTrue(all(targets.SKIP_REASON in item for item in skipped))

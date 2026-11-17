@@ -21,7 +21,7 @@ def trigger_category(ctx):
 )
 @init_site_context
 def run(ctx, start: int, limit: int, dry_run: bool, collection_name: str):
-    """Migrate Zendesk trigger categories (needs Frappe Helpdesk xt)."""
+    """Migrate Zendesk trigger categories (needs Frappe Helpdesk Essentials)."""
 
     migration = TriggerCategoryMigration(
         start=start,

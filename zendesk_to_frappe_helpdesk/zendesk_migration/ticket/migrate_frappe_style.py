@@ -5,7 +5,7 @@ Frappe assigns the next sequential id and no insert collides with a ticket alrea
 
 Every migrated ticket gets a new Frappe-assigned id and an internal comment that names the source Zendesk
 ticket. The Zendesk to Frappe id mapping is appended to a JSONL file. Communications, HD Ticket Comments
-and attachment Files are still bulk-inserted for speed. With frappe_helpdesk_xt, the AI triage is written
+and attachment Files are still bulk-inserted for speed. With frappe_helpdesk_essentials, the AI triage is written
 on the ticket itself.
 
 The run is resumable. Tickets already in the JSONL file are skipped.
@@ -154,7 +154,7 @@ class TicketFrappeStyleMigration(TicketMigration):
         """Build the HD Ticket document for one ticket, without writing to the database.
 
         frappe_doc carries the Zendesk id as 'name', which _insert_ticket_frappe_style removes so that
-        Frappe assigns the id. With frappe_helpdesk_xt it carries the ticket's AI triage fields and its
+        Frappe assigns the id. With frappe_helpdesk_essentials it carries the ticket's AI triage fields and its
         extended timestamps, as `ticket run` writes them.
         """
         zendesk_id = str(doc["name"])

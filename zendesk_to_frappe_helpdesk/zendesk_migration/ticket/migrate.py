@@ -165,7 +165,7 @@ def comment_content(comment: dict) -> str:
 
 
 def triage_fields(triage: dict) -> dict:
-    """Return a ticket's Zendesk triage as frappe_helpdesk_xt's ticket fields, marked as done.
+    """Return a ticket's Zendesk triage as frappe_helpdesk_essentials's ticket fields, marked as done.
 
     Returns an empty dict when the triage has no intent.
     """
@@ -248,7 +248,7 @@ class TicketMigration(ZendeskMigrationBase):
         self._prefetch_group_ids()
         self._prefetch_users()
         self._prefetch_customers()
-        # Both are optional. The Azure storage app adds the File flag. frappe_helpdesk_xt adds the triage
+        # Both are optional. The Azure storage app adds the File flag. frappe_helpdesk_essentials adds the triage
         # fields and the extended ticket timestamps.
         self._file_has_azure_flag = "custom_uploaded_to_azure" in db.get_table_columns("File")
         self._extended = targets.extended()
@@ -630,7 +630,7 @@ class TicketMigration(ZendeskMigrationBase):
                 return
             self.migrate_status()
             self.migrate_type()
-            # frappe_helpdesk_xt's triage fields link to intents, sub-intents and sentiments.
+            # frappe_helpdesk_essentials's triage fields link to intents, sub-intents and sentiments.
             IntentMigration(dry_run=self.dry_run).run()
 
         if is_backfill:
@@ -989,7 +989,7 @@ class TicketMigration(ZendeskMigrationBase):
 
     @staticmethod
     def apply_extended_timestamps(frappe_doc: dict, events: list[dict], status, satisfaction, rating):
-        """Set frappe_helpdesk_xt's ticket timestamps from the same page of metric events.
+        """Set frappe_helpdesk_essentials's ticket timestamps from the same page of metric events.
 
         Status-change audits are not in the export, so the last status change is the ticket's last
         update. The ticket was solved when a resolution was fulfilled, and the latest one counts. A

@@ -53,7 +53,7 @@
         <StatTile label="Errors logged" :value="fmt(run.errors)" />
       </div>
       <div class="flex flex-wrap gap-2">
-        <Button v-if="S.server.site.extended" variant="solid" label="Enable rules" :disabled="!!S.busy" @click="actions.rulesOn" />
+        <Button v-if="S.server.site.essentials" variant="solid" label="Enable rules" :disabled="!!S.busy" @click="actions.rulesOn" />
         <Button label="Set customer from contact" :disabled="!!S.busy" @click="actions.autoCustomer" />
         <Button
           variant="outline"

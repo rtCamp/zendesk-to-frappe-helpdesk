@@ -65,10 +65,10 @@ const OPTIONS = [
     placeholder: "/private/files/zendesk/{id}/{file_name}",
     hint: "Empty: each attachment is copied into this site's storage. Set it only if the files are already placed at this URL.",
   },
-  { field: "rules_active", label: "Keep triggers and automations active", check: true, extended: true },
-  { field: "sub_intents", label: "AI sub-intents (key: title, one per line)", lines: true, placeholder: "billing_refund: Refund", extended: true },
+  { field: "rules_active", label: "Keep triggers and automations active", check: true, essentials: true },
+  { field: "sub_intents", label: "AI sub-intents (key: title, one per line)", lines: true, placeholder: "billing_refund: Refund", essentials: true },
 ];
 
-const visible = computed(() => OPTIONS.filter((option) => !option.extended || S.server.site.extended));
+const visible = computed(() => OPTIONS.filter((option) => !option.essentials || S.server.site.essentials));
 const values = reactive(Object.fromEntries(OPTIONS.map((option) => [option.field, S.settings[option.field]])));
 </script>

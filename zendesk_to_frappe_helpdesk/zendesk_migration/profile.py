@@ -284,8 +284,13 @@ class Profile:
         """Map each Zendesk ticket type to an HD Ticket Type, or to None for no type, from values.type.
 
         The types are question, incident, problem, task, or an export's own. A mapped category field takes
-        precedence over this map."""
-        return dict(self.get("values", "type", default={}))
+        precedence over this map. A type names its record, so it carries no markup (utils.plain)."""
+        from zendesk_to_frappe_helpdesk.zendesk_migration.utils import plain
+
+        return {
+            value: plain(hd_type) if isinstance(hd_type, str) else hd_type
+            for value, hd_type in self.get("values", "type", default={}).items()
+        }
 
     @cached_property
     def priority_map(self) -> dict[str, str]:
@@ -293,10 +298,12 @@ class Profile:
         return dict(self.get("values", "priority", default={}))
 
     def ticket_type(self, value):
-        """Return the HD Ticket Type for a category field value: from values.ticket_type, else its title."""
-        from zendesk_to_frappe_helpdesk.zendesk_migration.utils import ticket_type_title
+        """Return the HD Ticket Type for a category field value: from values.ticket_type, else its title. A type
+        names its record, so it carries no markup (utils.plain)."""
+        from zendesk_to_frappe_helpdesk.zendesk_migration.utils import plain, ticket_type_title
 
-        return self.get("values", "ticket_type", default={}).get(value) or ticket_type_title(value)
+        hd_type = self.get("values", "ticket_type", default={}).get(value) or ticket_type_title(value)
+        return plain(hd_type) if isinstance(hd_type, str) else hd_type
 
     def status_range(self, operator: str, value) -> list[str]:
         """Return the Helpdesk statuses a Zendesk status comparison matches, in Zendesk's order.

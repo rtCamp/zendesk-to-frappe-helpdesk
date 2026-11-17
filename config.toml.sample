@@ -7,7 +7,7 @@ username = ""
 password = ""
 
 [migration]
-# Client profile: a path to a YAML file built by `zendesk-to-frappe-helpdesk init` (README: Client profile).
+# Client profile: a path to a YAML file built by `zendesk-to-frappe-helpdesk init` (keys: zendesk_to_frappe_helpdesk/profiles/profile.schema.json).
 # profile = "sites/acme.localhost/acme.yaml"
 # Sites where the clean commands may delete migrated data; leave a live site out.
 # clean_sites = ["scratch.localhost"]

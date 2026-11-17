@@ -87,15 +87,15 @@
           <span class="flex-1">Record type</span><span class="w-44">Supported</span>
         </div>
         <div
-          v-for="[label, needsExtended] in CAPABILITIES"
+          v-for="[label, needsEssentials] in CAPABILITIES"
           :key="label"
           class="flex items-center border-t border-outline-gray-1 px-3.5 py-2 text-p-sm"
         >
           <span class="flex-1 text-ink-gray-8">{{ label }}</span>
           <span class="w-44">
             <Badge
-              :theme="!needsExtended || extended ? 'green' : 'gray'"
-              :label="!needsExtended || extended ? 'Yes' : 'Needs Frappe Helpdesk xt'"
+              :theme="!needsEssentials || essentials ? 'green' : 'gray'"
+              :label="!needsEssentials || essentials ? 'Yes' : 'Needs Frappe Helpdesk Essentials'"
             />
           </span>
         </div>
@@ -138,7 +138,7 @@ const OPTIONAL = [
   ["pull_metric_events", "Also pull ticket metric events (response and resolution times; slow: 100 a request)"],
   ["pull_email_notifications", "Also pull email notifications (email threading)"],
 ];
-// [record type, needs frappe_helpdesk_xt]
+// [record type, needs Frappe Helpdesk Essentials]
 const CAPABILITIES = [
   ["Tickets, comments, attachments", false],
   ["Customers, agents, teams", false],
@@ -152,7 +152,7 @@ const hint = computed(() => {
   if (!zendesk.value || pulled.value) return "";
   return pullRun.value?.file_deleted_on ? "The pulled fields were deleted: pull them again" : "Pull the account's fields first";
 });
-const extended = computed(() => S.server.site.extended);
+const essentials = computed(() => S.server.site.essentials);
 const facts = computed(() =>
   fromZendesk.value
     ? [

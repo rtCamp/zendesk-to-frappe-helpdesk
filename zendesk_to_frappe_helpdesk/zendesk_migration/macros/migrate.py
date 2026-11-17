@@ -196,7 +196,7 @@ class MacrosMigration(ZendeskMigrationBase):
     def macro_action(self, field: str, value) -> tuple[str, str]:
         """Return (field, value) of the macro action row for one Zendesk macro action.
 
-        The row follows frappe_helpdesk_xt's macro format (its README, data contract section 3). Raises
+        The row follows frappe_helpdesk_essentials's macro format (its README, data contract section 3). Raises
         MacroActionSkipped when the action has no equivalent.
         """
         action_field, action_value = self._macro_action(field, value)
@@ -248,7 +248,7 @@ class MacrosMigration(ZendeskMigrationBase):
         triage_field = targets.TRIAGE_SOURCE_FIELDS.get(key)
         if triage_field:
             if not targets.extended():
-                raise MacroActionSkipped(f"Skipped because AI triage needs frappe_helpdesk_xt: {targets.SKIP_REASON}.")
+                raise MacroActionSkipped(f"AI triage: {targets.SKIP_REASON}")
             if triage_field not in targets.TRIAGE_SETTABLE:
                 raise MacroActionSkipped(f"Skipped because macros cannot set the triage {triage_field}.")
             try:

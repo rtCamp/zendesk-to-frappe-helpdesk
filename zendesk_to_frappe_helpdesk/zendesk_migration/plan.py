@@ -55,7 +55,7 @@ EXTENDED_COUNTED = (targets.TRIGGER_CATEGORY, targets.TRIGGER, targets.AUTOMATIO
 
 
 def counted() -> dict[str, str]:
-    """The doctypes this site's plan counts: stock Helpdesk's, and frappe_helpdesk_xt's rules when installed."""
+    """The doctypes this site's plan counts: stock Helpdesk's, and frappe_helpdesk_essentials's rules when installed."""
     return {**STOCK_COUNTED, **({doctype: "" for doctype in EXTENDED_COUNTED} if targets.extended() else {})}
 
 
@@ -272,10 +272,10 @@ class Planner:
         self.count(doctype, ids, existing(doctype, ids))
 
     def _extended_only(self, feature: str) -> bool:
-        """Return whether frappe_helpdesk_xt is installed. Without it, list *feature* as skipped."""
+        """Return whether frappe_helpdesk_essentials is installed. Without it, list *feature* as skipped."""
         if targets.extended():
             return True
-        self.leave_out("skipped without frappe_helpdesk_xt", [f"{feature}: {targets.SKIP_REASON}"])
+        self.leave_out(f"skipped without {targets.TITLE}", [f"{feature}: {targets.SKIP_REASON}"])
         return False
 
     def plan_trigger_categories(self):
@@ -435,7 +435,7 @@ class Planner:
             getattr(self, f"plan_{step}")()
         if not targets.extended() and "tickets" in steps:
             self.leave_out(
-                "skipped without frappe_helpdesk_xt",
+                f"skipped without {targets.TITLE}",
                 [
                     f"intents, sub-intents, sentiments and the tickets' AI triage fields: {targets.SKIP_REASON}",
                     f"extended ticket timestamps: {targets.SKIP_REASON}",

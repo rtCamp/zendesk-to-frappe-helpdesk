@@ -29,7 +29,7 @@ def run(
     group_collection_name: str,
     user_collection_name: str,
 ):
-    """Migrate Zendesk macros (needs Frappe Helpdesk xt)."""
+    """Migrate Zendesk macros (needs Frappe Helpdesk Essentials)."""
     migration = MacrosMigration(
         start=start,
         limit=limit,

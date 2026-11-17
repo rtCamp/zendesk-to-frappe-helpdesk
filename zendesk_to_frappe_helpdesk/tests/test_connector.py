@@ -374,7 +374,7 @@ class TestApi(UnitTestCase):
         finally:
             frappe.set_user("Administrator")
 
-    def test_rules_cannot_be_turned_on_without_helpdesk_xt(self):
+    def test_rules_cannot_be_turned_on_without_helpdesk_essentials(self):
         with patch.object(targets, "extended", return_value=False), self.assertRaises(conf.ConnectorError):
             runs.turn_on_rules()
 

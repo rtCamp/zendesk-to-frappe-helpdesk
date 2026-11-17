@@ -51,7 +51,7 @@ def get_state() -> dict:
                 {"name": app, "version": getattr(frappe.get_module(app), "__version__", "")}
                 for app in frappe.get_installed_apps()
             ],
-            "extended": targets.extended(),
+            "essentials": targets.extended(),
         },
         "settings": conf.read(),
         "tables": conf.tables(),

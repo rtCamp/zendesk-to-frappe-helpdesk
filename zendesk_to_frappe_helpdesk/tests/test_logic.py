@@ -530,9 +530,9 @@ class TestIntentRecords(UnitTestCase):
             [sentiment[0] for sentiment in SENTIMENT_MAP.values()],
         )
 
-    def test_nothing_without_helpdesk_xt(self):
+    def test_nothing_without_helpdesk_essentials(self):
         migration = bare(IntentMigration, doctype=targets.INTENT)
-        migration.migrate_intent = lambda: self.fail("intents written without frappe_helpdesk_xt")
+        migration.migrate_intent = lambda: self.fail("intents written without frappe_helpdesk_essentials")
         with patch.object(targets, "extended", return_value=False):
             migration.migrate()
 
@@ -648,7 +648,7 @@ class TestViewFilters(UnitTestCase):
         )
         self.assertIsNone(self.filters({"field": "priority", "operator": "greater_than", "value": "urgent"}))
 
-    def test_hours_since_status_need_helpdesk_xt(self):
+    def test_hours_since_status_need_helpdesk_essentials(self):
         solved = {"field": "SOLVED", "operator": "less_than", "value": "24"}
         pending = {"field": "PENDING", "operator": "greater_than", "value": "168"}
         with patch.object(targets, "extended", return_value=False):
@@ -932,6 +932,16 @@ class TestInsertIgnore(UnitTestCase):
         html = [[script]]
         self.assertEqual(safe_values("Communication", ["content"], html), html)
 
+    def test_ticket_types_carry_no_markup(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.profile import profile_from_data
+
+        profile = profile_from_data(
+            {"values": {"type": {"incident": "<b>Bug</b>"}, "ticket_type": {"refund": "<i>Refund</i> & more"}}}, "test"
+        )
+        self.assertEqual(profile.type_map["incident"], "Bug")
+        self.assertEqual(profile.ticket_type("refund"), "Refund & more")
+        self.assertEqual(profile.ticket_type("<b>bold</b>_reset"), "Bold Reset")
+
     def test_sanitising_never_makes_a_value_too_long_for_its_column(self):
         from zendesk_to_frappe_helpdesk.zendesk_migration.base import safe_values
 
@@ -944,7 +954,7 @@ class TestInsertIgnore(UnitTestCase):
 
 
 class TestAutoTriage(UnitTestCase):
-    """frappe_helpdesk_xt would send every migrated ticket to its AI provider and overwrite its triage."""
+    """frappe_helpdesk_essentials would send every migrated ticket to its AI provider and overwrite its triage."""
 
     def problem(self, extended, settings):
         with (

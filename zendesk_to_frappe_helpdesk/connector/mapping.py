@@ -208,7 +208,7 @@ def existing_fields(doctype: str, zendesk_type: str | None = None) -> dict[str, 
     """The site's custom fields on *doctype* that fit a value of *zendesk_type*, as fieldname -> label.
 
     Only the site's own custom fields qualify. A Zendesk field never goes into a field of Helpdesk or
-    frappe_helpdesk_xt.
+    frappe_helpdesk_essentials.
     """
     fits = custom_fields.compatible(zendesk_type)
     return {

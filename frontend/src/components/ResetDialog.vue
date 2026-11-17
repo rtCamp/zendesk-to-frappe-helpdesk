@@ -4,7 +4,7 @@
       <div class="flex flex-col gap-3 text-p-base text-ink-gray-7">
         <p>
           Deletes the records this export's migration created: its tickets with their conversations, its customers and
-          agents, the teams it created, and its views{{ extended ? ", rules and macros" : "" }}.
+          agents, the teams it created, and its views{{ essentials ? ", rules and macros" : "" }}.
         </p>
         <p>
           Kept: you, every System Manager, teams the site had before, the connection, the tables, the mapping and the
@@ -38,5 +38,5 @@ import { Button, Dialog, TextInput } from "frappe-ui";
 import { computed } from "vue";
 import { S, SITE, actions } from "../connector";
 
-const extended = computed(() => S.server.site.extended);
+const essentials = computed(() => S.server.site.essentials);
 </script>

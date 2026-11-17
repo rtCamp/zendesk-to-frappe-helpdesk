@@ -41,7 +41,7 @@ def run(
     with_intent: bool,
     keep_active: bool,
 ):
-    """Migrate Zendesk triggers (needs Frappe Helpdesk xt)."""
+    """Migrate Zendesk triggers (needs Frappe Helpdesk Essentials)."""
 
     migration = TriggerMigration(
         start=start,

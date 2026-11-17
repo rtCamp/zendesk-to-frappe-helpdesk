@@ -370,7 +370,7 @@ class TestTicketStep(StepTestCase):
         )
 
     def test_extended_timestamps(self):
-        """frappe_helpdesk_xt's ticket timestamps, from the ticket's last update and its metric events."""
+        """frappe_helpdesk_essentials's ticket timestamps, from the ticket's last update and its metric events."""
         extended_or_skip()
         offered = {score["ticket_id"] for score in self.src.rows("SELECT ticket_id FROM {scores}")}
         expected, actual = {}, {}

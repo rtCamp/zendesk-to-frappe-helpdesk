@@ -42,7 +42,7 @@ SOURCE = {
 
 # The test profile, built by `init` from the dummy export (see fixtures/dummy_answers.yaml).
 DUMMY_PROFILE = os.path.join(os.path.dirname(__file__), "fixtures", "dummy.yaml")
-EXTENDED_SKIP_MESSAGE = "install frappe_helpdesk_xt on zdtest-hdx.localhost first"
+EXTENDED_SKIP_MESSAGE = "install frappe_helpdesk_essentials on zdtest-hdx.localhost first"
 SKIP_MESSAGE = "start zendesk-dummy-pg first: the dummy Zendesk Postgres is not reachable ({})"
 
 
@@ -186,7 +186,7 @@ def source_or_skip() -> Source:
 
 
 def extended_or_skip():
-    """Skip a test of frappe_helpdesk_xt's features on a site without the app."""
+    """Skip a test of frappe_helpdesk_essentials's features on a site without the app."""
     targets.reset()
     if not targets.extended():
         raise unittest.SkipTest(EXTENDED_SKIP_MESSAGE)

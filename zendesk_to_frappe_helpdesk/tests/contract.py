@@ -1,4 +1,4 @@
-"""frappe_helpdesk_xt's rule contract, from sections 1 and 2 of its README.
+"""frappe_helpdesk_essentials's rule contract, from sections 1 and 2 of its README.
 
 It is written independently of the migrator's translation code. Every condition and action the migration
 writes must follow it.
