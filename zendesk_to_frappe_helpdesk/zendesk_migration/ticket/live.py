@@ -28,6 +28,29 @@ from zendesk_to_frappe_helpdesk.zendesk_migration import ledger
 from ..base import insert_ignore
 from .migrate import BATCH_DOCTYPES, TicketMigration, local_datetime, site_ticket_creations
 
+
+def site_updates(ids) -> dict[int, object]:
+    """Each ticket id's last change on the site, as naive UTC, the form the ledger keeps Zendesk's updated_at in."""
+    from datetime import UTC
+    from zoneinfo import ZoneInfo
+
+    from frappe.utils import get_system_timezone
+
+    if not ids:
+        return {}
+    zone = ZoneInfo(get_system_timezone())
+    padding = (frappe.get_meta("HD Ticket").autoname or "").count("#")
+    names = {str(ticket_id) for ticket_id in ids} | {str(ticket_id).zfill(padding) for ticket_id in ids}
+    rows = db.sql(  # nosemgrep
+        "SELECT name, modified FROM `tabHD Ticket` WHERE name IN %(names)s", {"names": tuple(names)}
+    )
+    return {
+        int(name): modified.replace(tzinfo=zone).astimezone(UTC).replace(tzinfo=None)
+        for name, modified in rows
+        if str(name).isdigit() and modified
+    }
+
+
 STEP_TABLE = "tabZendesk Migration Run Step"
 RETRIES = 5
 NAME_CHUNK = 1000
@@ -82,29 +105,38 @@ class LiveTicketMigration(TicketMigration):
     def check_collisions(self) -> bool:
         """Record the slice's tickets that the site already has, and leave them out of the round.
 
-        A ticket with the same creation is this Zendesk ticket, written before: it counts as Migrated. A ticket
-        with another creation is a different ticket that holds the id: this one is Failed, and nothing is
-        overwritten."""
+        A ticket with the same creation is this Zendesk ticket, written before: it counts as Migrated as of the copy
+        that was migrated, which the ledger has, or else the site's last change to the ticket. A newer copy in
+        Zendesk then counts as changed after migration. A ticket with another creation
+        is a different ticket that holds the id: this one is Failed, and nothing is overwritten."""
         with self.postgres_conn.cursor() as cursor:
             cursor.execute(f'SELECT id, created_at FROM "{self.collection_name}"')
             rows = cursor.fetchall()
         local = site_ticket_creations([ticket_id for ticket_id, _ in rows])
-        decided = []
+        found = [ticket_id for ticket_id, created in rows if ticket_id in local]
+        # The ledger's time is Zendesk's, while the site's own changes to a ticket would hide a later Zendesk change.
+        held = {**site_updates(found), **ledger.source_times(found)}
+        decided, newer = [], []
         for ticket_id, created in rows:
             if ticket_id not in local:
                 continue
             same = local[ticket_id] == local_datetime(created)
+            pulled = self.source_updated.get(int(ticket_id))
+            on_site = held.get(int(ticket_id)) if same else pulled
             decided.append(
                 (
                     ticket_id,
                     ledger.MIGRATED if same else ledger.FAILED,
                     "Already on the site" if same else "The site uses this ticket ID for another ticket",
-                    self.source_updated.get(int(ticket_id)),
+                    on_site,
                 )
             )
+            if same and pulled and on_site and pulled > on_site:
+                newer.append((ticket_id, pulled))
         if decided:
             failed = sum(1 for row in decided if row[1] == ledger.FAILED)
             ledger.record(self.run_name, decided)
+            ledger.mark_changed(newer)
             self._count(failed=failed)
             db.commit()  # nosemgrep
             self.failed += failed
@@ -197,6 +229,7 @@ class LiveTicketMigration(TicketMigration):
         self.ensure_intents(
             {row.get(self._intent_field) for row in rows.get("HD Ticket", [])} - {None} if self._intent_field else set()
         )
+        self.ensure_options(rows.get("HD Ticket", []))
         for doctype in BATCH_DOCTYPES:
             if rows.get(doctype):
                 self.bulk_insert(rows[doctype], doctype=doctype)

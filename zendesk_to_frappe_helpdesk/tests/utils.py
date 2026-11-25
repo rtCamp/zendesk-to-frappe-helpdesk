@@ -74,12 +74,17 @@ def norm(value):
 
 
 def mismatches(expected_by_id: dict, actual_by_id: dict) -> dict:
-    """Fields that differ, per id: {id: {field: (expected, actual)}}. Empty when everything matches."""
+    """Fields that differ, per id: {id: {field: (expected, actual)}}. Empty when everything matches.
+
+    A record missing from *actual_by_id* differs whatever is expected of it."""
     differing = {}
     for record_id in sorted(expected_by_id):
         actual = actual_by_id.get(record_id)
+        if actual is None:
+            differing[record_id] = "missing"
+            continue
         for field, value in expected_by_id[record_id].items():
-            actual_value = None if actual is None else norm(actual.get(field))
+            actual_value = norm(actual.get(field))
             if norm(value) != actual_value:
                 differing.setdefault(record_id, {})[field] = (norm(value), actual_value)
     return differing
@@ -202,6 +207,34 @@ class StepTestCase(IntegrationTestCase):
         use_profile(DUMMY_PROFILE)
         cls.src = source_or_skip()
 
+    def run(self, result=None):
+        """Close every export connection a test opened once it ends.
+
+        Step connections stay in a transaction after a read. A failed test's traceback keeps its migration, and so
+        that transaction, alive, and a later test that changes the export, such as dropping an index, would wait
+        on it for ever."""
+        from unittest.mock import patch
+
+        from zendesk_to_frappe_helpdesk.zendesk_migration.base import ZendeskMigrationBase
+
+        opened = []
+        connect = ZendeskMigrationBase.connect_postgres
+
+        def tracked(migration):
+            conn = connect(migration)
+            opened.append(conn)
+            return conn
+
+        try:
+            with patch.object(ZendeskMigrationBase, "connect_postgres", tracked):
+                return super().run(result)
+        finally:
+            for conn in opened:
+                try:
+                    conn.close()
+                except Exception:
+                    pass  # Already closed by the test, or by the step itself.
+
     @staticmethod
     def run_step(migration_class, **kwargs) -> int:
         """Run one migration and return how many errors it logged. A command exits with 1 when this is not 0."""
@@ -241,10 +274,11 @@ def delete_in(doctype, field, values):
 
 def clean_tickets():
     """Delete every ticket and the rows that hang off tickets. Only for scratch sites."""
-    for doctype in ("HD Ticket", "HD Ticket Comment", *((targets.TRIAGE_LOG,) if targets.extended() else ())):
+    for doctype in ("HD Ticket", *((targets.TRIAGE_LOG,) if targets.extended() else ())):
         frappe.db.sql(f"DELETE FROM `tab{doctype}`")  # nosemgrep
     frappe.db.delete("Communication", {"reference_doctype": "HD Ticket"})
-    frappe.db.delete("File", {"attached_to_doctype": ["in", ["HD Ticket", "HD Ticket Comment", "Communication"]]})
+    frappe.db.delete("Comment", {"reference_doctype": "HD Ticket"})
+    frappe.db.delete("File", {"attached_to_doctype": ["in", ["HD Ticket", "Comment", "Communication"]]})
     frappe.db.delete("Tag Link", {"document_type": "HD Ticket"})
     frappe.db.delete("Document Follow", {"ref_doctype": "HD Ticket"})
     frappe.db.delete("ToDo", {"reference_type": "HD Ticket"})
@@ -262,6 +296,8 @@ def clean_agents(src: Source, keep_teams=("Billing",)):
     emails = list(src.agent_users)
     delete_in("Has Role", "parent", emails)
     delete_in("HD Agent", "user", emails)
+    if frappe.db.table_exists("Notification Type Preference"):
+        delete_in("Notification Type Preference", "parent", emails)
     delete_in("Notification Settings", "name", emails)
     delete_in("HD Team Member", "user", emails)
     delete_in("Assignment Rule User", "user", emails)
@@ -292,6 +328,8 @@ def clean_customers(src: Source):
         for start in range(0, len(emails), 1000):
             frappe.db.delete(child, {"parenttype": "Contact", "parent": ["in", emails[start : start + 1000]]})
     delete_in("Contact", "name", emails)
+    if frappe.db.table_exists("Notification Type Preference"):
+        delete_in("Notification Type Preference", "parent", emails)
     delete_in("Notification Settings", "name", emails)
     delete_in("Has Role", "parent", emails)
     delete_in("User", "name", emails)

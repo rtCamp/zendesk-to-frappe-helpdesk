@@ -125,7 +125,11 @@
           "fieldname": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
           "label": {"type": "string"},
           "fieldtype": {"type": "string"},
-          "options": {"type": ["string", "null"]}
+          "options": {"type": ["string", "null"]},
+          "customer_visible": {
+            "description": "An HD Ticket field the ticket's customer can read. Other created ticket fields are for agents only.",
+            "type": "boolean"
+          }
         }
       }
     },
@@ -224,6 +228,9 @@
             "name": {"type": "string"},
             "condition": {"type": "string"},
             "condition_json": {"type": "string"},
+            "unassign_condition": {"type": "string"},
+            "unassign_condition_json": {"type": "string"},
+            "rule": {"description": "How the rule picks an agent.", "enum": ["Round Robin", "Load Balancing"]},
             "priority": {"type": "integer", "minimum": 0},
             "days": {
               "type": "array",

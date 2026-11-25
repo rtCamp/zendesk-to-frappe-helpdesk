@@ -4,6 +4,7 @@ The source is a PostgreSQL export, or the Zendesk account that a pull reads.
 """
 
 import os
+import re
 
 import frappe
 from frappe import _
@@ -128,10 +129,22 @@ def read() -> dict:
 def save(values: dict) -> dict:
     """Save the editable settings. An empty secret keeps the stored one."""
     doc = settings()
+    # A run in progress, paused too, reads the source and mode it started with, and the page follows it by them.
+    switched = [
+        field for field in ("source", "migration_mode") if field in values and values[field] != getattr(doc, field)
+    ]
+    if switched:
+        from zendesk_to_frappe_helpdesk.connector import jobs
+
+        if jobs.busy():
+            raise ConnectorError(_("A run or a reset is in progress: finish it before changing the source or mode."))
     for field in EDITABLE:
         if field in values and not (field in SECRETS and not values[field]):
             doc.set(field, values[field])
-    if doc.batch_size and not MIN_BATCH <= int(doc.batch_size) <= MAX_BATCH:
+    # The schema goes into the connection's options, where a space would add options of its own.
+    if doc.schema and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", doc.schema):
+        raise ConnectorError(_("The schema must be a plain name: letters, digits and underscores."))
+    if doc.batch_size and not (str(doc.batch_size).isdigit() and MIN_BATCH <= int(doc.batch_size) <= MAX_BATCH):
         raise ConnectorError(_("Tickets per batch must be between {0} and {1}.").format(MIN_BATCH, MAX_BATCH))
     doc.save()
     return read()

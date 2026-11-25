@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 import frappe
 from psycopg2 import sql
 
-from .base import ZendeskMigrationBase
+from .base import NOTE, ZendeskMigrationBase
 from .profile import active_profile
 
 PAGE = 200  # Comments with attachments per page
@@ -80,7 +80,7 @@ class AttachmentMigration(ZendeskMigrationBase):
         """
         items = []
         for comment_id, ticket_id, public, attachments in comments:
-            doctype = "Communication" if public else "HD Ticket Comment"
+            doctype = "Communication" if public else NOTE
             for attachment in attachments:
                 key = attachment.get("id")
                 items.append(
@@ -97,15 +97,12 @@ class AttachmentMigration(ZendeskMigrationBase):
                     }
                 )
         tickets = {
-            (doctype, row.name): row.ticket
-            for doctype, ticket_field in (
-                ("Communication", "reference_name"),
-                ("HD Ticket Comment", "reference_ticket"),
-            )
+            (doctype, row.name): row.reference_name
+            for doctype in ("Communication", NOTE)
             for row in frappe.get_all(
                 doctype,
                 {"name": ["in", [item["docname"] for item in items if item["doctype"] == doctype] or [""]]},
-                ["name", f"{ticket_field} as ticket"],
+                ["name", "reference_name"],
             )
         }
         present = set(frappe.get_all("File", {"name": ["in", [item["name"] for item in items] or [""]]}, pluck="name"))
@@ -152,7 +149,7 @@ class AttachmentMigration(ZendeskMigrationBase):
     def save(self, item: dict, content: bytes) -> int:
         """Save one attachment as a File on its comment through Frappe, so the site's storage takes it.
 
-        With ticket_file_copies, a copy is listed on its ticket too. Returns the number of Files saved.
+        With ticket_file_copies, a public reply's file is listed on its ticket too. Returns the number of Files saved.
         """
         frappe.db.savepoint("attachment")
         try:
@@ -166,7 +163,8 @@ class AttachmentMigration(ZendeskMigrationBase):
                     "content": content,
                 }
             ).insert(ignore_permissions=True, set_name=item["name"])
-            if self.ticket_file_copies:
+            if self.ticket_file_copies and item["doctype"] != NOTE:
+                # An internal note's file gets no copy: the ticket's customer could read it there.
                 # The copy points at the same stored file and is written as a row like the comment's, as linked
                 # Files are. An insert would rename it, because its name is already taken in the folder.
                 copy = frappe.get_doc(
@@ -192,7 +190,7 @@ class AttachmentMigration(ZendeskMigrationBase):
             frappe.db.rollback(save_point="attachment")
             self.fail(item, error)
             return 0
-        return 2 if self.ticket_file_copies else 1
+        return 2 if self.ticket_file_copies and item["doctype"] != NOTE else 1
 
     def fail(self, item: dict, reason: Exception):
         self._logger.error(

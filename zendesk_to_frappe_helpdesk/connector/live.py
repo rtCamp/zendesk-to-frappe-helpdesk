@@ -199,7 +199,7 @@ def preflight() -> dict:
 
 def sample_tickets() -> list[str]:
     """Helpdesk's own sample tickets, which hold low ticket IDs that a Zendesk account uses too."""
-    return frappe.get_all("HD Ticket", {"subject": runs.SAMPLE_TICKET_SUBJECT}, pluck="name")
+    return frappe.get_all("HD Ticket", runs.SAMPLE_TICKET, pluck="name")
 
 
 def delete_sample_tickets() -> dict:

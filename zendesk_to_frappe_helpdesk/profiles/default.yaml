@@ -85,6 +85,10 @@ teams:
     # The same wording Helpdesk uses for the rule it creates for a new team.
     condition: "status == 'Open' and agent_group == '{team}'"
     condition_json: '[["status","==","Open"],"and",["agent_group","==","{team}"]]'
+    # A ticket moved to another team leaves the rotation, as in Helpdesk's own rule.
+    unassign_condition: "agent_group != '{team}'"
+    unassign_condition_json: '[["agent_group","!=","{team}"]]'
+    rule: Round Robin
     priority: 1
     days: [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday]
     disable_without_members: true

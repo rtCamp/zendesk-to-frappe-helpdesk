@@ -1,11 +1,13 @@
 import hashlib
 import json
+import re
 from contextlib import contextmanager
 from typing import Any, ClassVar
 
 import frappe
 from frappe.contacts.doctype.address.address import make_autoname
 
+from zendesk_to_frappe_helpdesk.zendesk_migration import targets
 from zendesk_to_frappe_helpdesk.zendesk_migration.csv_generator import CSVGenerator
 from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, get_logger, plain, read_config
 
@@ -16,8 +18,13 @@ INSERT_MAX_ROWS = 1000
 HASH_POOL_SIZE = 50000  # Record names generated at a time: a pool is cheaper than one hash per record.
 
 
-# Values the migration sanitised itself before the insert: comment HTML. Sanitising it again only costs time.
-SANITISED = {("Communication", "content"), ("HD Ticket Comment", "content")}
+# Helpdesk keeps a ticket's internal notes as core Comments of type "Comment" that reference the ticket.
+NOTE = "Comment"
+NOTE_FILTERS = {"reference_doctype": "HD Ticket", "comment_type": "Comment"}
+
+# Values the migration sanitised itself before the insert: comment HTML, and a macro's response, which the macro
+# step checks as stored. Sanitising them again only costs time.
+SANITISED = {("Communication", "content"), (NOTE, "content"), (targets.MACRO, targets.MACRO_FIELDS["response"])}
 # Columns that hold a document's name, matched exactly wherever the name is used.
 NAME_COLUMNS = {"name", "parent", "_user_tags"}
 NAME_FIELDTYPES = {"Link", "Dynamic Link"}
@@ -25,6 +32,28 @@ NAME_FIELDTYPES = {"Link", "Dynamic Link"}
 LIMITED_FIELDTYPES = {"Data", "Select"}
 # Fields Frappe stores as typed, and structured values that are not HTML.
 KEPT_FIELDTYPES = {"Attach", "Attach Image", "Barcode", "Code", "JSON"}
+
+
+def note_row(name: str, ticket: str, author: str, author_name: str, content: str, created) -> dict:
+    """The Comment row for one internal note on a ticket, as Helpdesk's own comment box writes it."""
+    return {
+        "name": name,
+        "doctype": NOTE,
+        "comment_type": "Comment",
+        "comment_email": author,
+        "comment_by": author_name,
+        "content": content,
+        "reference_doctype": "HD Ticket",
+        "reference_name": ticket,
+        "owner": author,
+        "modified_by": author,
+        "creation": created,
+        "modified": created,
+    }
+
+
+IFNULL_CALL = re.compile(r"ifnull\(", re.IGNORECASE)
+IDENTIFIER = re.compile(r"\w+")
 
 
 def insert_ignore(doctype: str, fields: list[str], values: list[list]):
@@ -37,11 +66,16 @@ def insert_ignore(doctype: str, fields: list[str], values: list[list]):
 
     if not values:
         return
+    if bad := [field for field in fields if not IDENTIFIER.fullmatch(field)]:
+        raise ValueError(f"Not a column name: {', '.join(bad)}")
     values = safe_values(doctype, fields, values)
     head = "INSERT IGNORE INTO `tab{}` ({}) VALUES ".format(doctype, ", ".join(f"`{field}`" for field in fields))
     chunk, size = [], 0
     for row in values:
         rendered = "(" + ",".join(escape_item(_sql_value(value), "utf8mb4") for value in row) + ")"
+        # frappe.db.sql rewrites "ifnull(" to "coalesce(" anywhere in a statement, inside these values too.
+        # MariaDB reads "\(" in a string as "(", so the stored text stays as it was.
+        rendered = IFNULL_CALL.sub(lambda match: match.group(0)[:-1] + "\\(", rendered)
         rendered_bytes = len(rendered.encode("utf-8"))
         if chunk and (len(chunk) >= INSERT_MAX_ROWS or size + rendered_bytes > INSERT_MAX_BYTES):
             frappe.db.sql(head + ",".join(chunk))  # nosemgrep
@@ -159,6 +193,23 @@ class ZendeskMigrationBase:
         for key, value in kwargs.items():
             setattr(self, key, value)
         self._keyset_after: dict = {}
+
+    def _prefetch_group_ids(self):
+        """Load the export's groups once, as Zendesk group id -> team name, in group_id_map."""
+        from psycopg2 import sql
+
+        from zendesk_to_frappe_helpdesk.zendesk_migration.utils import team_names
+
+        with self.postgres_conn.cursor() as cursor:
+            cursor.execute(sql.SQL("SELECT id, name FROM {}").format(sql.Identifier(self.group_collection_name)))
+            self.group_id_map = team_names(cursor.fetchall())
+
+    def left_out(self, item: str):
+        """Note something the target cannot hold as it is, in the step's left_out_items: logged once, listed by
+        `plan`."""
+        if item not in self.left_out_items:
+            self.left_out_items.append(item)
+            self._logger.warning("Left out: %s", item)
 
     @staticmethod
     def deterministic_name(kind: str, *parts) -> str:

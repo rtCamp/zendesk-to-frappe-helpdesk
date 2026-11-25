@@ -8,9 +8,19 @@ import frappe
 from frappe.commands import get_site, pass_context
 from rich.logging import RichHandler
 
-# An email a User can be named by has no spaces, one "@", and a dot in the domain. A user whose email does
-# not match is left out and listed by the plan, never repaired by guess.
-EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+# An email a User can be named by: one Frappe accepts (frappe.utils.EMAIL_MATCH_PATTERN, ASCII only), whole. A User,
+# a Contact and a ticket's requester hold one, and a save refuses any other, so an address Zendesk allows but Frappe
+# does not counts as none. A user whose email does not match is left out and listed by the plan, never repaired by
+# guess.
+EMAIL_PATTERN = (
+    r"^[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+(\.[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+    r"@([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$"
+)
+# The same pattern inside a SQL string literal, its characters spelt as regex escapes where SQL would read them: "%"
+# as a query parameter, "'" as the string's end, and braces as psycopg2's sql.SQL().format placeholders.
+SQL_EMAIL_PATTERN = "".join(
+    {"%": r"\x25", "'": r"\x27", "{": r"\x7b", "}": r"\x7d"}.get(character, character) for character in EMAIL_PATTERN
+)
 EMAIL_LENGTH = 140  # a User is named by its email, and Frappe's names hold 140 characters
 
 
@@ -26,7 +36,7 @@ def name_parts(name: str | None) -> tuple[str, str]:
 
 def email_ok(column: str) -> str:
     """SQL condition: *column* holds an email valid_email() accepts."""
-    return f"coalesce({column} ~ '{EMAIL_PATTERN}' AND length({column}) <= {EMAIL_LENGTH}, false)"
+    return f"coalesce({column} ~ '{SQL_EMAIL_PATTERN}' AND length({column}) <= {EMAIL_LENGTH}, false)"
 
 
 def init_site_context(function):
@@ -83,10 +93,11 @@ TAG = re.compile(r"<[^<>]*>")
 def plain(text: str) -> str:
     """*text* without markup, for a document name or a value a Link holds: tags go, then any stray angle bracket.
 
-    Desk shows names and link titles as HTML, so a name from Zendesk must carry no markup. A name is matched
-    exactly wherever it is used, so every step, the plan and the reconciliation clean it with this one function.
+    Desk shows names and link titles as HTML, so a name from Zendesk must carry no markup. Frappe trims a name and
+    a link value, so one with surrounding whitespace would never match: that goes too. A name is matched exactly
+    wherever it is used, so every step, the plan and the reconciliation clean it with this one function.
     """
-    return TAG.sub("", text).translate(MARKUP)
+    return TAG.sub("", text).translate(MARKUP).strip()
 
 
 def clip(text, length: int = NAME_LENGTH) -> str:
@@ -137,6 +148,58 @@ def collation_keys(names) -> dict[str, bytes]:
 def ticket_type_title(value: str) -> str:
     """HD Ticket Type / Subtype name for a Zendesk dropdown value: "payout_delay" -> "Payout Delay"."""
     return value.replace("_", " ").strip().title() if isinstance(value, str) else value
+
+
+def ticket_tags(tags) -> list[str]:
+    """A ticket's tags as Helpdesk can hold them: each cut to a Tag's name length, empty ones and repeats left out.
+
+    Zendesk allows longer tags than a Tag's name holds, and a tag names its Tag, so it loses any markup.
+    Reset, rules and macros clean them the same way, so each names the Tag a ticket carries."""
+    return [tag for tag in dict.fromkeys(plain(str(tag))[:NAME_LENGTH] for tag in tags or [] if tag) if tag]
+
+
+NO_SUBJECT = "(no subject)"
+
+
+def ticket_subject(subject, description) -> str:
+    """A ticket's subject as Helpdesk needs one, which a ticket cannot be saved without: Zendesk's own, or else the
+    first line of the ticket's description, cut to a subject's length."""
+    from frappe.utils import strip_html_tags
+
+    if subject and str(subject).strip():
+        return str(subject)[:NAME_LENGTH]
+    lines = (line.strip() for line in strip_html_tags(str(description or "")).splitlines())
+    return (next((line for line in lines if line), "") or NO_SUBJECT)[:NAME_LENGTH]
+
+
+def placeholder_email(user_id) -> str:
+    """The address of a Zendesk user who has none: Frappe accepts it as an email, and nothing can reach it."""
+    return f"zendesk-user-{user_id if user_id is not None else 'unknown'}@example.invalid"
+
+
+def requester_email(email, requester_id) -> str:
+    """A ticket's raised_by: its requester's email, or a placeholder when Zendesk gives none Frappe accepts.
+
+    raised_by must be a valid email for the ticket to be saved, and Helpdesk fills an empty one with whoever saves
+    the ticket next, so it is never left empty."""
+    return email if valid_email(email) else placeholder_email(requester_id)
+
+
+def helpdesk_tag_fields() -> dict:
+    """The fields Helpdesk sets on a Tag it creates, so its tag picker lists the tag, for those the site has."""
+    meta = frappe.get_meta("Tag")
+    return {field: value for field, value in (("app", "helpdesk"), ("color", "Gray")) if meta.has_field(field)}
+
+
+def insert_tags(tags) -> None:
+    """Create a Tag, named by the tag itself, for each of *tags* the site does not have, as Helpdesk creates one."""
+    extra = helpdesk_tag_fields()
+    frappe.db.bulk_insert(
+        "Tag",
+        fields=["name", *extra],
+        values=[[tag, *extra.values()] for tag in sorted(tags)],
+        ignore_duplicates=True,
+    )
 
 
 def ensure_ticket_type(title: str, dry_run: bool = False) -> str:

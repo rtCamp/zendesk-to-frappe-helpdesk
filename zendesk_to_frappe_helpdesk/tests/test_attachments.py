@@ -62,7 +62,15 @@ class TestAttachmentCopy(StepTestCase):
                 "reference_name": TICKET,
             }
         ).db_insert()
-        frappe.get_doc({"doctype": "HD Ticket Comment", "name": "910002", "reference_ticket": TICKET}).db_insert()
+        frappe.get_doc(
+            {
+                "doctype": "Comment",
+                "name": "910002",
+                "comment_type": "Comment",
+                "reference_doctype": "HD Ticket",
+                "reference_name": TICKET,
+            }
+        ).db_insert()
         self.conn = connect(readonly=False, adapted=False)
         self.conn.cursor().execute(
             f"""CREATE TEMP TABLE t_comments AS SELECT * FROM (VALUES

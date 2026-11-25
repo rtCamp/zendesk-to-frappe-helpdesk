@@ -15,7 +15,7 @@ records.
 
 ## Requirements
 
-- Frappe 16 on Python 3.14, with `helpdesk` installed. `frappe_helpdesk_essentials` is optional.
+- Frappe 16 on Python 3.14, with Helpdesk 16.2 or a later 16.x. `frappe_helpdesk_essentials` is optional.
 - A Zendesk admin email and API token, or the export in PostgreSQL.
 - The site's scheduler on, and a worker on the `long` queue.
 - A backup of the site: `bench --site $SITE backup --with-files`. Try it on a scratch site first.
@@ -49,8 +49,8 @@ Zendesk is reported, not applied. Tickets waiting for a value the mapping lacks 
 
 Pulls, runs and resets are background jobs. They survive the page closing, worker restarts and Zendesk's rate
 limits, and the scheduler resumes them. **Reset the site** (in the sidebar) deletes what a migration of the
-connected source wrote, so the site can be migrated again. It keeps the System Managers, the teams the site already
-had, the mapping and the run history.
+connected source wrote, so the site can be migrated again. It keeps the System Managers, the tickets, users and teams
+the site already had, the mapping and the run history.
 
 ## Migrate from the command line
 
@@ -81,17 +81,19 @@ bench --site $SITE zendesk-to-frappe-helpdesk reconcile            # compare the
 ```
 
 `apply` refuses a plan that was edited, or whose site or source changed since. It then checks it wrote what the plan
-counted. The steps run in this order, and each can also be run on its own (`<group> run`, with `--dry-run`):
+counted. The steps run in this order. Each one after the first can also be run on its own, with `--dry-run`:
 
-1. `tag`
-2. `user migrate-agents` (users, agents, teams)
-3. `user migrate-customers`
-4. `trigger-category`, `trigger`, `automation`, `macros` (Frappe Helpdesk Essentials)
-5. `ticket run` (tickets, comments, tags, followers, assignments)
-6. `ticket attachments`
-7. `views`
+1. The profile's `create_fields`, the custom fields the migration needs. This step has no command of its own.
+2. `tag`
+3. `user migrate-agents` (users, agents, teams)
+4. `user migrate-customers`
+5. `trigger-category run`, `trigger run`, `automation run`, `macros run` (Frappe Helpdesk Essentials)
+6. `ticket run` (tickets, comments, tags, followers, assignments)
+7. `ticket attachments`
+8. `views run`
 
-Re-running a step adds nothing: records are named after their Zendesk ids. Migrated triggers and automations start
+Re-running a step adds nothing: tickets are named after their Zendesk ids, users and contacts after their email, and
+other records after their Zendesk ids too, so a second run finds them. Migrated triggers and automations start
 disabled. Turn them on after the switch with `trigger activate` and `automation activate`.
 
 ## What migrates
@@ -103,14 +105,17 @@ disabled. Turn them on after the switch with `trigger activate` and `automation 
 | View team restrictions, AI triage and intents, extended ticket timestamps | listed as skipped | yes |
 
 - Nothing is approximated. A trigger or automation with any condition or action Helpdesk cannot express exactly is
-  left out whole. A view whose filters cannot be kept goes to manual review. The plan lists each one with its
-  reason.
-- Tickets keep their Zendesk ids. Helpdesk's sample ticket uses id 1, so delete it first (the Review step offers
-  to), or set `--on-collision skip`.
+  left out whole, and so is a macro Helpdesk would refuse, such as one that clears every tag or whose response uses
+  Liquid that Helpdesk's templates cannot read. A view whose filters cannot be kept goes to manual review. The plan
+  lists each one with its reason.
+- Tickets keep their Zendesk ids. Helpdesk's sample ticket, "Welcome to Helpdesk", is ticket 1 (`0001`), so delete
+  it first (the Review step offers to), or set `--on-collision skip`.
 - Attachments are copied into the site's own storage. Set `attachments.file_url` to link files you placed
   elsewhere instead.
-- Turn off Frappe Helpdesk Essentials' "auto triage on create" during the migration: it would re-triage every migrated
-  ticket.
+- A ticket field the migration creates is for agents only, unless Zendesk showed the field to end users. Helpdesk
+  returns every field a customer may read to the ticket's customer, whatever the ticket form shows.
+- No plan is made while Frappe Helpdesk Essentials' "auto triage on create" is on. Turn it off for the migration:
+  migrated tickets would otherwise be sent to the AI provider and their Zendesk triage overwritten.
 
 ## Going live
 
@@ -132,12 +137,12 @@ If anything fails before the switch, restore the backup and unfreeze Zendesk.
 |---|---|
 | `discover`, `init`, `profile` | Inventory the source, build a profile, print the profile in effect |
 | `plan`, `approve`, `apply`, `reconcile` | The planned migration (above) |
-| `<group> run` for `tag`, `user`, `trigger-category`, `trigger`, `automation`, `macros`, `ticket`, `views` | Run one step. Shared options: `--start`, `--limit` (page size), `--dry-run` |
+| `<group> run` for `tag`, `trigger-category`, `trigger`, `automation`, `macros`, `ticket`, `views`; `user migrate-agents`, `user migrate-customers` | Run one step. Shared options: `--start`, `--limit` (page size), `--dry-run` |
 | `ticket run --workers N` | Load tickets in N parallel background jobs (needs N `long` workers). Resumes from its checkpoint after a crash. |
 | `ticket attachments`, `ticket run-missing`, `ticket restore-indexes` | Copy attachments, backfill with Helpdesk-assigned ids, rebuild indexes a killed load dropped |
 | `trigger activate`, `automation activate` | Enable the rules that are active in Zendesk |
 | `source index`, `source stage` | Index a PostgreSQL export, or copy it into a DuckDB file |
-| `<group> clean` | Delete that group's data. Runs only on sites listed in `clean_sites` under `[migration]` in `config.toml` |
+| `<group> clean` for the groups above; `user clean-agents`, `user clean-customers` | Delete that group's data. Runs only on sites listed in `clean_sites` under `[migration]` in `config.toml` |
 
 Every command exits non-zero when it logged an error. Errors are also written to `migration_errors_*.csv` in the
 site folder.

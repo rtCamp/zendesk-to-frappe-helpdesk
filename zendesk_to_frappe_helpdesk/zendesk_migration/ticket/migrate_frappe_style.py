@@ -4,7 +4,7 @@ migrate.py names each ticket by its Zendesk id. This migrator calls frappe.get_d
 Frappe assigns the next sequential id and no insert collides with a ticket already on the site.
 
 Every migrated ticket gets a new Frappe-assigned id and an internal comment that names the source Zendesk
-ticket. The Zendesk to Frappe id mapping is appended to a JSONL file. Communications, HD Ticket Comments
+ticket. The Zendesk to Frappe id mapping is appended to a JSONL file. Communications, Comments
 and attachment Files are still bulk-inserted for speed. With frappe_helpdesk_essentials, the AI triage is written
 on the ticket itself.
 
@@ -21,8 +21,10 @@ from frappe.utils import get_site_path, now_datetime
 from rich.progress import Progress
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration.base import NOTE, insert_ignore, note_row
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import requester_email
 
-from .migrate import RATING_MAP, TicketMigration, triage_fields
+from .migrate import RATING_MAP, TicketMigration, feedback_text, triage_fields
 
 ID_MAP_FILENAME = "zendesk_ticket_id_map.jsonl"
 
@@ -65,9 +67,7 @@ class TicketFrappeStyleMigration(TicketMigration):
         The source comment is committed with its ticket and named by the Zendesk id, so it finds the ticket.
         A recovered mapping is logged, and the ticket is not inserted a second time.
         """
-        frappe_name = db.get_value(
-            "HD Ticket Comment", self.deterministic_name("source", zendesk_id), "reference_ticket"
-        )
+        frappe_name = db.get_value(NOTE, self.deterministic_name("source", zendesk_id), "reference_name")
         if not frappe_name:
             return None
         if not self.dry_run:
@@ -90,12 +90,14 @@ class TicketFrappeStyleMigration(TicketMigration):
         """Insert one ticket with frappe.get_doc().insert() and return (zendesk_id, new_frappe_name).
 
         'name' is removed from frappe_doc so Frappe assigns the next sequential id. Frappe's insert()
-        overwrites creation, modified and owner, so they are set again afterwards with db.set_value.
+        overwrites creation, modified and owner, and Helpdesk's own insert sets a new ticket's status, so they are
+        set again afterwards with db.set_value. The assignee gets their ToDo as `ticket run` writes it.
         """
         zendesk_id = str(frappe_doc.pop("name"))
         original_creation = frappe_doc.pop("creation", None)
         original_modified = frappe_doc.pop("modified", None)
         original_owner = frappe_doc.get("owner")
+        assigned = json.loads(frappe_doc.get("_assign") or "[]")
 
         doc = frappe.get_doc({**frappe_doc, "doctype": self.doctype})
         doc.flags.ignore_validate = True
@@ -107,16 +109,25 @@ class TicketFrappeStyleMigration(TicketMigration):
         doc.create_communication_via_contact = lambda *_, **__: None
         # Helpdesk sends the requester an acknowledgement email for a new ticket unless initial_sync is set.
         # A migrated ticket is not a new request.
-        initial_sync = frappe.flags.initial_sync
-        frappe.flags.initial_sync = True
+        # Frappe's assignment rules skip what a patch writes. A migrated ticket keeps its Zendesk assignee, and must
+        # not be handed to a team's rotation, which would also notify the agent.
+        initial_sync, in_patch = frappe.flags.initial_sync, frappe.flags.in_patch
+        frappe.flags.initial_sync = frappe.flags.in_patch = True
         try:
             doc.insert(ignore_permissions=True)
         finally:
-            frappe.flags.initial_sync = initial_sync
+            frappe.flags.initial_sync, frappe.flags.in_patch = initial_sync, in_patch
 
         new_name = str(doc.name)
+        times = {"creation": original_creation, "modified": original_modified}
+        if assigned and (todo := self.get_assignee_doc(assigned[0], new_name, times)):
+            self.bulk_insert([todo], doctype="ToDo")
 
-        timestamp_updates: dict = {}
+        # Frappe's insert keeps neither the status Helpdesk sets nor the assignee list, so both are written as
+        # `ticket run` writes them.
+        timestamp_updates: dict = {
+            field: frappe_doc[field] for field in ("status", "status_category", "_assign") if frappe_doc.get(field)
+        }
         if original_creation:
             timestamp_updates["creation"] = original_creation
         if original_modified:
@@ -128,21 +139,28 @@ class TicketFrappeStyleMigration(TicketMigration):
 
         return zendesk_id, new_name
 
+    def insert_communications(self, rows: dict[str, list[dict]]) -> None:
+        """Insert one ticket's Communications, notes and Files, and raise on any failure.
+
+        The ticket and its rows then roll back together and a later run retries it, rather than committing the
+        ticket without the rows that failed, which no later run would add."""
+        for doctype in ("Communication", NOTE, "File"):
+            if batch := rows.get(doctype):
+                fields = sorted({key for record in batch for key in record if key != "doctype"})
+                insert_ignore(doctype, fields, [[record.get(field) for field in fields] for record in batch])
+
     def _add_source_comment(self, ticket_name: str, zendesk_id: str) -> None:
         """Add an internal comment on the ticket that records the source Zendesk ticket id."""
-        comment = {
+        comment = note_row(
             # Named by the Zendesk id, so a run that stopped before logging the id mapping finds the ticket.
-            "name": self.deterministic_name("source", zendesk_id),
-            "doctype": "HD Ticket Comment",
-            "modified_by": session.user,
-            "owner": session.user,
-            "content": f"<p>Migrated from Zendesk ticket <strong>#{zendesk_id}</strong></p>",
-            "creation": now_datetime(),
-            "modified": now_datetime(),
-            "commented_by": session.user,
-            "reference_ticket": ticket_name,
-        }
-        self.bulk_insert([comment], doctype="HD Ticket Comment")
+            self.deterministic_name("source", zendesk_id),
+            ticket_name,
+            session.user,
+            frappe.utils.get_fullname(session.user),
+            f"<p>Migrated from Zendesk ticket <strong>#{zendesk_id}</strong></p>",
+            now_datetime(),
+        )
+        self.bulk_insert([comment], doctype=NOTE)
 
     def _build_single_ticket_docs(
         self,
@@ -163,6 +181,7 @@ class TicketFrappeStyleMigration(TicketMigration):
         assigned_to = doc.get("assignee")
         owner = doc.get("submitter") or session.user
         requester = doc.get("requester")
+        requester_id = doc.get("_zd_requester_id")
 
         triage = triage_fields(doc.get("_zd_triage") or {}) if targets.extended() else {}
         satisfaction = doc.get("_zd_satisfaction")
@@ -174,6 +193,7 @@ class TicketFrappeStyleMigration(TicketMigration):
             "assignee",
             "submitter",
             "requester",
+            "_zd_requester_id",
             "_zd_tags",
             "_zd_followers",
             "_zd_triage",
@@ -194,7 +214,7 @@ class TicketFrappeStyleMigration(TicketMigration):
             "subject": doc.get("subject", ""),
             "customer": customer,
             "contact": requester if customer else None,
-            "raised_by": requester,
+            "raised_by": requester_email(requester, requester_id),
             "_assign": json.dumps([assigned_to]) if assigned_to else None,
             "last_customer_response": self.last_customer_response(comments or []),
             **triage,
@@ -204,7 +224,7 @@ class TicketFrappeStyleMigration(TicketMigration):
             rating = RATING_MAP.get(ticket_rating.get("score"))
             if rating is not None:
                 frappe_doc["feedback_rating"] = rating
-                frappe_doc["feedback_extra"] = f"{ticket_rating.get('reason', '')}: {ticket_rating.get('comment', '')}"
+                frappe_doc["feedback_extra"] = feedback_text(ticket_rating)
 
         self.apply_metric_fields(frappe_doc, matrix_map.get(zendesk_id, []))
         if self._extended:
@@ -291,6 +311,7 @@ class TicketFrappeStyleMigration(TicketMigration):
                     )
                     self.ensure_intents({frappe_doc.get(targets.TRIAGE_FIELDS["intent"])} - {None})
                     self.ensure_ticket_types({frappe_doc.get("ticket_type")} - {None, ""})
+                    self.ensure_options([frappe_doc])
 
                     try:
                         self._logger.info("Inserting Zendesk ticket #%s ...", zendesk_id)

@@ -75,7 +75,7 @@
     <Checkbox
       v-if="S.storage && !dataPulled"
       v-model="S.storageAgreed"
-      :label="`I understand the pull keeps about ${size(S.storage.needed)} on this site's disk`"
+      :label="`I understand the pull keeps about ${roughSize(S.storage.needed)} on this site's disk`"
     />
   </section>
 
@@ -92,7 +92,7 @@
         variant="solid"
         icon-left="lucide-play"
         label="Pull and migrate"
-        :disabled="!!S.busy || anyLive || !locked || !ready"
+        :disabled="!!S.busy || anyBusy || !locked || !ready"
         @click="openLive"
       />
     </div>
@@ -121,19 +121,18 @@
 <script setup>
 import { Button, Checkbox, TextInput } from "frappe-ui";
 import { computed } from "vue";
-import { S, actions, anyLive, dataPulled, fmt, go, liveRun, locked, pullLive, reachable, together } from "../connector";
+import { actions, anyBusy, dataPulled, fmt, go, liveRun, locked, pullLive, reachable, roughSize, S, together } from "../connector";
 import LivePanel from "./LivePanel.vue";
 import PullPanel from "./PullPanel.vue";
 import StepNav from "./StepNav.vue";
 
-const size = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round((bytes || 0) / 1e6))} MB`);
 
 const facts = computed(() => [
   ["Tickets (Zendesk's count)", fmt(S.storage.tickets)],
   ["Users (Zendesk's count)", fmt(S.storage.users)],
-  ["Needed, roughly", size(S.storage.needed)],
-  ["Free on this site's disk", size(S.storage.free)],
-  ["Pulled files already kept", size(S.storage.files)],
+  ["Needed, roughly", roughSize(S.storage.needed)],
+  ["Free on this site's disk", roughSize(S.storage.free)],
+  ["Pulled files already kept", roughSize(S.storage.files)],
 ]);
 const short = computed(() => !!S.storage && !dataPulled.value && S.storage.free < S.storage.needed);
 const ready = computed(() => dataPulled.value || (!!S.storage && S.storageAgreed));
@@ -149,7 +148,7 @@ const MODES = [
       "when pulled; one that changes later keeps that earlier state.",
   ],
 ];
-const modeBlocked = computed(() => !!S.busy || anyLive.value);
+const modeBlocked = computed(() => !!S.busy || anyBusy.value);
 
 // The batch size is kept within what the server accepts, and saved only when it changed.
 const limits = computed(() => S.server.settings.batch_limits);

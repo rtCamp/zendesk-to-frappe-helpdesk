@@ -14,6 +14,8 @@ class TestSourceIndex(StepTestCase):
         migration = SourceIndexMigration()
         self.expected = {f"zdm_{table}_{'_'.join(columns)}"[:63] for table, columns in migration.targets()}
         with migration.postgres_conn.cursor() as cursor:
+            # Fail rather than wait for ever when another session still reads the tables.
+            cursor.execute("SET LOCAL lock_timeout = '60s'")
             for name in self.expected:
                 cursor.execute(sql.SQL("DROP INDEX IF EXISTS {}").format(sql.Identifier(name)))
         migration.postgres_conn.commit()

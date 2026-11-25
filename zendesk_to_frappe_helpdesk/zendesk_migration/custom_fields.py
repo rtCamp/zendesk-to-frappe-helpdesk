@@ -48,10 +48,24 @@ def created_fieldtype(zendesk_type: str | None) -> str:
     return CREATED_FIELDTYPES.get(zendesk_type, DEFAULT_FIELDTYPE)
 
 
+def stored_text(value, length: int | None = None):
+    """Text as a ticket's drop-down or short field keeps it: cleaned as the raw insert cleans text, then trimmed as
+    a save trims a drop-down value. Anything but text is kept."""
+    from .base import safe_text
+    from .utils import NAME_LENGTH
+
+    if not isinstance(value, str):
+        return value
+    return safe_text(value, length=length or NAME_LENGTH).strip()
+
+
 def definition(field_type: str | None, options, key: str | None = None) -> dict:
-    """What writing a field's values needs: its type, key, and each drop-down option's label by value."""
+    """What writing a field's values needs: its type, key, and each drop-down option's label by value.
+
+    A label is kept as a ticket stores it, so the options of a field created for it hold the values tickets have.
+    """
     labels = {
-        option.get("value"): option.get("name")
+        option.get("value"): stored_text(option.get("name"))
         for option in options or []
         if isinstance(option, dict) and option.get("value")
     }
@@ -64,6 +78,15 @@ def definitions(cursor, table: str = "zendesk_ticket_fields") -> dict[str, dict]
     return {
         str(field_id): definition(field_type, options, key) for field_id, field_type, key, options in cursor.fetchall()
     }
+
+
+def portal_field_ids(cursor, table: str = "zendesk_ticket_fields") -> set[str]:
+    """Ids of the ticket fields Zendesk shows end users in its portal. A source without the flag shows none."""
+    cursor.execute(sql.SQL("SELECT * FROM {} LIMIT 0").format(sql.Identifier(table)))
+    if "visible_in_portal" not in {column[0] for column in cursor.description or ()}:
+        return set()
+    cursor.execute(sql.SQL("SELECT id, visible_in_portal FROM {}").format(sql.Identifier(table)))
+    return {str(field_id) for field_id, visible in cursor.fetchall() if visible in (True, 1, "true", "1")}
 
 
 def rule_fields(cursor, table: str = "zendesk_ticket_fields") -> dict[str, dict]:
@@ -96,6 +119,47 @@ def ticket_value(field: dict | None, value):
     if field.get("type") == "checkbox":
         return 1 if value in (True, 1, "1", "true") else 0
     return labels.get(value, value)
+
+
+def missing_options(df, values) -> list[str]:
+    """The *values* a drop-down field *df* lacks, as the ticket stores them and Frappe compares them on save."""
+    if not df or df.fieldtype != "Select":
+        return []
+    options = set((df.options or "").split("\n"))
+    stored = {stored_text(str(value), df.length) for value in values if value not in (None, "")}
+    return sorted(stored - options - {""})
+
+
+def add_select_options(doctype: str, fieldname: str, values) -> list[str]:
+    """Add to a drop-down field the *values* it lacks, so a record that holds one still saves. Returns those added.
+
+    Zendesk keeps a ticket's value after the option is removed from its field, and Frappe refuses to save a
+    record whose drop-down value is not an option.
+    """
+    df = frappe.get_meta(doctype).get_field(fieldname)
+    new = missing_options(df, values)
+    if not new:
+        return []
+    options = "\n".join([*(df.options or "").split("\n"), *new])
+    custom = frappe.db.get_value("Custom Field", {"dt": doctype, "fieldname": fieldname})
+    overridden = frappe.db.exists(
+        "Property Setter", {"doc_type": doctype, "field_name": fieldname, "property": "options"}
+    )
+    if custom and not overridden:
+        frappe.db.set_value("Custom Field", custom, "options", options, update_modified=False)
+    else:
+        frappe.make_property_setter(
+            {
+                "doctype": doctype,
+                "fieldname": fieldname,
+                "property": "options",
+                "value": options,
+                "property_type": "Text",
+            },
+            validate_fields_for_doctype=False,
+        )
+    frappe.clear_cache(doctype=doctype)
+    return new
 
 
 def user_value(value):
@@ -139,6 +203,20 @@ def missing_fields(profile) -> str:
     )
 
 
+# Helpdesk's permission levels on HD Ticket: customers read level 7, and only agents read or write level 8.
+CUSTOMER_LEVEL, AGENT_LEVEL = 7, 8
+
+
+def ticket_permlevel(field: dict) -> dict:
+    """A created ticket field's permission level: agents only, unless Zendesk showed the field to end users.
+
+    Helpdesk returns every field a customer's role can read to the ticket's customer, whatever its ticket template
+    shows, so level 0 would expose an agent's internal field."""
+    if field["doctype"] != "HD Ticket":
+        return {}
+    return {"permlevel": CUSTOMER_LEVEL if field.get("customer_visible") else AGENT_LEVEL}
+
+
 def create_fields(profile) -> int:
     """Create the profile's create_fields the site does not have yet, each after the doctype's last field.
 
@@ -159,6 +237,7 @@ def create_fields(profile) -> int:
                 "fieldtype": field["fieldtype"],
                 "options": field.get("options") or None,
                 "insert_after": meta.fields[-1].fieldname if meta.fields else None,
+                **ticket_permlevel(field),
             },
         )
         created += 1

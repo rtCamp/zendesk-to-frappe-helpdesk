@@ -82,6 +82,22 @@ def outcomes(ids) -> dict[int, str]:
     return found
 
 
+def source_times(ids) -> dict[int, object]:
+    """Zendesk id -> the updated_at of the copy that was migrated, for the ids the ledger has one for."""
+    ids = [int(zendesk_id) for zendesk_id in ids]
+    found = {}
+    for start in range(0, len(ids), CHUNK):
+        chunk = ids[start : start + CHUNK]
+        found.update(
+            frappe.db.sql(  # nosemgrep
+                f"""SELECT zendesk_id, source_updated FROM `{TABLE}`
+                WHERE entity = %s AND zendesk_id IN %s AND source_updated IS NOT NULL""",
+                (TICKET, tuple(chunk)),
+            )
+        )
+    return found
+
+
 def decided():
     """Yield chunks of (zendesk_id, outcome) for the tickets that are decided: migrated, failed or left out."""
     last = -1

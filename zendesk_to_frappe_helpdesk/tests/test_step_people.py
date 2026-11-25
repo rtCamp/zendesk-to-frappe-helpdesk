@@ -7,6 +7,7 @@ import frappe
 from zendesk_to_frappe_helpdesk.zendesk_migration.tag.migrate import TagMigration
 from zendesk_to_frappe_helpdesk.zendesk_migration.user.agent_migrate import AgentMigration
 from zendesk_to_frappe_helpdesk.zendesk_migration.user.customer_migrate import CustomerMigration
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import plain
 
 from .utils import StepTestCase, clean_agents, clean_customers, count, delete_in, norm, table_indexes
 
@@ -130,6 +131,13 @@ class TestAgentStep(StepTestCase):
                 problems[team] = f"rule {rule} is enabled without members or disabled with them"
         self.assertEqual(problems, {})
 
+    def test_each_new_team_rule_rotates_in_the_order_members_were_added(self):
+        for team in sorted(set(self.src.groups.values()) - {PRE_EXISTING_TEAM}):
+            rule = frappe.db.get_value("HD Team", team, "assignment_rule")
+            members = frappe.get_all("HD Team Member", {"parent": team}, pluck="user", order_by="name asc")
+            rotation = frappe.get_all("Assignment Rule User", {"parent": rule}, pluck="user", order_by="idx asc")
+            self.assertEqual(rotation, members, team)
+
     def test_pre_existing_team_rule_keeps_its_name_and_gets_members(self):
         """The team's own rule is kept, and the migrated members join its rotation."""
         self.assertEqual(frappe.db.get_value("HD Team", PRE_EXISTING_TEAM, "assignment_rule"), self.existing_rule)
@@ -144,6 +152,20 @@ class TestAgentStep(StepTestCase):
         self.assertEqual(
             set(frappe.get_all("Notification Settings", {"name": ["in", list(emails)]}, pluck="name")), emails
         )
+
+    def test_agents_are_emailed_when_assigned_or_mentioned(self):
+        from frappe.desk.doctype.notification_settings import notification_settings
+
+        if not hasattr(notification_settings, "is_email_notifications_enabled_for_type"):
+            self.skipTest("this Frappe decides by the settings' checkboxes")
+        frappe.clear_cache(doctype="Notification Settings")
+        silent = {
+            (email, kind)
+            for email in sorted(self.src.agent_users)[:10]
+            for kind in ("Assignment", "Mention")
+            if not notification_settings.is_email_notifications_enabled_for_type(email, kind)
+        }
+        self.assertEqual(silent, set())
 
 
 class TestCustomerStep(StepTestCase):
@@ -219,18 +241,21 @@ class TestCustomerStep(StepTestCase):
             shared[key(user["name"])] += 1
 
         def expected(email):
-            name = (self.src.customer_users[email]["name"] or "")[:140]
+            # Written as plain text: no markup and no surrounding whitespace, which Frappe trims from a name.
+            name = plain((self.src.customer_users[email]["name"] or "")[:140])[:140]
             if shared[key(name)] < 2:
                 return name
             suffix = f" ({email})"
-            return f"{name[: 140 - len(suffix)]}{suffix}".strip()
+            return f"{name[: 140 - len(suffix)]}{suffix}"
 
         rows = frappe.get_all(
             "HD Customer",
             {"email_id": ["in", list(self.src.customer_users)]},
-            ["email_id", "customer_name", "name", "primary_contact"],
+            ["email_id", "customer_name", "name", "customer_type", "primary_contact"],
         )
         self.assertEqual(len(rows), len(self.src.customer_users))
+        # Each is a customer of their own, with no primary contact, whom Helpdesk would make a customer manager.
+        self.assertEqual({(row.customer_type, row.primary_contact) for row in rows}, {("Individual", None)})
         self.assertEqual({row.email_id for row in rows}, set(self.src.customer_users))
         wrong = {row.email_id for row in rows if norm(row.customer_name) != norm(expected(row.email_id))}
         self.assertEqual(wrong, set())
@@ -293,7 +318,8 @@ class TestCustomerNamesAsTheIndexComparesThem(StepTestCase):
             """CREATE TEMP TABLE t_users AS SELECT * FROM (VALUES
                 (1, 'José Pérez', 'a@example.test'), (2, 'Jose Perez', 'b@example.test'),
                 (3, '🔥 Team', 'c@example.test'), (4, '🧾 Team', 'd@example.test'),
-                (5, 'Ann', 'e@example.test'), (6, 'Bob', 'f@example.test')
+                (5, 'Ann', 'e@example.test'), (6, 'Bob', 'f@example.test'),
+                (7, 'Kim' || chr(9), 'g@example.test'), (8, '<b>Kim</b>', 'h@example.test')
             ) t(id, name, email)"""
         )
         self.conn.cursor().execute(
@@ -312,3 +338,6 @@ class TestCustomerNamesAsTheIndexComparesThem(StepTestCase):
         shared = migration._duplicate_customer_names()
         self.assertTrue({"José Pérez", "Jose Perez", "🔥 Team", "🧾 Team"} <= shared)
         self.assertFalse({"Ann", "Bob"} & shared)
+        # Names that differ only by whitespace or markup are one name once written.
+        self.assertIn("Kim", shared)
+        self.assertEqual(CustomerMigration.customer_name("Kim\t", "g@example.test", shared), "Kim (g@example.test)")

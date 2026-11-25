@@ -17,6 +17,7 @@ from datetime import datetime
 import frappe
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration.base import NOTE
 from zendesk_to_frappe_helpdesk.zendesk_migration.discover import connect_source
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
 from zendesk_to_frappe_helpdesk.zendesk_migration.source.adapter import STANDARD_TABLES
@@ -48,8 +49,9 @@ STOCK_COUNTED = {
     "HD View": "",
     "HD Ticket": "",
     "Communication": "reference_doctype = 'HD Ticket'",
-    "HD Ticket Comment": "",
-    "File": "attached_to_doctype IN ('HD Ticket', 'Communication', 'HD Ticket Comment')",
+    # Helpdesk's internal notes. Frappe's own timeline Comments on tickets have other types.
+    NOTE: "reference_doctype = 'HD Ticket' AND comment_type = 'Comment'",
+    "File": f"attached_to_doctype IN ('HD Ticket', 'Communication', '{NOTE}')",
 }
 EXTENDED_COUNTED = (targets.TRIGGER_CATEGORY, targets.TRIGGER, targets.AUTOMATION, targets.MACRO)
 
@@ -309,12 +311,18 @@ class Planner:
             self._rules(AutomationMigration, targets.AUTOMATION, "automations")
 
     def plan_macros(self):
-        from zendesk_to_frappe_helpdesk.zendesk_migration.macros.migrate import migrated_macro_ids
+        """Count the macros Helpdesk accepts, and list the others as left out."""
+        from zendesk_to_frappe_helpdesk.zendesk_migration.macros.migrate import MacrosMigration, migrated_macro_ids
 
         if not self._extended_only("macros"):
             return
-        ids = {str(row[0]) for row in self.rows("SELECT id FROM {macros}")}
+        migration = MacrosMigration(dry_run=True, planned_users=self.planned_users())
+        try:
+            ids = migration.migratable_ids()
+        finally:
+            migration.postgres_conn.close()
         self.count(targets.MACRO, ids, migrated_macro_ids(ids))
+        self.leave_out("macros left out (Helpdesk would refuse them)", migration.left_out_items)
 
     def plan_views(self):
         from zendesk_to_frappe_helpdesk.zendesk_migration.views.migrate import ViewsMigration
@@ -389,8 +397,9 @@ class Planner:
                 (new,),
             )
             planned["Communication"] += public
-            planned["HD Ticket Comment"] += internal
-            planned["File"] += (int(files_public) + int(files_internal)) * (2 if file_copies else 1)
+            planned[NOTE] += internal
+            # A public reply's file may get a copy on its ticket; an internal note's never does.
+            planned["File"] += int(files_public) * (2 if file_copies else 1) + int(files_internal)
             # The ticket step creates the tags its tickets carry that the site lacks.
             tags.update(
                 row[0]

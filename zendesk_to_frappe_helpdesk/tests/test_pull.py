@@ -564,3 +564,54 @@ class TestSealedPaths(UnitTestCase):
             self.assertEqual(latest, {"zendesk_incremental_users": 1})  # A pull's seal keeps the latest copy only.
             with duckdb.connect(target, read_only=True) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM zendesk_incremental_users").fetchone()[0], 2)
+
+
+class FakeRun:
+    """A run as end_attempt reads and updates it."""
+
+    def __init__(self, **values):
+        self.name, self.attempt, self.failures, self.pause_requested = "RUN-1", 1, 0, 0
+        self.status, self.resume_at, self.wait_reason, self.error, self.saved = "Running", None, None, None, 0
+        self.__dict__.update(values)
+
+    def update(self, values):
+        self.__dict__.update(values)
+
+    def save(self, **kwargs):
+        self.saved += 1
+
+
+class TestEndAttempt(UnitTestCase):
+    """A retried error waits, until too many in a row need a person. An attempt that lost its run changes nothing."""
+
+    def end(self, run, error):
+        with (
+            patch.object(jobs, "frappe") as frappe_module,
+            patch.object(jobs, "note") as note,
+            patch.object(jobs, "notify") as notify,
+        ):
+            frappe_module.get_doc.return_value = run
+            jobs.end_attempt("RUN-1", 1, error)
+        return note, notify
+
+    def test_failures_in_a_row_wait_and_the_last_one_needs_attention(self):
+        boom = jobs.Retry(ValueError("boom"))
+
+        waiting = FakeRun(failures=jobs.MAX_FAILURES - 2)
+        _note, notify = self.end(waiting, boom)
+        self.assertEqual((waiting.failures, waiting.status), (jobs.MAX_FAILURES - 1, "Running"))
+        self.assertIsNotNone(waiting.resume_at)
+        self.assertEqual(waiting.wait_reason, "Retrying after an error")
+        notify.assert_not_called()
+
+        last = FakeRun(failures=jobs.MAX_FAILURES - 1)
+        _note, notify = self.end(last, boom)
+        self.assertEqual(last.status, "Needs attention")
+        self.assertIn(f"{jobs.MAX_FAILURES} failures in a row", last.error)
+        self.assertIn("ValueError: boom", last.error)
+        self.assertIsNone(last.resume_at)
+        notify.assert_called_once()
+
+        stale = FakeRun(attempt=2, failures=3)  # Attempt 2 owns the run now.
+        self.end(stale, boom)
+        self.assertEqual((stale.failures, stale.status, stale.saved), (3, "Running", 0))

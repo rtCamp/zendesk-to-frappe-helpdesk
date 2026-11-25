@@ -2,19 +2,20 @@ import json
 import re
 
 import frappe
-from frappe.utils import convert_utc_to_system_timezone, get_datetime
+from frappe.utils import convert_utc_to_system_timezone, get_datetime, strip_html_tags
 from rich.progress import Progress
 
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
 from zendesk_to_frappe_helpdesk.zendesk_migration.utils import (
     NAME_LENGTH,
     ensure_ticket_type,
-    team_names,
+    ticket_tags,
     valid_email,
 )
 
 from .. import custom_fields, targets
-from ..base import ZendeskMigrationBase
+from ..base import ZendeskMigrationBase, safe_text
+from ..intent import ensure_intents
 
 MACRO = targets.MACRO_FIELDS
 MACRO_ACTION = targets.MACRO_ACTION_FIELDS
@@ -37,6 +38,71 @@ ACTION_FIELD_MAP = {
 
 class MacroActionSkipped(Exception):
     pass
+
+
+# Macro actions on a ticket's tags. A "set" replaces every tag.
+ADD_TAGS, REMOVE_TAGS, SET_TAGS = "_add_tags", "_remove_tags", "_set_tags"
+TAG_ACTIONS = (ADD_TAGS, REMOVE_TAGS, SET_TAGS)
+
+
+def merge_actions(actions: list[dict]) -> list[dict]:
+    """One row per field, as Helpdesk requires, that leaves a ticket where Zendesk's macro leaves it.
+
+    Zendesk applies a macro's actions in order. The tag actions are folded in that order into what they do in the
+    end: the tags to set, or else the tags to add and the tags to remove. Any other field ends with its last value.
+    """
+    field_key, value_key = MACRO_ACTION["field"], MACRO_ACTION["value"]
+    merged: dict[str, dict | None] = {}
+    tags_set: dict | None = None
+    added: dict = {}
+    removed: dict = {}
+    for action in actions:
+        field = action[field_key]
+        if field not in TAG_ACTIONS:
+            merged[field] = action
+            continue
+        merged.setdefault("tags", None)  # The tag rows take the place of the first tag action.
+        tags = [tag for tag in action[value_key].split(",") if tag]
+        if field == SET_TAGS:
+            tags_set, added, removed = dict.fromkeys(tags), {}, {}
+        elif tags_set is not None:
+            for tag in tags:
+                if field == ADD_TAGS:
+                    tags_set[tag] = None
+                else:
+                    tags_set.pop(tag, None)
+        else:
+            into, out_of = (added, removed) if field == ADD_TAGS else (removed, added)
+            for tag in tags:
+                into[tag] = None
+                out_of.pop(tag, None)
+    rows = []
+    for field, action in merged.items():
+        if field != "tags":
+            rows.append(action)
+            continue
+        final = {SET_TAGS: tags_set} if tags_set is not None else {ADD_TAGS: added, REMOVE_TAGS: removed}
+        rows.extend(
+            {field_key: tag_field, value_key: ",".join(tags)}
+            for tag_field, tags in final.items()
+            if tags or tag_field == SET_TAGS
+        )
+    return rows
+
+
+MEDIA_TAG = re.compile(r"<(img|video|audio|iframe|object|embed)\b", re.I)
+
+
+def template_error(html: str) -> str | None:
+    """Why Helpdesk cannot render *html* as a template, or None. Helpdesk checks a macro's response this way."""
+    from frappe.utils.jinja import get_jenv
+    from jinja2 import TemplateSyntaxError
+
+    try:
+        get_jenv().from_string(html)
+    except TemplateSyntaxError as e:
+        return f"line {e.lineno}: {e.message}"
+    return None
 
 
 def macro_name(zendesk_id) -> str:
@@ -171,6 +237,8 @@ def parse_restriction(restriction):
 
 class MacrosMigration(ZendeskMigrationBase):
     def __init__(self, **kwargs):
+        kwargs.setdefault("left_out_items", [])
+        kwargs.setdefault("planned_users", set())
         kwargs.setdefault("collection_name", "zendesk_macros")
         kwargs.setdefault("group_collection_name", "zendesk_groups")
         kwargs.setdefault("user_collection_name", "zendesk_incremental_users")
@@ -185,24 +253,13 @@ class MacrosMigration(ZendeskMigrationBase):
             self.ticket_fields = custom_fields.definitions(cursor, self.ticket_fields_collection_name)
         self.ticket_field_keys = {field_id: field["key"] for field_id, field in self.ticket_fields.items()}
 
-    def _prefetch_group_ids(self):
-        self._logger.info("Prefetching group IDs for macro team mapping...")
-        from psycopg2 import sql
-
-        with self.postgres_conn.cursor() as cursor:
-            cursor.execute(sql.SQL("SELECT id, name FROM {}").format(sql.Identifier(self.group_collection_name)))
-            self.group_id_map = team_names(cursor.fetchall())
-
     def macro_action(self, field: str, value) -> tuple[str, str]:
         """Return (field, value) of the macro action row for one Zendesk macro action.
 
         The row follows frappe_helpdesk_essentials's macro format (its README, data contract section 3). Raises
         MacroActionSkipped when the action has no equivalent.
         """
-        action_field, action_value = self._macro_action(field, value)
-        if action_field == "ticket_type":
-            ensure_ticket_type(action_value, self.dry_run)
-        return action_field, action_value
+        return self._macro_action(field, value)
 
     def _macro_action(self, field: str, value) -> tuple[str, str]:
         if field.startswith("custom_fields_"):
@@ -213,7 +270,7 @@ class MacrosMigration(ZendeskMigrationBase):
         text = str(value) if value is not None else ""
         if field in ("current_tags", "set_tags", "remove_tags"):
             # One row per field, with the tags comma-separated.
-            return action_field, ",".join(tag for tag in text.split() if tag)
+            return action_field, ",".join(ticket_tags(text.split()))
         if field == "group_id":
             group = self.group_id_map.get(text)
             if not group:
@@ -236,7 +293,8 @@ class MacrosMigration(ZendeskMigrationBase):
 
     def _macro_user(self, user_id: str) -> str:
         email = self.user_id_map.get(user_id)
-        if not email or not frappe.db.exists("User", email):
+        # A user the plan's people steps create counts as on the site, so the plan builds the macro the run writes.
+        if not email or not (email in getattr(self, "planned_users", ()) or frappe.db.exists("User", email)):
             raise MacroActionSkipped(f"Skipped because user {user_id} is not on the site.")
         return email
 
@@ -260,7 +318,12 @@ class MacrosMigration(ZendeskMigrationBase):
         if target == "ticket_type":
             return "ticket_type", profile.ticket_type(value)
         if target:
-            return target, custom_fields.ticket_value(self.ticket_fields.get(field_id), value)
+            field = self.ticket_fields.get(field_id) or {}
+            if field.get("type") == "tagger" and str(value) not in (field.get("labels") or {}):
+                raise MacroActionSkipped(
+                    f"Skipped because {value!r} is no longer an option of custom field {field_id}."
+                )
+            return target, custom_fields.ticket_value(field, value)
         raise MacroActionSkipped(f"Skipped because custom field {field_id} is not migrated.")
 
     def _prefetch_users(self):
@@ -325,6 +388,8 @@ class MacrosMigration(ZendeskMigrationBase):
         for action in macro.get("actions", []):
             field = action.get("field", "")
             value = action.get("value")
+            if field in ("comment_value", "comment_value_html") and isinstance(value, list):
+                value = value[-1] if value else ""  # Zendesk's list form, ["channel:all", text]
 
             # The HTML response wins over the plain-text one when both are present.
             if field == "comment_value_html":
@@ -352,11 +417,37 @@ class MacrosMigration(ZendeskMigrationBase):
                 continue
             actions.append({MACRO_ACTION["field"]: row[0], MACRO_ACTION["value"]: row[1]})
 
+        field_key, value_key = MACRO_ACTION["field"], MACRO_ACTION["value"]
+        for action in actions:
+            if action[field_key] in (ADD_TAGS, REMOVE_TAGS) and not action[value_key]:
+                skipped_actions.append(
+                    {"field": action[field_key], "value_preview": "", "reason": "Skipped because it names no tags."}
+                )
+        actions = merge_actions(actions)
+
         unmapped_jinja_tokens = []
-        has_response = 0
+        image_only = False
         if response_html:
-            has_response = 1
             response_html, _replaced, _unmapped, unmapped_jinja_tokens = convert_jinja_variables(response_html)
+            # Checked as it is stored: the insert sanitises it the same way.
+            response_html = safe_text(response_html, linkify=True)
+            # Helpdesk refuses a response with no text. One with only markup sends nothing, so it is no response,
+            # but one with only an image would lose the image.
+            if not strip_html_tags(response_html).strip():
+                image_only = bool(MEDIA_TAG.search(response_html))
+                response_html = None
+        has_response = 1 if response_html else 0
+        refusal = self.refusal(available_for, ids, actions, response_html, image_only)
+        if not refusal:
+            ticket_fields = set(active_profile().ticket_field_targets.values())
+            for action in actions:
+                if action[field_key] == "ticket_type":
+                    ensure_ticket_type(action[value_key], self.dry_run)
+                elif action[field_key] == targets.TRIAGE_FIELDS["intent"]:
+                    ensure_intents([action[value_key]], self.dry_run)
+                elif action[field_key] in ticket_fields and not self.dry_run:
+                    # A site's own drop-down may lack a Zendesk option, as the ticket step finds too.
+                    custom_fields.add_select_options("HD Ticket", action[field_key], [action[value_key]])
 
         parent = {
             MACRO["title"]: title,
@@ -379,8 +470,40 @@ class MacrosMigration(ZendeskMigrationBase):
                 "macro_title": title,
                 "skipped_actions": skipped_actions,
                 "unmapped_jinja_tokens": unmapped_jinja_tokens,
+                "refusal": refusal,
             },
         )
+
+    def refusal(
+        self, available_for: str, restriction_ids, actions: list[dict], response: str | None, image_only: bool = False
+    ) -> str | None:
+        """Why Helpdesk would refuse the macro as built, or None. Such a macro is left out whole, not altered."""
+        if any(action[MACRO_ACTION["field"]] == SET_TAGS and not action[MACRO_ACTION["value"]] for action in actions):
+            return "it removes every tag, which a Helpdesk macro cannot do"
+        if image_only:
+            return "its response is only an image, and Helpdesk refuses a response with no text"
+        if not actions and not response:
+            return "it has no action or response that Helpdesk can apply"
+        if available_for == "Team" and not any(self.group_id_map.get(group_id) for group_id in restriction_ids):
+            return "it is for groups that are not migrated as teams"
+        if response and (error := template_error(response)):
+            return f"its response is a Zendesk template that Helpdesk cannot read ({error})"
+        return None
+
+    def migratable_ids(self, page: int = 1000) -> set[str]:
+        """Ids of the macros this step would write. The others land in left_out_items. Nothing is written."""
+        ids, start = set(), 0
+        while True:
+            rows = list(self.get_data(start=start, limit=page))
+            for macro in rows:
+                _parent, _actions, stats = self.transform_macro(macro)
+                if stats["refusal"]:
+                    self.left_out(f"macro {macro.get('id')} {stats['macro_title']!r}: {stats['refusal']}")
+                else:
+                    ids.add(str(macro.get("id")))
+            if len(rows) < page:
+                return ids
+            start += page
 
     def report_partial(self, stats: dict):
         """Log the actions and placeholders of a macro that Helpdesk cannot hold. The macro is imported without them."""
@@ -435,6 +558,9 @@ class MacrosMigration(ZendeskMigrationBase):
                     if str(macro.get("id")) in migrated:
                         continue
                     parent, actions, stats = self.transform_macro(macro)
+                    if stats["refusal"]:
+                        self.left_out(f"macro {macro.get('id')} {stats['macro_title']!r}: {stats['refusal']}")
+                        continue
                     self.report_partial(stats)
 
                     name = macro_name(macro.get("id"))

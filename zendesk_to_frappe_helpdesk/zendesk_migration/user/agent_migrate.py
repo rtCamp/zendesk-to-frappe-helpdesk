@@ -10,7 +10,7 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, name
 from ..base import ZendeskMigrationBase
 from ..profile import active_profile
 from .constant import AGENT_KINDS, AGENT_ROLES
-from .customer_migrate import unmapped_roles
+from .customer_migrate import notification_settings, notification_type_rows, unmapped_roles
 
 
 def agent_active(user: dict) -> int:
@@ -124,6 +124,8 @@ class AgentMigration(ZendeskMigrationBase):
                         # HD Agent requires a name, and an export can hold an agent without one.
                         "agent_name": doc.get("name") or doc.get("email"),
                         "is_active": active,
+                        # The status Helpdesk gives a new agent; the bulk insert skips HD Agent's own default.
+                        "availability": db.get_single_value("HD Settings", "default_agent_status"),
                         "creation": convert_utc_to_system_timezone(get_datetime(created))
                         if (created := doc.get("created_at"))
                         else None,
@@ -141,7 +143,7 @@ class AgentMigration(ZendeskMigrationBase):
                     self.zendesk_users_role_map[frappe_doc.name] = AGENT_ROLES[active_profile().role_map[role]]
 
                     user_batch.append(frappe_doc)
-                    notification_settings_batch.append(self._prepare_notification_setting_for_user(frappe_doc.name))
+                    notification_settings_batch.append(notification_settings(frappe_doc.name))
                     agent_batch.append(agent_doc)
 
                 # Paging counts the rows fetched, not the agents kept, because agents without a valid email are
@@ -150,8 +152,13 @@ class AgentMigration(ZendeskMigrationBase):
                     break
 
                 if user_batch:
+                    names = [row["name"] for row in notification_settings_batch]
+                    # A user the site has already keeps the emails they chose: only new users get the defaults.
+                    had = {name.lower() for name in db.get_all("User", {"name": ["in", names]}, pluck="name")}
                     self.bulk_insert(user_batch)
                     self.bulk_insert(notification_settings_batch, doctype="Notification Settings")
+                    if types := notification_type_rows(name for name in names if name.lower() not in had):
+                        self.bulk_insert(types, doctype="Notification Type Preference")
                     self.bulk_insert(agent_batch, doctype="HD Agent")
                     db.commit()  # nosemgrep
 
@@ -320,7 +327,7 @@ class AgentMigration(ZendeskMigrationBase):
             if existing_rule:
                 # Keep the team's own rule, but add the migrated members to its rotation. Bulk-inserted team
                 # members never reach the rule through HD Team's own hooks.
-                members = db.get_all("HD Team Member", filters={"parent": team_name}, pluck="user")
+                members = db.get_all("HD Team Member", filters={"parent": team_name}, pluck="user", order_by="name asc")
                 in_rule = set(db.get_all("Assignment Rule User", filters={"parent": existing_rule}, pluck="user"))
                 next_idx = len(in_rule) + 1
                 added = 0
@@ -350,7 +357,8 @@ class AgentMigration(ZendeskMigrationBase):
             # The profile's teams.assignment_rule sets the rule's name, condition, days and priority.
             shape = active_profile().assignment_rule(team_name)
             rule_name = append_number_if_name_exists("Assignment Rule", shape["name"])
-            users = db.get_all("HD Team Member", filters={"parent": team_name}, pluck="user")
+            # The rotation follows the order members were added; ties in creation time would leave it to chance.
+            users = db.get_all("HD Team Member", filters={"parent": team_name}, pluck="user", order_by="name asc")
             disabled = 1 if shape["disable_without_members"] and not users else 0
 
             rule_batches.append(
@@ -358,8 +366,11 @@ class AgentMigration(ZendeskMigrationBase):
                     "doctype": "Assignment Rule",
                     "name": rule_name,
                     "document_type": "HD Ticket",
+                    "rule": shape["rule"],
                     "assign_condition": shape["condition"],
                     "assign_condition_json": shape["condition_json"],
+                    "unassign_condition": shape["unassign_condition"],
+                    "unassign_condition_json": shape["unassign_condition_json"],
                     "priority": shape["priority"],
                     "disabled": disabled,
                     "owner": session.user,
@@ -411,17 +422,3 @@ class AgentMigration(ZendeskMigrationBase):
 
         db.commit()  # nosemgrep
         self._logger.info("Assignment Rule migration completed.")
-
-    def _prepare_notification_setting_for_user(self, user_id):
-        return {
-            "doctype": "Notification Settings",
-            "name": user_id,
-            "user": user_id,
-            "enabled": 1,
-            "enable_email_notifications": 1,
-            "enable_email_mention": 1,
-            "enable_email_assignment": 1,
-            "enable_email_threads_on_assigned_document": 1,
-            "enable_email_share": 1,
-            "enable_email_event_reminders": 1,
-        }

@@ -11,12 +11,18 @@ from datetime import datetime
 import frappe
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
-from zendesk_to_frappe_helpdesk.zendesk_migration.base import safe_text
+from zendesk_to_frappe_helpdesk.zendesk_migration.base import NOTE, NOTE_FILTERS, safe_text
 from zendesk_to_frappe_helpdesk.zendesk_migration.discover import connect_source
 from zendesk_to_frappe_helpdesk.zendesk_migration.plan import STEPS, Planner
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
 from zendesk_to_frappe_helpdesk.zendesk_migration.user.constant import CUSTOMER
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, email_ok, valid_email
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import (
+    NAME_LENGTH,
+    email_ok,
+    requester_email,
+    ticket_subject,
+    valid_email,
+)
 
 
 def sample_tickets(planner: Planner, size: int) -> dict:
@@ -30,7 +36,7 @@ def sample_tickets(planner: Planner, size: int) -> dict:
     from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate_frappe_style import load_id_map
 
     rows = planner.rows(
-        """SELECT t.id, t.subject, t.status, t.priority, t.created_at, u.email, u.found, t.requester_id,
+        """SELECT t.id, t.subject, t.description, t.status, t.priority, t.created_at, u.email, u.found, t.requester_id,
             (SELECT count(*) FROM {comments} c WHERE c.ticket_id = t.id AND c.public),
             (SELECT count(*) FROM {comments} c WHERE c.ticket_id = t.id AND NOT coalesce(c.public, false)),
             (SELECT coalesce(sum(jsonb_array_length(c.attachments)), 0) FROM {comments} c
@@ -47,6 +53,7 @@ def sample_tickets(planner: Planner, size: int) -> dict:
     for (
         ticket_id,
         subject,
+        description,
         status,
         priority,
         created,
@@ -67,26 +74,28 @@ def sample_tickets(planner: Planner, size: int) -> dict:
         communications = frappe.get_all(
             "Communication", {"reference_doctype": "HD Ticket", "reference_name": name}, pluck="name"
         )
-        notes = frappe.get_all("HD Ticket Comment", {"reference_ticket": name}, pluck="name")
+        notes = frappe.get_all(NOTE, {**NOTE_FILTERS, "reference_name": name}, pluck="name")
         source_notes = 1 if str(ticket_id) in renamed else 0
         files = frappe.db.count(
             "File",
             {"attached_to_doctype": "Communication", "attached_to_name": ["in", communications or [""]]},
-        ) + frappe.db.count(
-            "File", {"attached_to_doctype": "HD Ticket Comment", "attached_to_name": ["in", notes or [""]]}
-        )
+        ) + frappe.db.count("File", {"attached_to_doctype": NOTE, "attached_to_name": ["in", notes or [""]]})
         expected = {
-            "subject": safe_text((subject or "")[:NAME_LENGTH], length=NAME_LENGTH),  # As the insert stores it.
+            # As the insert stores it.
+            "subject": safe_text(ticket_subject(subject, description), length=NAME_LENGTH),
             "status": status_map.get(status or "", ("Open", "Open"))[0],
             "priority": active_profile().priority_map.get(priority or ""),
             "creation": local_datetime(created),
-            # The same rule as the ticket step. There is no requester without a requester id, or for a user
-            # whose email cannot name a User. An id missing from the users export maps to the unknown author.
-            "requester": email
-            if valid_email(email)
-            else None
-            if found or requester_id is None
-            else active_profile().unknown_author,
+            # The same rule as the ticket step. A user whose email cannot name a User has none, and an id missing
+            # from the users export maps to the unknown author. Without a valid email it is a placeholder.
+            "requester": requester_email(
+                email
+                if valid_email(email)
+                else None
+                if found or requester_id is None
+                else active_profile().unknown_author,
+                requester_id,
+            ),
             "public replies": public,
             "internal notes": internal,
             "attachments": int(attachments),

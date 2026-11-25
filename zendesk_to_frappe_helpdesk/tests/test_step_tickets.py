@@ -8,6 +8,7 @@ from collections import defaultdict
 import frappe
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration.base import NOTE, NOTE_FILTERS
 from zendesk_to_frappe_helpdesk.zendesk_migration.intent import SENTIMENT_MAP
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile, defaults
 from zendesk_to_frappe_helpdesk.zendesk_migration.ticket import clean_ticket_data
@@ -20,6 +21,7 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.constant import (
 )
 from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate import RATING_MAP, TicketMigration
 from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate_frappe_style import TicketFrappeStyleMigration
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import placeholder_email, requester_email, ticket_subject
 
 from .test_step_rules import LogCapture
 from .utils import (
@@ -39,8 +41,8 @@ COLLISION_CREATION = "2000-01-01 00:00:00"
 TICKET_SIDE = {
     "HD Ticket": {},
     "Communication": {"reference_doctype": "HD Ticket"},
-    "HD Ticket Comment": {},
-    "File": {"attached_to_doctype": ["in", ["HD Ticket", "Communication", "HD Ticket Comment"]]},
+    NOTE: NOTE_FILTERS,
+    "File": {"attached_to_doctype": ["in", ["HD Ticket", "Communication", NOTE]]},
     "Tag Link": {"document_type": "HD Ticket"},
     "Document Follow": {"ref_doctype": "HD Ticket"},
     "ToDo": {"reference_type": "HD Ticket"},
@@ -163,7 +165,7 @@ class TestTicketStep(StepTestCase):
             rating = scores.get(ticket_id)
             score = RATING_MAP.get(rating["score"]) if rating else None
             expected[ticket_id] = {
-                "subject": (ticket["subject"] or "")[:140],
+                "subject": ticket_subject(ticket["subject"], ticket["description"]),
                 "creation": created,
                 "opening_date": created.date(),
                 # The column keeps whole seconds, so sub-second precision of the opening time does not matter.
@@ -178,13 +180,13 @@ class TestTicketStep(StepTestCase):
                 "via_customer_portal": 1 if (ticket["via"] or {}).get("channel", "") in CUSTOMER_PORTAL_CHANNELS else 0,
                 "agent_group": self.src.groups.get(ticket["group_id"]) if ticket["group_id"] else None,
                 "owner": self.src.user_email(ticket["submitter_id"]) or "Administrator",
-                "raised_by": requester,
+                "raised_by": requester_email(requester, ticket["requester_id"]),
                 "customer_user": requester if requester in self.src.customer_users else None,
                 "contact": requester if requester in self.src.customer_users else None,
                 "_assign": json.dumps([assignee]) if assignee else None,
                 "summary": self.src.custom_field_values(ticket).get("standard::ticket_summary"),
                 "feedback_rating": score,
-                "feedback_extra": f"{rating.get('reason', '')}: {rating.get('comment', '')}"
+                "feedback_extra": ": ".join(str(part) for part in (rating.get("reason"), rating.get("comment")) if part)
                 if score is not None
                 else None,
             }
@@ -283,7 +285,7 @@ class TestTicketStep(StepTestCase):
                 wrong.append(ticket_id)
         self.assertEqual(wrong, [])
 
-    def test_public_comments_are_communications_and_internal_ones_ticket_comments(self):
+    def test_public_comments_are_communications_and_internal_ones_notes(self):
         notifications = {}
         for notification in self.src.rows(
             "SELECT comment_id, message_id FROM {notifications} ORDER BY comment_id, notification_id"
@@ -292,7 +294,7 @@ class TestTicketStep(StepTestCase):
         communications = {
             row.name: row for row in frappe.get_all("Communication", {"reference_doctype": "HD Ticket"}, ["*"])
         }
-        notes = {row.name: row for row in frappe.get_all("HD Ticket Comment", fields=["*"])}
+        notes = {row.name: row for row in frappe.get_all(NOTE, NOTE_FILTERS, ["*"])}
         expected, actual = {}, {}
         for comments in self.comments.values():
             for comment in comments:
@@ -308,7 +310,7 @@ class TestTicketStep(StepTestCase):
                         # Authors without an email get a placeholder sender.
                         "sender": ((comment["via"] or {}).get("source", {}).get("from", {}) or {}).get("address")
                         or author
-                        or f"zendesk-user-{comment['author_id']}@invalid",
+                        or placeholder_email(comment["author_id"]),
                     }
                     row = communications.get(comment_id)
                     actual[comment_id] = row and {
@@ -321,17 +323,17 @@ class TestTicketStep(StepTestCase):
                     }
                 else:
                     expected[comment_id] = {
-                        "in": "HD Ticket Comment",
-                        "reference": str(comment["ticket_id"]),
+                        "in": NOTE,
+                        "reference": f"HD Ticket/{comment['ticket_id']}",
                         "date": local(comment["created_at"]),
                         "by": author,
                     }
                     row = notes.get(comment_id)
                     actual[comment_id] = row and {
-                        "in": "HD Ticket Comment",
-                        "reference": str(row.reference_ticket),
+                        "in": NOTE,
+                        "reference": f"{row.reference_doctype}/{row.reference_name}",
                         "date": row.creation,
-                        "by": row.commented_by,
+                        "by": row.comment_email,
                     }
                 actual[comment_id] = actual[comment_id] or {}
         self.assertEqual(mismatches(expected, actual), {})
@@ -353,10 +355,28 @@ class TestTicketStep(StepTestCase):
         by_public = {row["public"]: row["n"] for row in rows}
         expected = {
             "Communication": by_public.get(True, 0),
-            "HD Ticket Comment": by_public.get(False, 0),
+            NOTE: by_public.get(False, 0),
             "HD Ticket": 0,  # No ticket copies are made by default.
         }
         self.assertEqual({doctype: count("File", {"attached_to_doctype": doctype}) for doctype in expected}, expected)
+
+    def test_helpdesk_shows_every_message_and_note_on_the_ticket(self):
+        """Helpdesk's ticket timeline lists each migrated email and internal note."""
+        from frappe.desk.form.activity import get_activity_timeline
+
+        # Tickets with an internal note, and few enough comments to fit on the timeline's first page of emails.
+        tickets = [
+            ticket_id
+            for ticket_id, comments in self.comments.items()
+            if any(not comment["public"] for comment in comments) and len(comments) <= 20
+        ][:5]
+        self.assertTrue(tickets)
+        for ticket_id in tickets:
+            shown = {activity["key"] for activity in get_activity_timeline("HD Ticket", str(ticket_id))["activities"]}
+            migrated = {
+                f"{'email' if comment['public'] else 'comment'}:{comment['id']}" for comment in self.comments[ticket_id]
+            }
+            self.assertLessEqual(migrated, shown, ticket_id)
 
     def test_statuses_and_types_of_the_mapping_exist(self):
         for status in {mapped[0] for mapped in STATUS_MAP.values()}:
@@ -613,12 +633,18 @@ class TestRunMissingAssignments(StepTestCase):
         )
         with open(frappe.get_site_path("zendesk_ticket_id_map.jsonl")) as id_map:
             names = [json.loads(line)["frappe_name"] for line in id_map if line.strip()]
-        assigned = frappe.get_all("HD Ticket", {"name": ["in", names], "_assign": ["is", "set"]}, pluck="name")
+        assigned = {
+            ticket.name: json.loads(ticket._assign)[0]
+            for ticket in frappe.get_all(
+                "HD Ticket", {"name": ["in", names], "_assign": ["is", "set"]}, ["name", "_assign"]
+            )
+        }
         self.assertTrue(assigned)
+        # One ToDo per ticket, for its Zendesk assignee: no assignment rule handed the ticket to a rotation.
         todos = frappe.get_all(
-            "ToDo", {"reference_type": "HD Ticket", "reference_name": ["in", names]}, pluck="reference_name"
+            "ToDo", {"reference_type": "HD Ticket", "reference_name": ["in", names]}, ["reference_name", "allocated_to"]
         )
-        self.assertEqual(sorted(todos), sorted(assigned))
+        self.assertEqual(sorted((todo.reference_name, todo.allocated_to) for todo in todos), sorted(assigned.items()))
 
     def tearDown(self):
         path = frappe.get_site_path("zendesk_ticket_id_map.jsonl")

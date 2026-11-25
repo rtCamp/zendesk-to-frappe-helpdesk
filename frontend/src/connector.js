@@ -50,6 +50,8 @@ export const S = reactive({
   storageAgreed: false,
   liveOpen: false,
   liveCheck: null,
+  // A read at the end of polling failed, so polling goes on until one succeeds.
+  stale: false,
   now: Date.now(),
 });
 
@@ -60,10 +62,13 @@ export function clock(seconds) {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
+// A file's size, to a tenth of a megabyte.
+export const size = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${((bytes || 0) / 1e6).toFixed(1)} MB`);
+// A rough estimate of a size, which is never shown as less than 1 MB.
+export const roughSize = (bytes) =>
+  bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round((bytes || 0) / 1e6))} MB`;
 // "2026-10-14 23:10:12.087919" -> "2026-10-14 23:10"
 export const when = (date) => (date ? String(date).slice(0, 16) : "");
-
-export const since = (date) => (date ? (S.now - new Date(String(date).replace(" ", "T")).getTime()) / 1000 : 0);
 
 async function api(method, params, get = false) {
   try {
@@ -120,6 +125,10 @@ export const shownSteps = computed(() =>
   STEPS.map((_, i) => i).filter((i) => (i !== PULL || fromZendesk.value) && !(together.value && i > PULL))
 );
 export const anyLive = computed(() => runLive.value || resetLive.value || pullLive.value || liveLive.value);
+// A run that holds the site, as the server sees it: queued, running or paused, stopped or not. While one does, the
+// server refuses another run, pull or reset, so the page offers none.
+export const inProgress = (doc) => !!doc && [...LIVE, "Paused"].includes(doc.status);
+export const anyBusy = computed(() => [run, resetRun, pullRun, liveRun].some((doc) => inProgress(doc.value)));
 
 // A run's status as the page shows it. A run that nothing will restart shows as Stopped.
 export const statusLabel = (doc) => (doc.stopped ? "Stopped" : doc.status);
@@ -140,8 +149,9 @@ export async function boot() {
   try {
     await refresh();
     S.step = firstStep();
-    if (S.step === 1) await loadSourceTables();
-    if (S.step === 2) await openSection(S.server.sections[0]?.section);
+    // A source that cannot be read leaves the step empty, with the reason, and Connect is where to fix it.
+    if (S.step === 1) await loadSourceTables().catch((e) => toast.error(e.message));
+    if (S.step === 2) await openSection(S.server.sections[0]?.section).catch((e) => toast.error(e.message));
     // The disk figures are a hint: without them the Pull step still works, and Check the disk loads them again.
     if (S.step === PULL) await loadStorage().catch(() => {});
   } catch (e) {
@@ -194,7 +204,8 @@ export async function go(step) {
   if (S.busy || !reachable(step)) return;
   S.step = step;
   if (step === 1) await act("Reading the export's tables", loadSourceTables);
-  if (step === 2 && !S.section) await act("Reading the mapping", () => openSection(S.server.sections[0]?.section));
+  // Read again each time: a pull or a change of tables can have changed the rows since.
+  if (step === 2) await act("Reading the mapping", () => openSection(S.section?.section || S.server.sections[0]?.section));
   if (step === PULL && !S.storage) await act("Checking the disk", loadStorage);
 }
 
@@ -207,7 +218,7 @@ const KINDS = ["run", "reset", "pull", "live"];
 let timer = null;
 
 export function syncPolling() {
-  const live = anyLive.value;
+  const live = anyLive.value || S.stale;
   if (live && !timer) timer = setInterval(poll, 2500);
   if (!live && timer) {
     clearInterval(timer);
@@ -226,8 +237,10 @@ async function poll() {
       if (kind === "reset" && !isLive(S.server.reset)) announceReset(S.server.reset);
     }
     if (!anyLive.value) await refresh();
+    S.stale = false;
   } catch {
-    // A failed read is retried at the next poll.
+    // A failed read is retried at the next poll, the last one too: the page keeps polling until it succeeds.
+    S.stale = true;
   }
   syncPolling();
 }
@@ -261,6 +274,7 @@ async function openSection(name) {
 export const actions = {
   saveAndTest: () =>
     act("Testing the connection", async () => {
+      S.test = null; // No result from before these settings.
       await api("save_settings", { values: S.settings });
       S.test = await api("test_connection");
       await refresh();

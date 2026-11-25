@@ -240,10 +240,11 @@ class Profile:
     def status_map(self) -> dict[str, tuple[str, str]]:
         """Map each ticket status value to its (HD Ticket Status, category) pair.
 
-        Zendesk's statuses and custom status ids take the category of their Zendesk status, and values.status
-        may name another HD Ticket Status for them. Any other value in values.status, from an export's own
-        vocabulary, takes the category of the status it names. That status is one the site has, or one the
-        ticket step creates."""
+        Zendesk's statuses and custom status ids, which values.status may map to another HD Ticket Status, take
+        the category of the status they map to when the site has it, as Helpdesk fetches it on a ticket's save,
+        and else the category of their Zendesk status, which the ticket step creates the status with. Any other
+        value in values.status, from an export's own vocabulary, takes the category of the status it names. That
+        status is one the site has, or one the ticket step creates."""
         import frappe
 
         custom = self.get("statuses", "custom", default={})
@@ -253,6 +254,15 @@ class Profile:
             value: (names.get(value) or names.get(zendesk_status), ZENDESK_STATUS_CATEGORY[zendesk_status])
             for value, zendesk_status in standard.items()
         }
+        on_site = dict(
+            frappe.get_all(
+                "HD Ticket Status",
+                {"name": ["in", sorted({name for name, _category in out.values() if name})]},
+                ["name", "category"],
+                as_list=1,
+            )
+        )
+        out = {value: (name, on_site.get(name) or category) for value, (name, category) in out.items()}
         other = {value: name for value, name in names.items() if value not in out}
         categories = {name: category for name, category in out.values()}
         if other:
@@ -398,7 +408,7 @@ class Profile:
         from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH
 
         rule = dict(self.get("teams", "assignment_rule", default={}))
-        for key in ("condition", "condition_json"):
+        for key in ("condition", "condition_json", "unassign_condition", "unassign_condition_json"):
             rule[key] = rule[key].replace("{team}", team)
         room = NAME_LENGTH - len(rule["name"].replace("{team}", ""))
         rule["name"] = rule["name"].replace("{team}", team[: max(room, 1)])

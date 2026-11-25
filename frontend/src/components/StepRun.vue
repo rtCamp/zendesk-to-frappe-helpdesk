@@ -70,7 +70,7 @@
 <script setup>
 import { Badge, Button, Progress } from "frappe-ui";
 import { computed } from "vue";
-import { S, THEMES, actions, clock, fmt, run, runLive, since, statusLabel, stepStatus } from "../connector";
+import { S, THEMES, actions, clock, fmt, run, runLive, statusLabel, stepStatus } from "../connector";
 import RunActivity from "./RunActivity.vue";
 import StatTile from "./StatTile.vue";
 
@@ -87,7 +87,7 @@ const HEADERS = [
 
 const live = runLive;
 const status = computed(() => statusLabel(run.value));
-const elapsed = computed(() => (live.value ? since(run.value.started_on) : run.value.seconds));
+const elapsed = computed(() => (live.value ? run.value.elapsed : run.value.seconds || run.value.elapsed));
 // Each step weighs its planned records, at least 1. A running step counts the records it wrote so far.
 const pct = computed(() => {
   const steps = run.value.steps;

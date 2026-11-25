@@ -23,7 +23,7 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.constant import (
     SENTIMENT_CONFIDENCE_MAP,
 )
 from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate import RATING_MAP
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import ensure_ticket_type
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import ensure_ticket_type, ticket_tags
 
 TRIGGER, AUTOMATION = "trigger", "automation"
 
@@ -97,6 +97,10 @@ def operator_for(raw: str, context: str) -> str:
 
 
 def leaf(category, field, operator, value) -> list:
+    """One condition of a rule. A condition lacking its category, field or operator never matches, except one on the
+    current user, which has no field."""
+    if not (category and operator and (field or category == "Current User")):
+        raise Untranslatable("a condition with no Helpdesk field or operator")
     return [category, field, operator, value]
 
 
@@ -314,7 +318,7 @@ class RuleTranslator:
     def _c_current_tags(self, raw, value):
         if raw not in ("includes", "not_includes"):
             raise Untranslatable(f"tags {raw}")
-        tags = [tag for tag in str(value or "").split() if tag]
+        tags = ticket_tags(str(value or "").split())
         if not tags:
             raise Untranslatable("tag condition without tags")
         return leaf("Ticket", "_tags", OPERATORS[raw], ",".join(tags))
@@ -502,8 +506,14 @@ class RuleTranslator:
         if field in ("current_tags", "set_tags", "remove_tags"):
             if field == "set_tags":
                 raise Untranslatable("set tags: rules can add and remove tags only")
-            tags = ",".join(tag for tag in str(value or "").split() if tag)
-            return {**row, "sub_category": "_remove_tags" if field == "remove_tags" else "_add_tags", "value": tags}
+            tags = ticket_tags(str(value or "").split())
+            if not tags:
+                raise Untranslatable("tag action without tags")
+            return {
+                **row,
+                "sub_category": "_remove_tags" if field == "remove_tags" else "_add_tags",
+                "value": ",".join(tags),
+            }
         if field in ("comment_value__internal_note", "reply_internal", "comment_value_html"):
             return {**row, "sub_category": "_add_comment", "message": self.placeholders(_text(value))}
         if field == "reply_public":
@@ -685,9 +695,3 @@ class RuleMigrationMixin:
             planned = custom_fields.planned_fields(active_profile(), "HD Ticket")
             self._ticket_columns = set(frappe.db.get_table_columns("HD Ticket")) | planned
         return self._ticket_columns
-
-    def left_out(self, item: str):
-        """Record a rule the target cannot hold as it is. It is logged once and listed by `plan`."""
-        if item not in self.left_out_items:
-            self.left_out_items.append(item)
-            self._logger.warning("Left out: %s", item)

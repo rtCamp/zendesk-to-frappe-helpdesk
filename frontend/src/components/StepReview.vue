@@ -5,7 +5,7 @@
       variant="solid"
       label="Make the plan"
       :loading="S.busy === 'Planning'"
-      :disabled="!!S.busy || runLive || pullLive"
+      :disabled="!!S.busy || anyBusy"
       @click="actions.plan"
     />
   </div>
@@ -71,13 +71,13 @@
         @update:model-value="(checked) => checked && actions.approve()"
       />
       <div class="flex flex-wrap gap-2">
-        <Button variant="outline" label="Plan again" :disabled="!!S.busy" @click="actions.plan" />
+        <Button variant="outline" label="Plan again" :disabled="!!S.busy || anyBusy" @click="actions.plan" />
         <Button
           variant="solid"
           icon-left="lucide-play"
           label="Run migration"
           :loading="S.busy === 'Starting the run'"
-          :disabled="!approved || !!S.busy"
+          :disabled="!approved || !!S.busy || anyBusy"
           @click="actions.start"
         />
       </div>
@@ -88,7 +88,7 @@
 <script setup>
 import { Badge, Button, Checkbox } from "frappe-ui";
 import { computed } from "vue";
-import { S, actions, fmt, pullLive, run, runLive, when } from "../connector";
+import { actions, anyBusy, fmt, run, S, when } from "../connector";
 
 // The plan under review: a run that has not started yet.
 const plan = computed(() => (["Planned", "Approved"].includes(run.value?.status) ? run.value.plan : null));

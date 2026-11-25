@@ -11,7 +11,7 @@ from rich.progress import Progress
 from zendesk_to_frappe_helpdesk.zendesk_migration import custom_fields, targets
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
 from zendesk_to_frappe_helpdesk.zendesk_migration.ticket.migrate import RATING_MAP
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import clip, team_names, valid_email
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import clip, valid_email
 
 from ..base import ZendeskMigrationBase
 
@@ -152,14 +152,6 @@ class ViewsMigration(ZendeskMigrationBase):
         with self.postgres_conn.cursor() as cursor:
             self.ticket_fields = custom_fields.definitions(cursor, self.ticket_fields_collection_name)
         self.ticket_field_keys = {field_id: field["key"] for field_id, field in self.ticket_fields.items()}
-
-    def _prefetch_group_ids(self):
-        self._logger.info("Prefetching group IDs for view team mapping...")
-        from psycopg2 import sql
-
-        with self.postgres_conn.cursor() as cursor:
-            cursor.execute(sql.SQL("SELECT id, name FROM {}").format(sql.Identifier(self.group_collection_name)))
-            self.group_id_map = team_names(cursor.fetchall())
 
     def _prefetch_users(self):
         self._logger.info("Prefetching user IDs for view assignee mapping...")
@@ -663,12 +655,6 @@ class ViewsMigration(ZendeskMigrationBase):
         if inactive:
             self.left_out(f"view {view.get('id')}: disabled in Zendesk, imported enabled: {targets.SKIP_REASON}")
         return {}
-
-    def left_out(self, item: str):
-        """Record something the target cannot hold. It is logged once and listed by `plan`."""
-        if item not in self.left_out_items:
-            self.left_out_items.append(item)
-            self._logger.warning("Left out: %s", item)
 
     def migrate_view(self, view):
         label = clip(view.get("title") or view.get("raw_title") or f"Zendesk View {view.get('id')}")

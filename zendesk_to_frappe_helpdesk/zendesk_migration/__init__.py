@@ -98,7 +98,8 @@ def init_command(ctx, name, output, inventory_path, answers_path, non_interactiv
 
 @migrate_zendesk.command(
     "plan",
-    help="Count what a migration would create and skip, and list collisions and left-out records. Writes nothing.",
+    help="Count what a migration would create and skip, and list collisions and left-out records. Writes the plan "
+    "file, and nothing on the site.",
 )
 @click.option("--output", default=None, help="Plan file. Default: zendesk_plan.json in the site folder")
 @click.option("--steps", default=None, help="Comma-separated steps; default: all, in order")

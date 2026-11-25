@@ -5,8 +5,6 @@ from frappe import db, session
 from frappe.utils import convert_utc_to_system_timezone, get_datetime
 from rich.progress import Progress
 
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import team_names
-
 from .. import custom_fields, targets
 from ..base import ZendeskMigrationBase
 from ..intent import IntentMigration
@@ -124,13 +122,6 @@ class AutomationMigration(RuleMigrationMixin, ZendeskMigrationBase):
                 db.commit()  # nosemgrep
                 progress.update(task, advance=len(batch))
                 current_start += page_size
-
-    def _prefetch_group_ids(self):
-        from psycopg2 import sql
-
-        with self.postgres_conn.cursor() as cursor:
-            cursor.execute(sql.SQL("SELECT id, name FROM {}").format(sql.Identifier(self.group_collection_name)))
-            self.group_id_map = team_names(cursor.fetchall())
 
     def _prefetch_ticket_field_ids(self):
         with self.postgres_conn.cursor() as cursor:

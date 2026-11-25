@@ -117,7 +117,7 @@
 <script setup>
 import { Badge, Button } from "frappe-ui";
 import { computed } from "vue";
-import { S, THEMES, actions, fmt, liveLive, liveRun, resetRun, statusLabel, stepStatus, when } from "../connector";
+import { actions, fmt, liveLive, liveRun, resetRun, S, size, statusLabel, stepStatus, THEMES, when } from "../connector";
 import RunActivity from "./RunActivity.vue";
 import StatTile from "./StatTile.vue";
 
@@ -144,7 +144,6 @@ const MIGRATION = {
 };
 
 const run = liveRun;
-const size = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${((bytes || 0) / 1e6).toFixed(1)} MB`);
 const counts = computed(() => run.value.live?.counts || {});
 // The run's internal last step is not listed.
 const steps = computed(() => (run.value.steps || []).filter((step) => step.step !== "seal"));

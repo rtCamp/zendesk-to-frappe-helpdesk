@@ -1,6 +1,7 @@
 import click
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration.base import NOTE
 from zendesk_to_frappe_helpdesk.zendesk_migration.utils import guard_destructive, init_site_context
 
 from .migrate import TicketMigration
@@ -358,15 +359,38 @@ def clean_ticket_data():
     if targets.extended():
         frappe.db.truncate(targets.TRIAGE_LOG)
     frappe.db.truncate("Communication")
-    frappe.db.truncate("HD Ticket Comment")
-    frappe.db.delete(
-        "File",
-        {"attached_to_doctype": ["in", ["HD Ticket", "HD Ticket Comment", "Communication"]]},
+    # Comment is Frappe's shared table: only the comments on tickets go, internal notes and timeline entries alike.
+    frappe.db.sql(  # nosemgrep
+        """DELETE FROM `tabFile` WHERE attached_to_doctype = %s
+        AND attached_to_name IN (SELECT name FROM `tabComment` WHERE reference_doctype = 'HD Ticket')""",
+        NOTE,
     )
+    if frappe.db.table_exists("HD Comment Reaction"):
+        frappe.db.sql(  # nosemgrep
+            """DELETE FROM `tabHD Comment Reaction`
+            WHERE parent IN (SELECT name FROM `tabComment` WHERE reference_doctype = 'HD Ticket')"""
+        )
+    # Frappe's own "Attachment" log Comments on the notes, then the notes and the tickets' other Comments.
+    frappe.db.sql(  # nosemgrep
+        """DELETE c FROM `tabComment` c JOIN `tabComment` n ON n.name = c.reference_name
+        WHERE c.reference_doctype = %s AND n.reference_doctype = 'HD Ticket'""",
+        NOTE,
+    )
+    frappe.db.delete(NOTE, {"reference_doctype": "HD Ticket"})
+    frappe.db.delete(NOTE, {"reference_doctype": "Communication"})  # Every Communication is gone.
+    frappe.db.delete("File", {"attached_to_doctype": ["in", ["HD Ticket", "Communication"]]})
     # Rows in shared tables that point at tickets
     frappe.db.delete("Tag Link", {"document_type": "HD Ticket"})
     frappe.db.delete("Document Follow", {"ref_doctype": "HD Ticket"})
     frappe.db.delete("ToDo", {"reference_type": "HD Ticket"})
+    # The load's checkpoints and the record of what pull and migrate runs wrote, or the next run would resume past
+    # tickets that are gone.
+    from zendesk_to_frappe_helpdesk.zendesk_migration import ledger
+    from zendesk_to_frappe_helpdesk.zendesk_migration.load_state import TABLE, ensure_table
+
+    ensure_table()
+    frappe.db.sql(f"DELETE FROM `{TABLE}` WHERE job LIKE 'tickets|%%' OR job LIKE 'live|%%'")  # nosemgrep
+    ledger.clear()
     frappe.db.commit()  # nosemgrep
 
 

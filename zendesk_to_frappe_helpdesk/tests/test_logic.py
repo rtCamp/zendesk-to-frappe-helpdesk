@@ -4,7 +4,7 @@ import datetime
 import json
 from collections import defaultdict
 from typing import ClassVar
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.tests import UnitTestCase
@@ -169,10 +169,16 @@ class TestAttachments(UnitTestCase):
 
     def test_names_are_deterministic_so_reruns_add_nothing(self):
         migration = ticket_migration(ticket_file_copies=True)
-        first = migration.attachment_files(self.attachment, "HD Ticket Comment", "301", 7)
-        again = migration.attachment_files(self.attachment, "HD Ticket Comment", "301", 7)
+        first = migration.attachment_files(self.attachment, "Communication", "301", 7)
+        again = migration.attachment_files(self.attachment, "Communication", "301", 7)
         self.assertEqual([file["name"] for file in first], [file["name"] for file in again])
         self.assertEqual(len({file["name"] for file in first}), 2)
+
+    def test_an_internal_notes_file_gets_no_copy_its_customer_could_read(self):
+        files = ticket_migration(ticket_file_copies=True).attachment_files(self.attachment, "Comment", "302", 7)
+        self.assertEqual(
+            [(file["attached_to_doctype"], file["attached_to_name"]) for file in files], [("Comment", "302")]
+        )
 
     def test_azure_flag_only_when_the_column_exists(self):
         without = ticket_migration(_file_has_azure_flag=False).attachment_files(
@@ -249,7 +255,7 @@ class TestMetricFields(UnitTestCase):
 
 
 class TestCommunications(UnitTestCase):
-    """Public comments become Communications and internal ones HD Ticket Comments."""
+    """Public comments become Communications and internal ones Comments, Helpdesk's internal notes."""
 
     def comment(self, comment_id, public, author, created_at, **extra):
         return {
@@ -285,12 +291,15 @@ class TestCommunications(UnitTestCase):
         self.assertEqual(communications["303"]["in_reply_to"], "301")
         self.assertEqual(communications["303"]["message_id"], "<m303@example.test>")
         self.assertEqual(communications["301"]["communication_date"], local(utc(2026, 1, 1, 9)))
+        (note,) = rows["Comment"]
         self.assertEqual(
-            [(comment["name"], comment["reference_ticket"]) for comment in rows["HD Ticket Comment"]], [("302", 7)]
+            {key: note[key] for key in ("name", "comment_type", "reference_doctype", "reference_name")},
+            {"name": "302", "comment_type": "Comment", "reference_doctype": "HD Ticket", "reference_name": 7},
         )
+        self.assertEqual((note["comment_email"], note["comment_by"]), (rows["Comment"][0]["owner"], "Agent One"))
         self.assertEqual(
             sorted((file["attached_to_doctype"], file["attached_to_name"]) for file in rows["File"]),
-            [("Communication", "301"), ("HD Ticket Comment", "302")],
+            [("Comment", "302"), ("Communication", "301")],
         )
 
     def test_author_without_email_gets_a_placeholder_sender(self):
@@ -298,7 +307,7 @@ class TestCommunications(UnitTestCase):
             [self.comment(401, True, 3, utc(2026, 1, 1, 9))], 7, "Subject", []
         )
         communication = rows["Communication"][0]
-        self.assertEqual(communication["sender"], "zendesk-user-3@invalid")
+        self.assertEqual(communication["sender"], "zendesk-user-3@example.invalid")
         self.assertEqual(communication["sender_full_name"], "Phone Only")
 
 
@@ -339,9 +348,11 @@ class TestTicketBatch(UnitTestCase):
         links = rows["Tag Link"]
         self.assertEqual(sorted(link["tag"] for link in links), ["billing", "vip"])
         self.assertTrue(all(link["document_name"] == "5" and link["title"] == "Payout question" for link in links))
-        self.assertEqual(
-            [link["name"] for link in links], [link["name"] for link in self.batch(self.ticket())["Tag Link"]]
-        )
+        # Named after the ticket and tag, so a second run finds the same rows instead of adding copies.
+        names = [link["name"] for link in links]
+        self.assertEqual(len(set(names)), len(links))
+        self.assertTrue(all(name.startswith("zd-") for name in names))
+        self.assertEqual(names, [link["name"] for link in self.batch(self.ticket())["Tag Link"]])
 
     def test_followers_become_liked_by_and_follows_without_unknown_users(self):
         rows = self.batch(self.ticket())
@@ -556,7 +567,8 @@ class TestCustomerNames(UnitTestCase):
     def test_names_carry_no_markup(self):
         self.assertEqual(CustomerMigration.customer_name("<script>Acme</script>", "a@example.test", set()), "Acme")
         self.assertEqual(
-            CustomerMigration.customer_name("<b>Jane</b>", "j@example.test", {"<b>Jane</b>"}),
+            # The duplicates are the names as written: plain, without markup.
+            CustomerMigration.customer_name("<b>Jane</b>", "j@example.test", {"Jane"}),
             "Jane (j@example.test)",
         )
 
@@ -754,7 +766,7 @@ class TestAgentState(UnitTestCase):
 
 class TestCommands(UnitTestCase):
     def test_ticket_clean_takes_yes(self):
-        """`ticket clean --yes` runs without a prompt."""
+        """`ticket clean` takes --yes, so it can run without a prompt."""
         from zendesk_to_frappe_helpdesk.zendesk_migration.ticket import clean
 
         self.assertIn("--yes", [opt for param in clean.params for opt in param.opts])
@@ -1123,7 +1135,8 @@ class TestCustomerStepWrites(UnitTestCase):
 
 class TestUserCleanCommands(UnitTestCase):
     def test_clean_customers_removes_the_customer_members(self):
-        """A member row left behind would make the next customer run skip that customer."""
+        """`user clean-customers` clears HD Customer Member: a row left behind would make the next run skip that
+        customer."""
         import importlib
         import inspect
 
@@ -1414,7 +1427,7 @@ class TestRunMissingTickets(UnitTestCase):
         source = inserted[0]["name"]
 
         def get_value(doctype, name, field):
-            return "9001" if (doctype, name, field) == ("HD Ticket Comment", source, "reference_ticket") else None
+            return "9001" if (doctype, name, field) == ("Comment", source, "reference_name") else None
 
         with patch.object(frappe.db, "get_value", side_effect=get_value):
             self.assertEqual(migration._recover_committed_ticket("5"), "9001")
@@ -1458,8 +1471,8 @@ class TestAttachmentCopies(UnitTestCase):
 
     def test_a_comment_with_no_public_flag_is_the_internal_note_on_its_site_ticket(self):
         def get_all(doctype, filters, fields=None, pluck=None):
-            if doctype == "HD Ticket Comment" and "301" in filters["name"][1]:
-                return [frappe._dict(name="301", ticket="9001")] if fields else ["301"]
+            if doctype == "Comment" and "301" in filters["name"][1]:
+                return [frappe._dict(name="301", reference_name="9001")] if fields else ["301"]
             return []
 
         attachment = {"id": 77, "file_name": "a.png", "content_url": "https://dummy.zendesk.com/attachments/a"}
@@ -1467,7 +1480,7 @@ class TestAttachmentCopies(UnitTestCase):
             items = self.migration().missing([(301, 5, None, [attachment])])
         self.assertEqual(
             [(item["doctype"], item["docname"], item["ticket"]) for item in items],
-            [("HD Ticket Comment", "301", "9001")],
+            [("Comment", "301", "9001")],
         )
 
     def test_credentials_are_never_sent_over_plain_http(self):
@@ -1604,7 +1617,7 @@ class TestReconcileRunMissing(UnitTestCase):
 
         class Planner:
             def rows(self, query, params):
-                return [(5, "Payout question", "open", None, created, CUSTOMER, True, 2, 0, 0, 0)]
+                return [(5, "Payout question", "Can I get paid?", "open", None, created, CUSTOMER, True, 2, 0, 0, 0)]
 
         ticket = frappe._dict(
             subject="Payout question",
@@ -1616,7 +1629,7 @@ class TestReconcileRunMissing(UnitTestCase):
 
         def get_all(doctype, filters, pluck=None):
             # The source note that run-missing adds is the ticket's only internal comment.
-            return ["source-note"] if doctype == "HD Ticket Comment" and filters["reference_ticket"] == "9001" else []
+            return ["source-note"] if doctype == "Comment" and filters["reference_name"] == "9001" else []
 
         with (
             patch.object(migrate_frappe_style, "load_id_map", return_value={"5": "9001"}),
@@ -1697,3 +1710,128 @@ class TestTicketTags(UnitTestCase):
 
         self.assertEqual(ticket_tags(["<script>x</script>", "<>", "a<b"]), ["x", "ab"])
         self.assertEqual(team_names([(1, "<img src=x onerror=alert(1)>Sales")]), {"1": "Sales"})
+
+
+class TestMergeActions(UnitTestCase):
+    """A macro that repeats a field ends as Zendesk leaves the ticket, in one row per field."""
+
+    def test_tag_actions_fold_in_order_and_any_other_field_ends_with_its_last_value(self):
+        import copy
+
+        from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+        from zendesk_to_frappe_helpdesk.zendesk_migration.macros.migrate import merge_actions
+
+        field, value = targets.MACRO_ACTION_FIELDS["field"], targets.MACRO_ACTION_FIELDS["value"]
+
+        def row(name, text):
+            return {field: name, value: text}
+
+        actions = [
+            row("_add_tags", "vip,refund"),
+            row("_remove_tags", "old"),
+            row("priority", "low"),
+            row("_add_tags", "refund,billing,"),
+            row("_remove_tags", "stale,old"),
+            row("priority", "urgent"),
+            row("_set_tags", "a"),
+            row("_set_tags", "b"),
+        ]
+        given = copy.deepcopy(actions)
+        # A set replaces every tag, so the additions and removals before it come to nothing, and the last set wins.
+        self.assertEqual(merge_actions(actions), [row("_set_tags", "b"), row("priority", "urgent")])
+        self.assertEqual(actions, given)
+        self.assertEqual(
+            merge_actions(actions[:6]),
+            [row("_add_tags", "vip,refund,billing"), row("_remove_tags", "old,stale"), row("priority", "urgent")],
+        )
+        self.assertEqual(merge_actions([row("_add_tags", ""), row("_add_tags", "a")]), [row("_add_tags", "a")])
+        # Zendesk applies each action in turn: what a later action adds or removes overrides an earlier one.
+        cases = {
+            (("_add_tags", "x"), ("_set_tags", "y"), ("_add_tags", "z")): [row("_set_tags", "y,z")],
+            (("_add_tags", "a"), ("_remove_tags", "a"), ("_add_tags", "a")): [row("_add_tags", "a")],
+            (("_add_tags", "a"), ("_remove_tags", "a")): [row("_remove_tags", "a")],
+            (("_set_tags", "a,b"), ("_remove_tags", "a,b")): [row("_set_tags", "")],
+        }
+        for given_actions, expected in cases.items():
+            with self.subTest(given_actions):
+                self.assertEqual(merge_actions([row(*action) for action in given_actions]), expected)
+
+
+class TestNotificationSettings(UnitTestCase):
+    """A migrated user gets every email notification on, whichever way the Frappe version names the user."""
+
+    def settings(self, has_user_field):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.user import customer_migrate
+
+        meta = MagicMock()
+        meta.has_field.side_effect = lambda fieldname: fieldname == "user" and has_user_field
+        with patch.object(customer_migrate, "get_meta", return_value=meta) as get_meta:
+            row = customer_migrate.notification_settings("jane@example.test")
+        get_meta.assert_called_once_with("Notification Settings")
+        return row
+
+    def test_the_user_field_is_written_only_where_the_doctype_has_it(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.user import agent_migrate, customer_migrate
+
+        older, newer = self.settings(True), self.settings(False)
+        self.assertEqual(older.pop("user"), "jane@example.test")
+        self.assertNotIn("user", newer)
+        self.assertEqual(older, newer)  # Nothing else differs between the versions.
+        self.assertEqual(
+            (newer["doctype"], newer["name"], newer["enabled"]), ("Notification Settings", "jane@example.test", 1)
+        )
+        emails = {key: value for key, value in newer.items() if key.startswith("enable_email")}
+        self.assertEqual(len(emails), 6)
+        self.assertEqual(set(emails.values()), {1})
+        self.assertIs(agent_migrate.notification_settings, customer_migrate.notification_settings)
+
+
+class TestRuleRotation(UnitTestCase):
+    """Each team rule rotates through the members in the order the members were added."""
+
+    def run_step(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.user import agent_migrate
+
+        migration = agent_step(
+            zendesk_group_map={1: "Support", 2: "Billing"}, _hash_pool=[f"hash-{index}" for index in range(50)]
+        )
+        members = {
+            "Support": ["u3@example.test", "u1@example.test", "u2@example.test"],
+            "Billing": ["u1@example.test", "u3@example.test", "u2@example.test"],
+        }
+        member_queries = []
+
+        def get_all(doctype, **kwargs):
+            if doctype == "HD Team Member":
+                member_queries.append(kwargs)
+                return list(members[kwargs["filters"]["parent"]])
+            return ["u1@example.test"]  # Assignment Rule User of Billing's own rule.
+
+        db = MagicMock()
+        db.get_value.side_effect = lambda doctype, team, field: "Billing rule" if team == "Billing" else None
+        db.get_all.side_effect = get_all
+        with (
+            patch.object(agent_migrate, "db", db),
+            patch.object(agent_migrate, "append_number_if_name_exists", side_effect=lambda doctype, name: name),
+            patch.object(migration, "bulk_insert") as bulk_insert,
+        ):
+            migration.migrate_assignment_rule()
+        written = {call.kwargs["doctype"]: call.args[0] for call in bulk_insert.call_args_list}
+        return written, member_queries
+
+    def test_each_team_rotates_in_member_order_and_a_rule_it_had_keeps_its_members(self):
+        written, member_queries = self.run_step()
+        self.assertEqual([query["order_by"] for query in member_queries], ["name asc", "name asc"])
+        rules = {row["name"] for row in written["Assignment Rule"]}
+        self.assertEqual(len(rules), 1)  # Billing keeps the rule it has.
+        (new_rule,) = rules
+        rotation = {}
+        for row in written["Assignment Rule User"]:
+            rotation.setdefault(row["parent"], []).append((row["idx"], row["user"]))
+        self.assertEqual(
+            {parent: sorted(users) for parent, users in rotation.items()},
+            {
+                new_rule: [(1, "u3@example.test"), (2, "u1@example.test"), (3, "u2@example.test")],
+                "Billing rule": [(2, "u3@example.test"), (3, "u2@example.test")],  # u1 is in it already, at 1.
+            },
+        )

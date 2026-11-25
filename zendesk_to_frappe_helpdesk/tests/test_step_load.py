@@ -176,7 +176,7 @@ class TestDropIndexes(LoadTestCase):
     def test_a_table_without_secondary_indexes_leaves_no_record(self):
         migration = object.__new__(TicketMigration)
         migration._logger = get_logger()
-        with patch.object(TicketMigration, "_get_table_indexes", lambda self, doctype: [], create=True):
+        with patch.object(TicketMigration, "_get_table_indexes", lambda self, doctype: []):
             guard = IndexGuard(migration, ["HD Ticket"])
             guard.drop()
             self.assertEqual(pending_index_doctypes(), ["HD Ticket"])

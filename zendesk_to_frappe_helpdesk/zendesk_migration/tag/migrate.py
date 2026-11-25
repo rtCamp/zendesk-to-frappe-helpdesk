@@ -3,6 +3,7 @@ from frappe.utils import get_datetime
 from rich.progress import Progress
 
 from ..base import ZendeskMigrationBase
+from ..utils import helpdesk_tag_fields, ticket_tags
 
 
 class TagMigration(ZendeskMigrationBase):
@@ -46,10 +47,14 @@ class TagMigration(ZendeskMigrationBase):
 
             while True:
                 batch = []
-                for doc in self.get_data(start=current_start, limit=page_size):
+                extra = helpdesk_tag_fields()
+                rows = list(self.get_data(start=current_start, limit=page_size))
+                # Named as tickets, rules, the plan and reset name them: plain, trimmed, cut to a name's length.
+                for name in ticket_tags(row.get("name") for row in rows):
                     frappe_doc = {
                         "doctype": self.doctype,
-                        "name": doc.get("name"),
+                        "name": name,
+                        **extra,
                         "creation": get_datetime(),
                         "modified": get_datetime(),
                         "modified_by": session.user,
@@ -58,14 +63,15 @@ class TagMigration(ZendeskMigrationBase):
                     }
                     batch.append(frappe_doc)
 
-                if not batch:
+                if not rows:
                     break
 
-                self.bulk_insert(batch)
+                if batch:
+                    self.bulk_insert(batch)
                 db.commit()  # nosemgrep
-                progress.update(task, advance=len(batch))
+                progress.update(task, advance=len(rows))
 
-                if len(batch) < page_size:
+                if len(rows) < page_size:
                     break
 
                 current_start += page_size

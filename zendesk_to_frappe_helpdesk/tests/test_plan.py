@@ -4,8 +4,9 @@ the reconciliation report.
 A second run must be a no-op, and the plan's counts must match what apply writes.
 """
 
+import datetime
 import json
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import click
 import frappe
@@ -13,6 +14,7 @@ from frappe.tests import UnitTestCase
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import plan as plan_module
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration.base import NOTE
 from zendesk_to_frappe_helpdesk.zendesk_migration.plan import (
     PlanError,
     Planner,
@@ -393,3 +395,82 @@ class TestPlannerRuleUsers(UnitTestCase):
             self.planner().plan_views()
         step.assert_called_once_with(dry_run=True, planned_users={"agent@example.test"})
         step.return_value.postgres_conn.close.assert_called_once()
+
+
+class TestPlanMacros(UnitTestCase):
+    """The macros step plans with the users the plan creates, counts what Helpdesk accepts and lists the rest."""
+
+    def planner(self):
+        planner = Planner(conn=None)
+        planner.seen["User"] = {"agent@example.test", "not an email"}
+        return planner
+
+    def test_accepted_macros_are_counted_refused_ones_listed_and_the_connection_closed(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.macros import migrate as macro_step
+
+        step = MagicMock()
+        step.return_value.migratable_ids.return_value = {"1", "2", "3"}
+        step.return_value.left_out_items = ["macro 9 'B': it has no action", "macro 8 'A': it removes every tag"]
+        planner = self.planner()
+        with (
+            patch.object(targets, "extended", return_value=True),
+            patch.object(macro_step, "MacrosMigration", step),
+            patch.object(macro_step, "migrated_macro_ids", return_value={"1"}) as migrated,
+        ):
+            planner.plan_macros()
+        step.assert_called_once_with(dry_run=True, planned_users={"agent@example.test"})
+        migrated.assert_called_once_with({"1", "2", "3"})  # The refused macros are not looked for on the site.
+        step.return_value.postgres_conn.close.assert_called_once()
+        self.assertEqual((planner.create[targets.MACRO], planner.skip[targets.MACRO]), (2, 1))
+        self.assertEqual(
+            planner.left_out,
+            {"macros left out (Helpdesk would refuse them)": sorted(step.return_value.left_out_items)},
+        )
+
+        step.reset_mock()
+        step.return_value.migratable_ids.side_effect = RuntimeError("export gone")
+        with (
+            patch.object(targets, "extended", return_value=True),
+            patch.object(macro_step, "MacrosMigration", step),
+            self.assertRaises(RuntimeError),
+        ):
+            self.planner().plan_macros()
+        step.return_value.postgres_conn.close.assert_called_once()
+
+        skipped = self.planner()
+        with (
+            patch.object(targets, "extended", return_value=False),
+            patch.object(macro_step, "MacrosMigration") as unused,
+        ):
+            skipped.plan_macros()
+        unused.assert_not_called()
+        self.assertEqual(skipped.left_out, {f"skipped without {targets.TITLE}": [f"macros: {targets.SKIP_REASON}"]})
+        self.assertEqual(skipped.create[targets.MACRO], 0)
+
+
+class TestPlanInternalNotes(UnitTestCase):
+    def test_internal_comments_are_planned_as_core_comments_with_their_files(self):
+        created = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
+        # 4 public files and 5 internal ones: only a public reply's file gets a copy on its ticket.
+        for copies, files in ((False, 9), (True, 13)):
+            pages = iter([[(8, created)], []])
+            planner = Planner(conn=None, options={"ticket_file_copies": copies})
+
+            def rows(query, params=None, pages=pages):
+                if "ORDER BY id LIMIT" in query:
+                    return next(pages)
+                if "FILTER (WHERE public)" in query:
+                    return [(2, 3, 4, 5)]  # Public, internal, public files, internal files.
+                return []
+
+            with (
+                patch.object(planner, "rows", rows),
+                patch.object(planner, "site_ticket_creations", return_value={}),
+                patch.object(plan_module, "existing", return_value=set()),
+            ):
+                planner.plan_tickets()
+            with self.subTest(copies=copies):
+                self.assertEqual(planner.create[NOTE], 3)
+                self.assertEqual(planner.create["Communication"], 2)
+                self.assertEqual(planner.create["File"], files)
+                self.assertNotIn("HD Ticket Comment", planner.create)

@@ -10,7 +10,12 @@
     <div class="ms-auto flex flex-wrap items-center gap-2">
       <template v-if="locked">
         <Badge theme="green" :label="`Locked by ${S.server.lock.by}`" />
-        <Button label="Unlock" :disabled="!!S.busy" @click="actions.unlock" />
+        <Button
+          label="Unlock"
+          :disabled="!!S.busy || liveLive"
+          :tooltip="liveLive ? 'Pause the pull and migrate run to change the mapping' : ''"
+          @click="actions.unlock"
+        />
       </template>
       <template v-else>
         <span v-if="S.server.blockers.length" class="text-p-sm text-ink-gray-5">
@@ -82,7 +87,7 @@
 <script setup>
 import { Badge, Button } from "frappe-ui";
 import { computed, ref } from "vue";
-import { S, actions, dataPulled, fromZendesk, go, locked, nextStep } from "../connector";
+import { actions, dataPulled, fromZendesk, go, liveLive, locked, nextStep, S } from "../connector";
 import MappingOptions from "./MappingOptions.vue";
 import MappingSection from "./MappingSection.vue";
 import StepNav from "./StepNav.vue";

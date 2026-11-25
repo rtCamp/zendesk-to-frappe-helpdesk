@@ -587,6 +587,12 @@ def save_section(name: str, values: dict) -> dict:
     doc = frappe.get_doc(MAPPING, name)
     for row in doc.rows:
         if row.source in values and (values[row.source] or "") != (row.value or ""):
+            # A field target becomes a column the run writes, so it must be one the page offered.
+            choices = row_choices(name, row)
+            if values[row.source] and choices is not None and values[row.source] not in {c["name"] for c in choices}:
+                raise conf.ConnectorError(
+                    _("{0} cannot map to {1}.").format(row.label or row.source, values[row.source])
+                )
             row.value = values[row.source] or ""
             row.status = status_of(row.value, row.required, True)
     if name == "custom_fields" and sum(row.value == "ticket_type" for row in doc.rows) > 1:
@@ -710,17 +716,18 @@ def field_targets(rows: dict) -> dict:
     try:
         with conn.cursor() as cur:
             labels = {field_id: definition["labels"] for field_id, definition in custom_fields.definitions(cur).items()}
+            portal = custom_fields.portal_field_ids(cur)
     finally:
         conn.close()
     taken = set()
 
-    def create(doctype: str, title: str, source: str, fieldtype: str, options: str | None = None) -> str:
+    def create(doctype: str, title: str, source: str, fieldtype: str, options: str | None = None, **extra) -> str:
         name = "zendesk_" + re.sub(r"[^a-z0-9_]", "", frappe.scrub(title or ""))[:50].strip("_")
         if name == "zendesk_" or (doctype, name) in taken:
             name = re.sub(r"[^a-z0-9_]", "", f"zendesk_{frappe.scrub(title or '')}_{source}")[:60]
         taken.add((doctype, name))
         out["create"].append(
-            {"doctype": doctype, "fieldname": name, "label": title, "fieldtype": fieldtype, "options": options}
+            {"doctype": doctype, "fieldname": name, "label": title, "fieldtype": fieldtype, "options": options, **extra}
         )
         return name
 
@@ -736,7 +743,9 @@ def field_targets(rows: dict) -> dict:
                 if fieldtype == "Select"
                 else None
             )
-            out["HD Ticket"][row.source] = create("HD Ticket", row.label, row.source, fieldtype, options)
+            out["HD Ticket"][row.source] = create(
+                "HD Ticket", row.label, row.source, fieldtype, options, customer_visible=row.source in portal
+            )
         elif value and value != SKIP:
             out["HD Ticket"][row.source] = value
     for row in rows.get("user_fields", []):

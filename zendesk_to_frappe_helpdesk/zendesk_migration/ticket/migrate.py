@@ -19,10 +19,19 @@ from psycopg2.extras import RealDictCursor
 from rich.progress import Progress
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
-from zendesk_to_frappe_helpdesk.zendesk_migration.utils import NAME_LENGTH, clip, plain, team_names, valid_email
+from zendesk_to_frappe_helpdesk.zendesk_migration.utils import (
+    NAME_LENGTH,
+    clip,
+    insert_tags,
+    placeholder_email,
+    requester_email,
+    ticket_subject,
+    ticket_tags,
+    valid_email,
+)
 
 from .. import custom_fields
-from ..base import ZendeskMigrationBase
+from ..base import NOTE, ZendeskMigrationBase, note_row
 from ..csv_generator import CSVGenerator
 from ..intent import SENTIMENT_MAP, IntentMigration
 from ..load_state import Checkpoint, IndexGuard, checkpoints
@@ -51,7 +60,7 @@ PAGE_RETRIES = 5
 BATCH_DOCTYPES = [
     "HD Ticket",
     "Communication",
-    "HD Ticket Comment",
+    NOTE,
     "File",
     "Tag Link",
     "Document Follow",
@@ -90,18 +99,15 @@ def local_datetime(value):
     return convert_utc_to_system_timezone(get_datetime(value)).replace(tzinfo=None)
 
 
+def feedback_text(rating: dict) -> str:
+    """A satisfaction rating's reason and comment, the parts it has, as one line."""
+    return ": ".join(str(part) for part in (rating.get("reason"), rating.get("comment")) if part)
+
+
 def comment_order(comment: dict):
     """Sort key that orders comments by creation time, with any comment that has none first."""
     created_at = comment.get("created_at")
     return (created_at is not None, created_at if created_at is not None else 0)
-
-
-def ticket_tags(tags) -> list[str]:
-    """A ticket's tags as Helpdesk can hold them: each cut to a Tag's name length, empty ones and repeats left out.
-
-    Zendesk allows longer tags than a Tag's name holds, and a tag names its Tag, so it loses any markup.
-    Reset cleans them the same way when it looks them up."""
-    return [tag for tag in dict.fromkeys(plain(str(tag))[:NAME_LENGTH] for tag in tags or [] if tag) if tag]
 
 
 def safe_file_name(name: str) -> str:
@@ -152,6 +158,9 @@ def unmapped_values(cursor, table: str, profile) -> str:
     return f"Tickets use values with no Helpdesk {columns}: {'; '.join(problems)}. Map them in values."
 
 
+FORM_TAGS = ["form", "input", "button", "select", "textarea", "option"]
+
+
 def comment_content(comment: dict) -> str:
     """A comment's HTML as Frappe stores a Text Editor value, with scripts and unsafe attributes removed.
 
@@ -161,7 +170,9 @@ def comment_content(comment: dict) -> str:
     html = comment.get("html_body") or ""
     if "<" not in html and ">" not in html:
         return html
-    return sanitize_html(html, linkify=True)
+    # Always: Frappe passes any text that parses as JSON through unsanitised, and a comment can be such text. Form
+    # controls go too, as a comment could pose as a sign-in form in an agent's view.
+    return sanitize_html(html, linkify=True, always_sanitize=True, disallowed_tags=FORM_TAGS)
 
 
 def triage_fields(triage: dict) -> dict:
@@ -307,7 +318,7 @@ class TicketMigration(ZendeskMigrationBase):
             doc = {
                 # Direct mappings
                 "name": ticket.get("id"),
-                "subject": (ticket.get("subject") or "")[:NAME_LENGTH],
+                "subject": ticket_subject(ticket.get("subject"), ticket.get("description")),
                 "description": ticket.get("description"),
                 "creation": created_at,
                 "opening_date": getdate(created_at) if created_at else None,
@@ -331,6 +342,7 @@ class TicketMigration(ZendeskMigrationBase):
                 "requester": self.get_assignee_name(str(ticket.get("requester_id")))
                 if ticket.get("requester_id")
                 else None,
+                "_zd_requester_id": ticket.get("requester_id"),
             }
             for field in ticket.get("custom_fields") or []:
                 field_id = str(field.get("id"))
@@ -478,6 +490,7 @@ class TicketMigration(ZendeskMigrationBase):
         self.ensure_tags({link["tag"] for link in rows.get("Tag Link", [])})
         self.ensure_ticket_types({row.get("ticket_type") for row in rows.get("HD Ticket", [])} - {None, ""})
         self.ensure_intents({row.get(targets.TRIAGE_FIELDS["intent"]) for row in rows.get("HD Ticket", [])} - {None})
+        self.ensure_options(rows.get("HD Ticket", []))
         for doctype in BATCH_DOCTYPES:
             if rows.get(doctype):
                 self.bulk_insert(rows[doctype], doctype=doctype)
@@ -542,11 +555,22 @@ class TicketMigration(ZendeskMigrationBase):
         if missing:
             self.bulk_insert(missing, doctype=targets.INTENT)
 
+    def ensure_options(self, tickets: list[dict]):
+        """Add to each drop-down field the values these tickets give it that it lacks, so agents can save them."""
+        if not tickets or self.dry_run:
+            return
+        for fieldname in sorted(set(self._field_targets.values())):
+            added = custom_fields.add_select_options(
+                "HD Ticket", fieldname, {ticket.get(fieldname) for ticket in tickets}
+            )
+            if added:
+                self._logger.info("Options added to HD Ticket %s, which tickets hold: %s", fieldname, added)
+
     def ensure_tags(self, tags: set[str]):
         """Create the Tag records a page of tickets uses. A Tag is named by the tag itself."""
         if not tags or self.dry_run:
             return
-        db.bulk_insert("Tag", fields=["name"], values=[[tag] for tag in sorted(tags)], ignore_duplicates=True)
+        insert_tags(tags)
 
     def ensure_ticket_types(self, types: set[str]):
         """Create the HD Ticket Types a page of tickets uses, so no link dangles. A type is named by itself."""
@@ -886,6 +910,7 @@ class TicketMigration(ZendeskMigrationBase):
             assigned_to = doc.pop("assignee", None)
             owner = doc.pop("submitter", None) or session.user
             requester = doc.pop("requester", None)
+            requester_id = doc.pop("_zd_requester_id", None)
             tags = ticket_tags(doc.pop("_zd_tags", None))
             follower_users = (
                 self.get_agent_user(follower_id, "follower") for follower_id in doc.pop("_zd_followers", None) or []
@@ -908,7 +933,7 @@ class TicketMigration(ZendeskMigrationBase):
                 "subject": doc.get("subject", ""),
                 "customer": customer,
                 "contact": requester if customer else None,
-                "raised_by": requester,
+                "raised_by": requester_email(requester, requester_id),
                 "_assign": json.dumps([assigned_to]) if assigned_to else None,
                 "_user_tags": ",".join(tags) if tags else None,
                 "_liked_by": json.dumps(followers) if followers else None,
@@ -921,9 +946,7 @@ class TicketMigration(ZendeskMigrationBase):
                 rating = RATING_MAP.get(ticket_rating.get("score"), None)
                 if rating is not None:
                     frappe_doc["feedback_rating"] = rating
-                    frappe_doc["feedback_extra"] = (
-                        f"{ticket_rating.get('reason', '')}: {ticket_rating.get('comment', '')}"
-                    )
+                    frappe_doc["feedback_extra"] = feedback_text(ticket_rating)
 
             self.apply_metric_fields(frappe_doc, matrix_map.get(str(ticket_name), []))
             if self._extended:
@@ -1129,7 +1152,7 @@ class TicketMigration(ZendeskMigrationBase):
                         existing_ids = {
                             str(row[0])
                             for row in db.sql(  # nosemgrep
-                                f"SELECT name FROM `tabHD Ticket Comment` WHERE name IN ({id_placeholders})",
+                                f"SELECT name FROM `tab{NOTE}` WHERE name IN ({id_placeholders})",
                                 all_comment_ids,
                             )
                         } | {
@@ -1214,9 +1237,7 @@ class TicketMigration(ZendeskMigrationBase):
             }
             new_tags = all_tags - existing_tag_names
             if new_tags:
-                frappe.db.bulk_insert(
-                    "Tag", fields=["name"], values=[[tag] for tag in new_tags], ignore_duplicates=True
-                )
+                insert_tags(new_tags)
 
         # 2. Read the current _user_tags. This doubles as an existence check: tickets missing from the
         # result are not on the site and are skipped.
@@ -1360,11 +1381,6 @@ class TicketMigration(ZendeskMigrationBase):
         with self.postgres_conn.cursor() as cursor:
             self._ticket_fields = custom_fields.definitions(cursor, self.ticket_fields_collection_name)
 
-    def _prefetch_group_ids(self):
-        with self.postgres_conn.cursor() as cursor:
-            cursor.execute(sql.SQL("SELECT id, name FROM {}").format(sql.Identifier(self.group_collection_name)))
-            self.group_id_map = team_names(cursor.fetchall())
-
     def get_assignee_name(self, assignee_id: str | None) -> str:
         """Email of a requester, submitter or comment author.
 
@@ -1466,15 +1482,15 @@ class TicketMigration(ZendeskMigrationBase):
         self.save_url_attachments(url_attachments)
 
     def insert_communications(self, rows: dict[str, list[dict]]) -> None:
-        """Insert the Communication, HD Ticket Comment and File rows that build_communications returns."""
-        for doctype in ("Communication", "HD Ticket Comment", "File"):
+        """Insert the Communication, Comment and File rows that build_communications returns."""
+        for doctype in ("Communication", NOTE, "File"):
             if rows.get(doctype):
                 self.bulk_insert(rows[doctype], doctype=doctype)
 
     def build_communications(
         self, comments: list[dict], ticket_name, subject: str, notifications: list[dict]
     ) -> tuple[dict[str, list[dict]], dict]:
-        """Communications (public), HD Ticket Comments (internal) and attachment Files for one ticket.
+        """Communications (public), Comments (internal notes) and attachment Files for one ticket.
 
         Returns the rows keyed by doctype, and the inline-image URLs found per Communication.
         """
@@ -1494,19 +1510,12 @@ class TicketMigration(ZendeskMigrationBase):
             created_at = local_datetime(comment.get("created_at"))
             docname = str(comment.get("id"))
             if not is_public:
-                doctype = "HD Ticket Comment"
+                doctype = NOTE
+                author_name = clip(self.user_name_map.get(author_id) or author or "")
+                # A note needs an author, which an author with no email is not.
+                note_author = author or self.profile.unknown_author
                 rows[doctype].append(
-                    {
-                        "name": docname,
-                        "doctype": doctype,
-                        "modified_by": author,
-                        "owner": author,
-                        "content": comment_content(comment),
-                        "creation": created_at,
-                        "modified": created_at,
-                        "commented_by": author,
-                        "reference_ticket": ticket_name,
-                    }
+                    note_row(docname, ticket_name, note_author, author_name, comment_content(comment), created_at)
                 )
             else:
                 doctype = "Communication"
@@ -1516,7 +1525,7 @@ class TicketMigration(ZendeskMigrationBase):
                 via_from = via_source.get("from", {})
                 recipients = via_to.get("address", None)
                 # Authors without an email, such as phone-only users, get a placeholder that cannot receive mail.
-                sender = via_from.get("address") or author or f"zendesk-user-{author_id}@invalid"
+                sender = via_from.get("address") or (author if valid_email(author) else placeholder_email(author_id))
 
                 ccs = []
                 cc_ids = via_to.get("email_ccs", [])
@@ -1563,9 +1572,10 @@ class TicketMigration(ZendeskMigrationBase):
     def attachment_files(self, attachment: dict, doctype: str, docname: str, ticket_name) -> list[dict]:
         """File rows for one Zendesk attachment.
 
-        One row is attached to its comment's document. With ticket_file_copies, a second row is attached to
-        its ticket, because Helpdesk's agent UI reads only the comment's files. The rows are named by the
-        attachment id, so a re-run finds the same names instead of adding copies.
+        One row is attached to its comment's document. With ticket_file_copies, a public reply's file gets a
+        second row on its ticket. An internal note's file never does: Helpdesk serves a file to whoever can read
+        any row of it, and the ticket's customer can read the ticket. The rows are named by the attachment id, so
+        a re-run finds the same names instead of adding copies.
         """
         key = attachment.get("id")
         file_name = self.profile.attachment_file_names.get(key) or attachment.get("file_name") or str(key)
@@ -1590,7 +1600,7 @@ class TicketMigration(ZendeskMigrationBase):
                 "name": self.deterministic_name("file", key, doctype),
             }
         ]
-        if self.ticket_file_copies:
+        if self.ticket_file_copies and doctype != NOTE:
             files.append(
                 {
                     **base,
@@ -1666,7 +1676,7 @@ class TicketMigration(ZendeskMigrationBase):
                         ticket_name = str(doc["name"])
                         comments = sorted(comment_map.get(ticket_name, []), key=comment_order)
                         for comment in comments:
-                            doctype = "Communication" if comment.get("public", True) else "HD Ticket Comment"
+                            doctype = "Communication" if comment.get("public", True) else NOTE
                             docname = str(comment.get("id"))
                             for attachment in comment.get("attachments") or []:
                                 attachment_batch.extend(

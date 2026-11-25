@@ -29,6 +29,20 @@ def intent_records(keys, taken=()) -> list[dict]:
     return records
 
 
+def ensure_intents(keys, dry_run: bool = False):
+    """Create the intents named by *keys* that the site lacks, so a macro or rule that sets one links to it."""
+    keys = {key for key in keys if key}
+    if not keys or dry_run:
+        return
+    new = sorted(keys - set(frappe.get_all(targets.INTENT, {"name": ["in", list(keys)]}, pluck="name")))
+    if not new:
+        return
+    titles = [intent_title(key) for key in new]
+    taken = frappe.get_all(targets.INTENT, {targets.TITLE_FIELD: ["in", titles]}, pluck=targets.TITLE_FIELD)
+    for record in intent_records(new, taken):
+        frappe.get_doc({"doctype": targets.INTENT, **record}).insert(ignore_permissions=True, set_name=record["name"])
+
+
 class IntentMigration(ZendeskMigrationBase):
     """Create frappe_helpdesk_essentials's intents, sub-intents and sentiments. Does nothing without the app."""
 

@@ -45,7 +45,11 @@ def run(
     migration.run()
 
 
-@views.command("clean", help="Delete every HD Ticket view, migrated or not, and the views' team restrictions.")
+@views.command(
+    "clean",
+    help="Delete every HD Ticket view but Helpdesk's standard ones, migrated or not, and with Frappe Helpdesk Essentials "
+    "the views' team restrictions.",
+)
 @click.confirmation_option(
     prompt="Are you sure you want to delete?",
     help="Delete without asking",
@@ -55,7 +59,10 @@ def clean(ctx):
     guard_destructive()
     import frappe
 
-    frappe.db.delete("HD View", {"dt": "HD Ticket"})
+    frappe.db.delete("HD View", {"dt": "HD Ticket", "is_standard": 0})  # Helpdesk's own views stay
     if targets.extended():
-        frappe.db.delete(targets.VIEW_TEAM)
+        # The restrictions of the views deleted above: Helpdesk's standard views keep theirs.
+        frappe.db.sql(  # nosemgrep
+            f"DELETE FROM `tab{targets.VIEW_TEAM}` WHERE parent NOT IN (SELECT name FROM `tabHD View`)"
+        )
     frappe.db.commit()  # nosemgrep

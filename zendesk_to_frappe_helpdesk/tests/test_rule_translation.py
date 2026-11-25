@@ -3,7 +3,7 @@
 None as the expected output means the condition or action has no exact Helpdesk equivalent, so the whole rule
 is left out and reported."""
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 from frappe.tests import UnitTestCase
 
@@ -381,16 +381,29 @@ class TestMacroTicketTypes(UnitTestCase):
     """A macro that sets a type creates it, or Helpdesk's validation refuses the macro."""
 
     def test_type_a_macro_sets_is_created(self):
+        from unittest.mock import MagicMock
+
         from zendesk_to_frappe_helpdesk.zendesk_migration.macros import migrate as macros
 
         migration = bare(
-            macros.MacrosMigration, doctype=targets.MACRO, dry_run=False, ticket_field_keys={}, ticket_fields={}
+            macros.MacrosMigration,
+            doctype=targets.MACRO,
+            dry_run=False,
+            ticket_field_keys={},
+            ticket_fields={},
+            group_id_map={},
+            user_id_map={},
+            left_out_items=[],
         )
+        migration._logger = MagicMock()
         with patch.object(macros, "ensure_ticket_type") as ensure:
             self.assertEqual(migration.macro_action("type", "task"), ("ticket_type", "Task"))
+            migration.transform_macro({"id": 1, "title": "Task", "actions": [{"field": "type", "value": "task"}]})
             ensure.assert_called_once_with("Task", False)
             ensure.reset_mock()
-            migration.macro_action("priority", "high")
+            # A macro Helpdesk would refuse is left out whole, so it creates no type either.
+            refused = [{"field": "type", "value": "task"}, {"field": "set_tags", "value": ""}]
+            migration.transform_macro({"id": 2, "title": "Clear", "actions": refused})
             ensure.assert_not_called()
 
 
@@ -682,6 +695,106 @@ class TestMacroReporting(UnitTestCase):
         self.assertIn("{{ ticket.url }}", warnings)
 
 
+class TestMacrosHelpdeskRefuses(UnitTestCase):
+    """A macro holds what Zendesk does with it, or is left out whole when Helpdesk would refuse it."""
+
+    def migration(self):
+        from unittest.mock import MagicMock
+
+        from zendesk_to_frappe_helpdesk.zendesk_migration.macros import migrate as macros
+
+        migration = bare(
+            macros.MacrosMigration,
+            doctype=targets.MACRO,
+            dry_run=True,
+            user_id_map={},
+            group_id_map={"10": "Support"},
+            ticket_field_keys={},
+            ticket_fields={},
+            left_out_items=[],
+        )
+        migration._logger = MagicMock()
+        return migration
+
+    def build(self, actions, restriction=None):
+        parent, rows, stats = self.migration().transform_macro(
+            {"id": 900, "title": "Refund", "restriction": restriction, "actions": actions}
+        )
+        fields = targets.MACRO_ACTION_FIELDS
+        return parent, [(row[fields["field"]], row[fields["value"]]) for row in rows], stats
+
+    def test_repeated_actions_end_as_zendesk_leaves_the_ticket(self):
+        _parent, rows, stats = self.build(
+            [
+                {"field": "current_tags", "value": "vip refund"},
+                {"field": "priority", "value": "low"},
+                {"field": "current_tags", "value": "refund billing"},
+                {"field": "priority", "value": "urgent"},
+            ]
+        )
+        from zendesk_to_frappe_helpdesk.zendesk_migration.profile import active_profile
+
+        priority = active_profile().priority_map["urgent"]
+        self.assertEqual(rows, [("_add_tags", "vip,refund,billing"), ("priority", priority)])
+        self.assertIsNone(stats["refusal"])
+
+    def test_a_tag_action_with_no_tags_is_dropped_and_reported(self):
+        _parent, rows, stats = self.build(
+            [{"field": "remove_tags", "value": "  "}, {"field": "comment_value", "value": "<p>Thanks</p>"}]
+        )
+        self.assertEqual(rows, [])
+        self.assertEqual([skipped["field"] for skipped in stats["skipped_actions"]], ["_remove_tags"])
+        self.assertIsNone(stats["refusal"])
+
+    def test_a_response_with_no_text_is_no_response(self):
+        parent, rows, stats = self.build(
+            [{"field": "comment_value_html", "value": "<p> </p>"}, {"field": "status", "value": "solved"}]
+        )
+        self.assertEqual((parent[targets.MACRO_FIELDS["has_response"]], len(rows)), (0, 1))
+        self.assertIsNone(stats["refusal"])
+
+    def test_what_helpdesk_would_refuse_is_named(self):
+        cases = {
+            "removes every tag": [{"field": "set_tags", "value": ""}],
+            "no action or response": [{"field": "comment_value_html", "value": "<br>"}],
+            "cannot read": [{"field": "comment_value", "value": "{% unless ticket.status %}Hi{% endunless %}"}],
+        }
+        for expected, actions in cases.items():
+            self.assertIn(expected, self.build(actions)[2]["refusal"])
+        unmapped_team = self.build([{"field": "status", "value": "open"}], {"type": "Group", "id": 99})
+        self.assertIn("not migrated as teams", unmapped_team[2]["refusal"])
+        mapped_team = self.build([{"field": "status", "value": "open"}], {"type": "Group", "id": 10})
+        self.assertIsNone(mapped_team[2]["refusal"])
+
+    def test_a_refused_macro_is_left_out_of_the_plan_and_the_run(self):
+        from unittest.mock import MagicMock
+
+        from zendesk_to_frappe_helpdesk.zendesk_migration.macros import migrate as macros
+
+        refused = {"id": 901, "title": "Clear", "actions": [{"field": "set_tags", "value": ""}]}
+        kept = {"id": 902, "title": "Solve", "actions": [{"field": "status", "value": "solved"}]}
+        planner = self.migration()
+        planner.get_data = MagicMock(return_value=[refused, kept])
+        self.assertEqual(planner.migratable_ids(), {"902"})
+        self.assertEqual(len(planner.left_out_items), 1)
+        self.assertIn("macro 901 'Clear'", planner.left_out_items[0])
+
+        runner = self.migration()
+        runner.collection_name, runner.start, runner.limit = "zendesk_macros", 0, 1000
+        runner.postgres_conn = MagicMock()
+        runner.postgres_conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (2,)
+        runner.get_data = MagicMock(side_effect=[[refused, kept], []])
+        inserted = []
+        runner.bulk_insert = lambda batch, doctype=None: inserted.extend(batch if doctype is None else [])
+        with (
+            patch.object(targets, "extended", return_value=True),
+            patch.object(macros, "migrated_macro_ids", return_value=set()),
+        ):
+            runner.migrate()
+        self.assertEqual([row["name"] for row in inserted], [macros.macro_name(902)])
+        self.assertEqual(runner.left_out_items, planner.left_out_items)
+
+
 class TestViewMeaning(UnitTestCase):
     """A view filter keeps the Zendesk view's meaning, or the view goes to manual review."""
 
@@ -751,3 +864,64 @@ class TestViewMeaning(UnitTestCase):
             self.assertEqual(access, {"public": 0, "user": "agent@example.test"})
             with self.assertRaises(ViewUntranslatable):
                 self.migration(planned_users=set())._build_access(view, [])
+
+
+def macros_step():
+    from zendesk_to_frappe_helpdesk.zendesk_migration.macros import migrate as macros
+
+    migration = bare(
+        macros.MacrosMigration,
+        doctype=targets.MACRO,
+        dry_run=True,
+        user_id_map={},
+        group_id_map={"10": "Support"},
+        ticket_field_keys={},
+        ticket_fields={},
+        left_out_items=[],
+    )
+    migration._logger = MagicMock()
+    return migration
+
+
+class TestMacroRefusalReasons(UnitTestCase):
+    """What refusal and template_error say about a macro, apart from transform_macro."""
+
+    def test_a_macro_is_refused_for_one_reason_in_a_fixed_order_and_only_an_unreadable_template_is_an_error(self):
+        field, value = targets.MACRO_ACTION_FIELDS["field"], targets.MACRO_ACTION_FIELDS["value"]
+        status = {field: "status", value: "open"}
+        clear_tags = {field: "_set_tags", value: ""}
+        migration = macros_step()
+        # Clearing the tags is named first, even when the macro is also for a group that is not a team.
+        self.assertIn("removes every tag", migration.refusal("Team", ["99"], [clear_tags], None))
+        self.assertIn("no action or response", migration.refusal("Global", False, [], None))
+        self.assertIn("not migrated as teams", migration.refusal("Team", ["99"], [status], None))
+        self.assertIsNone(migration.refusal("Global", False, [], "<p>Hi</p>"))
+        # One group the export has is enough, whatever else the restriction lists.
+        self.assertIsNone(migration.refusal("Team", ["99", "10"], [status], None))
+        self.assertIn("line 1", migration.refusal("Global", False, [status], "<p>{% if ticket.status %}</p>"))
+
+        from zendesk_to_frappe_helpdesk.zendesk_migration.macros.migrate import convert_jinja_variables, template_error
+
+        self.assertIsNone(template_error("<p>Hello {{ requester.first_name }}</p>"))
+        self.assertTrue(template_error("<p>{% if ticket.status %}</p>").startswith("line 1:"))
+        # A placeholder with no Helpdesk variable is kept inside an HTML comment, and still reads as a template.
+        html, *_rest = convert_jinja_variables("<p>{{ ticket.requester.custom_fields.vip }}</p>")
+        self.assertIn("UNMAPPED", html)
+        self.assertIsNone(template_error(html))
+
+
+class TestMigratableIds(UnitTestCase):
+    """The plan reads the macros a page at a time and lists each refused one once."""
+
+    def test_every_page_is_read_and_a_refused_macro_is_listed_once_however_often_it_is_asked(self):
+        kept = {"id": 1, "title": "Solve", "actions": [{"field": "status", "value": "solved"}]}
+        refused = {"id": 2, "title": "Clear", "actions": [{"field": "set_tags", "value": ""}]}
+        later = {"id": 3, "title": "Open", "actions": [{"field": "status", "value": "open"}]}
+        migration = macros_step()
+        migration.get_data = MagicMock(side_effect=[[kept, refused], [later], [kept, refused], [later]])
+        self.assertEqual(migration.migratable_ids(page=2), {"1", "3"})
+        self.assertEqual(migration.get_data.call_args_list, [call(start=0, limit=2), call(start=2, limit=2)])
+        self.assertEqual(migration.migratable_ids(page=2), {"1", "3"})
+        self.assertEqual(len(migration.left_out_items), 1)
+        self.assertIn("macro 2 'Clear'", migration.left_out_items[0])
+        migration._logger.warning.assert_called_once()

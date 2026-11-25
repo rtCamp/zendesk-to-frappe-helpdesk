@@ -8,7 +8,7 @@ writes, which is the baseline.
 import inspect
 import json
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import frappe
 import yaml
@@ -139,6 +139,7 @@ class TestConnector(StepTestCase):
         self.assertEqual({table["status"] for table in tables.values() if table["needed"]}, {"Detected"})
         self.assertEqual(tables["tickets"]["rows"], len(self.src.rows("SELECT id FROM {tickets}")))
         saved = {entity: table["table"] for entity, table in tables.items()}
+        self.addCleanup(conf.set_tables, saved)  # Restored even when an assertion fails.
         tables = {
             table["entity"]: table for table in conf.set_tables({**saved, "groups": "no_such_table", "brands": ""})
         }
@@ -152,7 +153,6 @@ class TestConnector(StepTestCase):
         # it picks the export's own table again.
         tables = {table["entity"]: table for table in conf.detect_tables()}
         self.assertEqual((tables["groups"]["table"], tables["brands"]["table"]), ("zendesk_groups", "zendesk_brands"))
-        conf.set_tables(saved)
 
     def test_2b_a_running_reset_can_be_viewed(self):
         run = frappe.get_doc(
@@ -470,3 +470,123 @@ class TestPermissions(UnitTestCase):
         finally:
             frappe.local.flags.redirect_location = None
             frappe.set_user("Administrator")
+
+
+class TestResetTickets(UnitTestCase):
+    """A reset deletes a page of tickets with their notes, which are core Comments among Frappe's own."""
+
+    def test_notes_go_first_by_their_type_and_their_files_follow_them(self):
+        def get_all(doctype, filters=None, *args, **kwargs):
+            if doctype == "Communication":
+                return ["c1"]
+            if doctype == "Comment":
+                return ["n1"] if filters.get("comment_type") == "Comment" else []
+            return []  # No File has a content hash.
+
+        note = MagicMock()
+        order = MagicMock()
+        with (
+            patch.object(reset, "frappe") as frappe_module,
+            patch.object(reset, "delete_in") as delete_in,
+            patch.object(targets, "extended", return_value=False),
+        ):
+            frappe_module.get_all.side_effect = get_all
+            order.attach_mock(delete_in, "delete_in")
+            order.attach_mock(frappe_module.db.delete, "db_delete")
+            reset.delete_tickets(["9001"], note)
+        notes_query = call(
+            "Comment",
+            {"reference_doctype": "HD Ticket", "comment_type": "Comment", "reference_name": ["in", ["9001"]]},
+            pluck="name",
+        )
+        self.assertIn(notes_query, frappe_module.get_all.call_args_list)
+        # The notes' Files go before the notes, so a reset paused in between still finds them, and the notes are
+        # counted before Frappe's timeline entries on the ticket, which include them.
+        steps = order.mock_calls
+        note_files = steps.index(
+            call.db_delete("File", {"attached_to_doctype": "Comment", "attached_to_name": ["in", ["n1"]]})
+        )
+        notes = steps.index(call.delete_in("Comment", "name", ["n1"], note))
+        timeline = steps.index(
+            call.db_delete("Comment", {"reference_doctype": "HD Ticket", "reference_name": ["in", ["9001"]]})
+        )
+        self.assertLess(note_files, notes)
+        self.assertLess(notes, timeline)
+        self.assertEqual(delete_in.call_args_list[-1], call("HD Ticket", "name", ["9001"], note))
+        deleted = frappe_module.db.delete.call_args_list
+        self.assertIn(call("File", {"attached_to_doctype": "Comment", "attached_to_name": ["in", ["n1"]]}), deleted)
+        self.assertIn(call("Comment", {"reference_doctype": "HD Ticket", "reference_name": ["in", ["9001"]]}), deleted)
+        self.assertNotIn("HD Ticket Comment", str(frappe_module.mock_calls) + str(delete_in.call_args_list))
+
+
+class FakeSettings:
+    """The Settings document as save reads it: values by name, and a count of saves."""
+
+    def __init__(self, **values):
+        self.values, self.saved = values, 0
+
+    def set(self, field, value):
+        self.values[field] = value
+
+    def __getattr__(self, field):
+        return self.values.get(field)
+
+    def save(self):
+        self.saved += 1
+
+
+class TestSaveSettings(UnitTestCase):
+    def save(self, doc, values):
+        with patch.object(conf, "settings", return_value=doc), patch.object(conf, "read", return_value={"read": 1}):
+            return conf.save(values)
+
+    def test_the_batch_size_stays_within_its_limits_and_only_the_editable_fields_are_taken(self):
+        for refused in (conf.MIN_BATCH - 1, conf.MAX_BATCH + 1, "24"):
+            doc = FakeSettings()
+            with self.subTest(refused), self.assertRaisesRegex(conf.ConnectorError, "between 25 and 2000"):
+                self.save(doc, {"batch_size": refused})
+            self.assertEqual(doc.saved, 0, refused)
+        for accepted in (conf.MIN_BATCH, conf.MAX_BATCH):
+            doc = FakeSettings()
+            self.assertEqual(self.save(doc, {"batch_size": accepted}), {"read": 1})
+            self.assertEqual((doc.values["batch_size"], doc.saved), (accepted, 1))
+
+        doc = FakeSettings(password="stored", zendesk_token="stored-token")
+        self.save(doc, {"password": "", "zendesk_token": "new", "host": "", "mapping_locked": 0, "name": "other"})
+        self.assertEqual((doc.values["password"], doc.values["zendesk_token"]), ("stored", "new"))
+        self.assertEqual(doc.values["host"], "")  # Only a secret is kept when left empty.
+        self.assertNotIn("mapping_locked", doc.values)  # The page cannot unlock the mapping through this call.
+        self.assertNotIn("name", doc.values)
+
+    def test_saving_a_batch_size_that_is_not_a_number_is_refused_not_a_server_error(self):
+        doc = FakeSettings()
+        with self.assertRaises(conf.ConnectorError):
+            self.save(doc, {"batch_size": "many"})
+        self.assertEqual(doc.saved, 0)
+
+    def test_the_source_and_mode_stay_while_a_run_is_in_progress(self):
+        from zendesk_to_frappe_helpdesk.connector import jobs
+
+        for busy, saved in ((True, 0), (False, 1)):
+            doc = FakeSettings(source="Zendesk account", migration_mode="Pull first, then migrate")
+            with self.subTest(busy=busy), patch.object(jobs, "busy", return_value=busy):
+                if busy:
+                    with self.assertRaisesRegex(conf.ConnectorError, "in progress"):
+                        self.save(doc, {"migration_mode": "Pull and migrate together"})
+                else:
+                    self.save(doc, {"migration_mode": "Pull and migrate together"})
+                self.assertEqual(doc.saved, saved)
+        doc = FakeSettings(source="Zendesk account")
+        with patch.object(jobs, "busy", return_value=True):
+            self.save(doc, {"source": "Zendesk account", "batch_size": 200})  # Nothing switched: saved.
+        self.assertEqual(doc.saved, 1)
+
+    def test_the_schema_is_a_plain_name_as_it_goes_into_the_connections_options(self):
+        for refused in ("public -c default_transaction_read_only=off", "a;b", "1abc"):
+            doc = FakeSettings()
+            with self.subTest(refused), self.assertRaisesRegex(conf.ConnectorError, "plain name"):
+                self.save(doc, {"schema": refused})
+            self.assertEqual(doc.saved, 0)
+        doc = FakeSettings()
+        self.save(doc, {"schema": "zendesk_export"})
+        self.assertEqual(doc.saved, 1)

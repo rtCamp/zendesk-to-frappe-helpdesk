@@ -18,6 +18,10 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.source.adapter import SOURCE_E
 
 RUN = jobs.RUN
 SAMPLE_TICKET_SUBJECT = "Welcome to Helpdesk"
+# The made-up requester Helpdesk gives its sample ticket (helpdesk/setup/welcome_ticket.py). With the subject it tells
+# the sample apart from a real ticket that happens to share the subject.
+SAMPLE_TICKET_RAISED_BY = "john@example.com"
+SAMPLE_TICKET = {"subject": SAMPLE_TICKET_SUBJECT, "raised_by": SAMPLE_TICKET_RAISED_BY}
 # Plan step -> (the tables it reads, the doctype whose count measures what it wrote).
 STEPS = {
     "fields": ("ticket_fields, users", "Custom Field"),
@@ -52,6 +56,9 @@ def make_plan() -> dict:
     doc = conf.settings()
     if not doc.mapping_locked:
         raise conf.ConnectorError(_("Lock the mapping first."))
+    # A new plan would take the place of a paused run on the page, and leave it with no way to resume.
+    if jobs.busy():
+        raise conf.ConnectorError(_("A run or a reset is in progress: finish or resume it first."))
     if doc.source == conf.ZENDESK:
         from zendesk_to_frappe_helpdesk.connector.pull import data_pulled
 
@@ -111,7 +118,7 @@ def sample_tickets(run) -> list[str]:
     }
     if not ids:
         return []
-    return frappe.get_all("HD Ticket", {"name": ["in", list(ids)], "subject": SAMPLE_TICKET_SUBJECT}, pluck="name")
+    return frappe.get_all("HD Ticket", {"name": ["in", list(ids)], **SAMPLE_TICKET}, pluck="name")
 
 
 def delete_sample_tickets(name: str) -> dict:
@@ -244,6 +251,8 @@ def view(run) -> dict | None:
     out["resumable"] = jobs.resumable(run)
     out["timeline"] = jobs.timeline(run.name)
     out["heartbeat_age"] = time_diff_in_seconds(now_datetime(), run.heartbeat) if run.heartbeat else None
+    # Counted here, in the site's time zone the dates are in, not by the browser.
+    out["elapsed"] = time_diff_in_seconds(run.completed_on or now_datetime(), run.started_on) if run.started_on else 0
     if run.run_type == "Pull and migrate":
         from zendesk_to_frappe_helpdesk.connector.live import details
 

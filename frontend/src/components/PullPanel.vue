@@ -19,7 +19,7 @@
         icon-left="lucide-download-cloud"
         :label="label"
         :loading="S.busy === 'Starting the pull'"
-        :disabled="!!S.busy || pullLive || blocked || !ready || (scope === 'fields' && !S.test?.ok && !pull)"
+        :disabled="!!S.busy || anyBusy || !ready || (scope === 'fields' && !S.test?.ok && !pull)"
         @click="actions.pull(scope)"
       />
     </div>
@@ -68,20 +68,7 @@
 <script setup>
 import { Badge, Button, Progress } from "frappe-ui";
 import { computed } from "vue";
-import {
-  S,
-  THEMES,
-  actions,
-  fmt,
-  isDataPull,
-  pullLive,
-  pullRun,
-  resetLive,
-  runLive,
-  statusLabel,
-  stepStatus,
-  when,
-} from "../connector";
+import { actions, anyBusy, fmt, isDataPull, pullRun, S, size, statusLabel, stepStatus, THEMES, when } from "../connector";
 import RunActivity from "./RunActivity.vue";
 
 // *scope* is "fields" or "data". *ready* is anything else the pull waits for, such as the agreed disk space for a
@@ -89,13 +76,11 @@ import RunActivity from "./RunActivity.vue";
 const props = defineProps({ scope: { type: String, default: "data" }, ready: { type: Boolean, default: true } });
 // The latest pull, when it is this panel's kind.
 const pull = computed(() => (isDataPull(pullRun.value) === (props.scope === "data") ? pullRun.value : null));
-const blocked = computed(() => runLive.value || resetLive.value);
 const label = computed(() => {
   const again = pull.value?.status === "Succeeded";
   if (props.scope === "fields") return again ? "Pull the fields again" : "Pull fields";
   return again ? "Pull changes" : "Pull the data";
 });
-const size = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${((bytes || 0) / 1e6).toFixed(1)} MB`);
 
 // The last step writes the file migrations read. It counts towards the progress but is not listed.
 const streams = computed(() => (pull.value?.steps || []).filter((step) => step.step !== "seal"));

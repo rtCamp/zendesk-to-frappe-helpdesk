@@ -7,8 +7,8 @@
           agents, the teams it created, and its views{{ essentials ? ", rules and macros" : "" }}.
         </p>
         <p>
-          Kept: you, every System Manager, teams the site had before, the connection, the tables, the mapping and the
-          run history.
+          Kept: you, every System Manager, the tickets, users and teams the site had before, the connection, the
+          tables, the mapping and the run history.
         </p>
         <p>
           There is no undo: take a backup first if the data matters

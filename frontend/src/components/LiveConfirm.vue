@@ -73,10 +73,9 @@
 <script setup>
 import { Button, Dialog, LoadingIndicator } from "frappe-ui";
 import { computed, watch } from "vue";
-import { S, SITE, actions, fmt, when } from "../connector";
+import { actions, fmt, roughSize, S, SITE, when } from "../connector";
 
 const check = computed(() => S.liveCheck);
-const size = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round((bytes || 0) / 1e6))} MB`);
 
 const facts = computed(() => {
   const { lock, disk } = check.value;
@@ -88,9 +87,9 @@ const facts = computed(() => {
     rows.push(
       ["Tickets (Zendesk's count)", fmt(disk.tickets)],
       ["Users (Zendesk's count)", fmt(disk.users)],
-      ["Needed, roughly", size(disk.needed)],
-      ["Free on this site's disk", size(disk.free)],
-      ["Pulled files already kept", size(disk.files)],
+      ["Needed, roughly", roughSize(disk.needed)],
+      ["Free on this site's disk", roughSize(disk.free)],
+      ["Pulled files already kept", roughSize(disk.files)],
     );
   }
   return rows;

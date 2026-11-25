@@ -440,6 +440,7 @@ class LiveTestCase(PullTestCase):
         ]
         for active_patch in self.live_patches:
             active_patch.start()
+        self.batch_size = frappe.db.get_single_value(conf.SETTINGS, "batch_size")
         frappe.db.set_single_value(conf.SETTINGS, {"mapping_locked": 1, "batch_size": 200})
         ledger.ensure_table()
         ledger.clear()
@@ -452,7 +453,7 @@ class LiveTestCase(PullTestCase):
     def tearDown(self):
         for active_patch in self.live_patches:
             active_patch.stop()
-        frappe.db.set_single_value(conf.SETTINGS, {"mapping_locked": 0, "batch_size": 1000})
+        frappe.db.set_single_value(conf.SETTINGS, {"mapping_locked": 0, "batch_size": self.batch_size})
         ledger.clear()
         frappe.db.commit()
         super().tearDown()
@@ -722,3 +723,31 @@ class TestRulesWaitForTheTickets(UnitTestCase):
         with patch.object(jobs, "busy", return_value=True), patch.object(runs.targets, "extended", return_value=True):
             with self.assertRaises(conf.ConnectorError):
                 runs.turn_on_rules()
+
+
+class TestRetryFailedRefusals(UnitTestCase):
+    """Retrying failed tickets is refused, with its reason, before anything is written."""
+
+    def refusal(self, run, busy=False, failed=("5",)):
+        with (
+            patch.object(jobs, "claim"),
+            patch.object(frappe, "get_doc", return_value=run),
+            patch.object(jobs, "busy", return_value=busy),
+            patch.object(ledger, "ids_with", return_value=list(failed)),
+            patch.object(ledger, "record") as record,
+            patch.object(jobs, "launch") as launch,
+            self.assertRaises(conf.ConnectorError) as raised,
+        ):
+            live.retry_failed("RUN-1")
+        record.assert_not_called()
+        launch.assert_not_called()
+        return str(raised.exception)
+
+    def test_only_a_run_that_is_not_live_and_has_failed_tickets_is_retried(self):
+        finished = {"run_type": "Pull and migrate", "status": "Partial"}
+        self.assertIn("Only a pull and migrate run", self.refusal(frappe._dict({**finished, "run_type": "Migration"})))
+        for status in jobs.LIVE:
+            with self.subTest(status):
+                self.assertIn("Pause the run first", self.refusal(frappe._dict({**finished, "status": status})))
+        self.assertIn("Another run or a reset is in progress", self.refusal(frappe._dict(finished), busy=True))
+        self.assertIn("No ticket failed", self.refusal(frappe._dict(finished), failed=()))

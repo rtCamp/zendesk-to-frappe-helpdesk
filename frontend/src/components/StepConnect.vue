@@ -8,7 +8,7 @@
           :key="value"
           :variant="(S.settings.source || POSTGRES) === value ? 'subtle' : 'ghost'"
           :label="text"
-          :disabled="!!S.busy || anyLive"
+          :disabled="!!S.busy || anyBusy"
           @click="S.settings.source = value"
         />
       </div>
@@ -109,7 +109,7 @@
 <script setup>
 import { Badge, Button, Checkbox } from "frappe-ui";
 import { computed } from "vue";
-import { POSTGRES, S, ZENDESK, actions, anyLive, fmt, fromZendesk, go, pulled, pullRun, reachable } from "../connector";
+import { actions, anyBusy, fmt, fromZendesk, go, POSTGRES, pulled, pullRun, reachable, S, ZENDESK } from "../connector";
 import FieldInput from "./FieldInput.vue";
 import PullPanel from "./PullPanel.vue";
 import StepNav from "./StepNav.vue";

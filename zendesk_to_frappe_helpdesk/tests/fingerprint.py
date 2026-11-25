@@ -25,6 +25,7 @@ from unittest.mock import patch
 import frappe
 
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
+from zendesk_to_frappe_helpdesk.zendesk_migration.base import NOTE
 from zendesk_to_frappe_helpdesk.zendesk_migration.utils import ERROR_COUNTER
 
 from .utils import DUMMY_PROFILE, Source, clean_agents, clean_customers, clean_tickets, delete_in
@@ -35,7 +36,12 @@ FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 FRESH_STATUSES = {"Open", "Replied", "Resolved", "Closed", "Paused"}
 FRESH_TICKET_TYPES = {"Unspecified", "Question", "Bug", "Incident"}
 
-TICKET_SIDE = ("HD Ticket", "Communication", "HD Ticket Comment")
+TICKET_SIDE = ("HD Ticket", "Communication", NOTE)
+
+# Teams Helpdesk creates, each with its rule, when a site is installed. The migration keeps a team that already
+# exists and only adds its members and rule users, so the team's and rule's own rows, with the install's timestamps
+# and random child names, are left out of the comparison.
+HELPDESK_TEAMS = ("Billing", "Product Experts")
 
 # Columns that Helpdesk changes at run time, not the migration. The round robin's last pick on a team
 # rule moves whenever any ticket is created on the site.
@@ -67,9 +73,12 @@ def doctype_filters(src: Source) -> dict[str, str]:
     ticket_side = "({})".format(", ".join(frappe.db.escape(doctype) for doctype in TICKET_SIDE))
     teams = sorted(set(src.groups.values()))
     in_teams = "({})".format(", ".join(frappe.db.escape(team) for team in teams))
+    own_teams = [team for team in teams if team not in HELPDESK_TEAMS]
+    in_own_teams = "({})".format(", ".join(frappe.db.escape(team) for team in own_teams))
     tags = [row["name"] for row in src.rows("SELECT DISTINCT name FROM {tags} WHERE name IS NOT NULL")]
     in_tags = "({})".format(", ".join(frappe.db.escape(tag) for tag in sorted(tags)) or "''")
     in_rules = "({})".format(", ".join(frappe.db.escape(f"{team} - Support Rotation") for team in teams))
+    in_own_rules = "({})".format(", ".join(frappe.db.escape(f"{team} - Support Rotation") for team in own_teams))
     filters = {
         "User": f"name IN {in_emails}",
         "Has Role": f"parent IN {in_emails}",
@@ -80,10 +89,10 @@ def doctype_filters(src: Source) -> dict[str, str]:
         # Only the export's agents and teams. A site may have others, and Helpdesk's own
         # "Support Rotation" rule changes with whatever else runs on the site.
         "HD Agent": f"name IN {in_emails}",
-        "HD Team": f"name IN {in_teams}",
+        "HD Team": f"name IN {in_own_teams}",
         "HD Team Member": f"parent IN {in_teams} AND user IN {in_emails}",
-        "Assignment Rule": f"name IN {in_rules}",
-        "Assignment Rule Day": f"parent IN {in_rules}",
+        "Assignment Rule": f"name IN {in_own_rules}",
+        "Assignment Rule Day": f"parent IN {in_own_rules}",
         "Assignment Rule User": f"parent IN {in_rules} AND user IN {in_emails}",
         "HD Customer": f"email_id IN {in_emails}",
         "Tag": f"name IN {in_tags}",
@@ -91,13 +100,15 @@ def doctype_filters(src: Source) -> dict[str, str]:
         "HD Ticket Status": "",
         "HD Ticket Type": "",
         "HD Ticket": "",
-        "HD Ticket Comment": "",
+        NOTE: "reference_doctype = 'HD Ticket' AND comment_type = 'Comment'",
         "Communication": "reference_doctype = 'HD Ticket'",
         "File": f"attached_to_doctype IN {ticket_side}",
         "Tag Link": "document_type = 'HD Ticket'",
         "Document Follow": "ref_doctype = 'HD Ticket'",
         "ToDo": "reference_type = 'HD Ticket'",
     }
+    if frappe.db.table_exists("Notification Type Preference"):  # Frappe 16.60 and later
+        filters["Notification Type Preference"] = f"parent IN {in_emails}"
     if targets.extended():
         filters[targets.VIEW_TEAM] = ""
         for parent, children in EXTENDED_TABLES:
