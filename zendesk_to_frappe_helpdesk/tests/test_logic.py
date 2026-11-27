@@ -741,7 +741,7 @@ class TestExitCodes(UnitTestCase):
     """A command that logged an error exits 1, even when it ran to the end."""
 
     def test_logged_errors_exit_non_zero(self):
-        from zendesk_to_frappe_helpdesk.zendesk_migration import exit_on_logged_errors
+        from zendesk_to_frappe_helpdesk.zendesk_migration.cli import exit_on_logged_errors
 
         saved = ERROR_COUNTER.count
         try:
@@ -782,10 +782,29 @@ class TestCommands(UnitTestCase):
         self.assertEqual((defaults.on_collision, defaults.unknown_assignee), ("stop", "unassigned"))
 
     def test_one_command_name_no_other_app_registers(self):
+        import click
+
         from zendesk_to_frappe_helpdesk.commands import commands
 
         self.assertEqual([command.name for command in commands], ["zendesk-to-frappe-helpdesk"])
-        self.assertIn("source", commands[0].commands)
+        context = commands[0].make_context("zendesk-to-frappe-helpdesk", ["source", "--help"], resilient_parsing=True)
+        self.assertIn("source", context.command.commands)
+        self.assertIsInstance(context.command.commands["source"], click.Group)
+
+    def test_bench_commands_load_no_migration_code(self):
+        """Every bench command, `bench build` included, imports the app's commands. Loading the migration there
+        made `bench build` abort at exit on Python 3.14, so the group must load it only when one of its commands
+        runs."""
+        import subprocess
+        import sys
+
+        probe = (
+            "import sys, zendesk_to_frappe_helpdesk.commands\n"
+            "print(sorted(m for m in sys.modules if m.startswith('zendesk_to_frappe_helpdesk.zendesk_migration')"
+            " or m in ('duckdb', 'psycopg2')))"
+        )
+        loaded = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+        self.assertEqual(loaded.stdout.strip(), "[]")
 
 
 class TestLoadControl(UnitTestCase):

@@ -303,7 +303,7 @@ class TestProfileReachesEveryProcess(UnitTestCase):
         self.assertEqual(seen, [("dummy", False)])
 
     def test_cli_takes_a_profile_and_shows_it(self):
-        from zendesk_to_frappe_helpdesk.zendesk_migration import migrate_zendesk
+        from zendesk_to_frappe_helpdesk.zendesk_migration.cli import migrate_zendesk
 
         self.assertIn("--profile", [opt for param in migrate_zendesk.params for opt in param.opts])
         self.assertIn("profile", migrate_zendesk.commands)

@@ -173,7 +173,7 @@ class TestDestructiveGuard(UnitTestCase):
     def test_every_clean_command_is_guarded_and_asks_for_yes(self):
         import inspect
 
-        from zendesk_to_frappe_helpdesk.zendesk_migration import migrate_zendesk
+        from zendesk_to_frappe_helpdesk.zendesk_migration.cli import migrate_zendesk
 
         cleans = [
             (group, command)
