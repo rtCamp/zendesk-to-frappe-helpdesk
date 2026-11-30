@@ -33,7 +33,7 @@
         <span class="font-mono text-p-xs text-ink-gray-4">{{ row.standard }}</span>
       </div>
       <Select
-        :options="tableOptions"
+        :options="row.status === 'To be pulled' ? pulledOptions : tableOptions"
         :model-value="row.table || NONE"
         :disabled="locked || !!S.busy"
         :aria-label="row.label"
@@ -65,10 +65,10 @@ import StepNav from "./StepNav.vue";
 const GRID = { gridTemplateColumns: "minmax(14rem, 1fr) minmax(12rem, 18rem) 6rem 6.5rem" };
 const ROW_THEMES = { Detected: "blue", Selected: "green", "Not found": "red", "Not mapped": "gray", "To be pulled": "gray" };
 
-const tableOptions = computed(() => [
-  { label: "Not in this export", value: NONE },
-  ...S.sourceTables.map((name) => ({ label: name, value: name })),
-]);
+const sourceOptions = computed(() => S.sourceTables.map((name) => ({ label: name, value: name })));
+const tableOptions = computed(() => [{ label: "Not in this export", value: NONE }, ...sourceOptions.value]);
+// The pull creates these tables once the mapping is locked, so there is nothing missing to report.
+const pulledOptions = computed(() => [{ label: "Pulled from Zendesk", value: NONE }, ...sourceOptions.value]);
 
 const counts = computed(() => {
   const out = {};
