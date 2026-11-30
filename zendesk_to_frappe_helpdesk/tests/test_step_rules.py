@@ -19,7 +19,8 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.views.migrate import ViewsMigr
 
 from .utils import StepTestCase, delete_in, ensure_people, extended_or_skip, mismatches
 
-STATUS_AGE_FIELDS = {"NEW", "OPEN", "PENDING", "HOLD", "SOLVED", "CLOSED"}
+# Hours since a status. NEW is left out: it counts the hours since the ticket was created, which every site has.
+STATUS_AGE_FIELDS = {"OPEN", "PENDING", "HOLD", "SOLVED", "CLOSED"}
 STANDARD_FIELDS = {"name", "owner", "creation", "modified", "modified_by", "docstatus", "idx"}
 STANDARD_FIELDS |= {"_assign", "_user_tags", "_liked_by", "_comments", "_seen"}
 

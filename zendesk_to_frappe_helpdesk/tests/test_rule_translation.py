@@ -145,6 +145,8 @@ TRIGGER_CONDITIONS = [
     # Always true in Helpdesk, so it is left out of the leaves without changing what matches.
     [{"field": "ticket_is_public", "operator": "is", "value": "public"}, []],
     [{"field": "SOLVED", "operator": "greater_than", "value": "24"}, None],
+    [{"field": "updated_at", "operator": "greater_than", "value": "48"}, None],
+    [{"field": "NEW", "operator": "greater_than", "value": "2"}, None],
 ]
 
 AUTOMATION_CONDITIONS = [
@@ -152,6 +154,25 @@ AUTOMATION_CONDITIONS = [
         {"field": "SOLVED", "operator": "greater_than", "value": "24"},
         [["Ticket", "_hours_since_status_Solved", ">", "24"]],
     ],
+    # Zendesk's NEW is the hours since the ticket was created, not since its status became New.
+    [{"field": "NEW", "operator": "greater_than", "value": "2"}, [["Ticket", "_hours_since_created", ">", "2"]]],
+    [
+        {"field": "updated_at", "operator": "greater_than", "value": "48"},
+        [["Ticket", "_hours_since_update", ">", "48"]],
+    ],
+    [
+        {"field": "requester_updated_at", "operator": "greater_than", "value": "24"},
+        [["Ticket", "_hours_since_requester_update", ">", "24"]],
+    ],
+    [
+        {"field": "assignee_updated_at", "operator": "is", "value": "12"},
+        [["Ticket", "_hours_since_assignee_update", "==", "12"]],
+    ],
+    [{"field": "updated_at", "operator": "greater_than_business_hours", "value": "8"}, None],
+    # Helpdesk tickets have no due date, so nothing counts the hours to or since one.
+    [{"field": "until_due_date", "operator": "less_than", "value": "24"}, None],
+    [{"field": "due_date", "operator": "greater_than", "value": "24"}, None],
+    [{"field": "assigned_at", "operator": "greater_than", "value": "24"}, None],
     [{"field": "update_type", "operator": "is", "value": "Create"}, None],
     [{"field": "status", "operator": "changed", "value": None}, None],
     [{"field": "assignee_id", "operator": "is", "value": "current_user"}, None],
@@ -169,7 +190,6 @@ SHARED_ACTIONS = [
     [{"field": "assignee_id", "value": ""}, row("_assignee", "-")],
     [{"field": "current_tags", "value": "vip escalated"}, row("_add_tags", "vip,escalated")],
     [{"field": "remove_tags", "value": "vip"}, row("_remove_tags", "vip")],
-    [{"field": "set_tags", "value": "vip"}, None],
     [{"field": "satisfaction_score", "value": "offered"}, row(targets.SATISFACTION_OFFERED, "1")],
     [
         {"field": "comment_value__internal_note", "value": ["channel:web", "Escalated {{ticket.id}}"]},
@@ -222,6 +242,43 @@ class TestAutomationTranslation(UnitTestCase):
         with patch.object(targets, "extended", return_value=True):
             for zendesk_action, expected in SHARED_ACTIONS + AUTOMATION_ACTIONS:
                 self.assertEqual(action(AUTOMATION, zendesk_action), expected, zendesk_action)
+
+
+class TestSetTags(UnitTestCase):
+    """Set tags replaces every tag on the ticket. It migrates when the site's app can do the same in a rule."""
+
+    def test_set_tags_becomes_the_apps_set_tags_action(self):
+        with patch.object(targets, "rules_set_tags", return_value=True):
+            for context in (TRIGGER, AUTOMATION):
+                with self.subTest(context):
+                    self.assertEqual(
+                        action(context, {"field": "set_tags", "value": "vip escalated"}),
+                        row(targets.RULE_SET_TAGS, "vip,escalated"),
+                    )
+
+    def test_set_tags_to_none_removes_every_tag(self):
+        with patch.object(targets, "rules_set_tags", return_value=True):
+            for value in ("", "   "):
+                self.assertEqual(action(TRIGGER, {"field": "set_tags", "value": value}), row(targets.RULE_SET_TAGS, ""))
+
+    def test_an_app_that_only_adds_and_removes_tags_leaves_the_rule_out(self):
+        with patch.object(targets, "rules_set_tags", return_value=False):
+            with self.assertRaisesRegex(Untranslatable, "add and remove tags only"):
+                translator(TRIGGER).action({"field": "set_tags", "value": "vip"})
+
+    def test_the_app_is_asked_whether_its_rules_can_set_tags(self):
+        import sys
+        from types import SimpleNamespace
+
+        with patch.object(targets, "extended", return_value=False):
+            self.assertFalse(targets.rules_set_tags())
+        for actions, expected in ((("_add_tags", "_set_tags"), True), (("_add_tags", "_remove_tags"), False)):
+            validation = SimpleNamespace(SPECIAL_TICKET_ACTIONS=actions)
+            with (
+                patch.object(targets, "extended", return_value=True),
+                patch.dict(sys.modules, {"frappe_helpdesk_essentials.rules.validation": validation}),
+            ):
+                self.assertEqual(targets.rules_set_tags(), expected)
 
 
 class TestStockTarget(UnitTestCase):
@@ -380,7 +437,8 @@ class TestFlatAutomations(UnitTestCase):
 class TestMacroTicketTypes(UnitTestCase):
     """A macro that sets a type creates it, or Helpdesk's validation refuses the macro."""
 
-    def test_type_a_macro_sets_is_created(self):
+    @patch.object(targets, "set_tags_to_none", return_value=False)  # An app that refuses it.
+    def test_type_a_macro_sets_is_created(self, _set_tags_to_none):
         from unittest.mock import MagicMock
 
         from zendesk_to_frappe_helpdesk.zendesk_migration.macros import migrate as macros
@@ -753,7 +811,8 @@ class TestMacrosHelpdeskRefuses(UnitTestCase):
         self.assertEqual((parent[targets.MACRO_FIELDS["has_response"]], len(rows)), (0, 1))
         self.assertIsNone(stats["refusal"])
 
-    def test_what_helpdesk_would_refuse_is_named(self):
+    @patch.object(targets, "set_tags_to_none", return_value=False)  # An app that refuses it.
+    def test_what_helpdesk_would_refuse_is_named(self, _set_tags_to_none):
         cases = {
             "removes every tag": [{"field": "set_tags", "value": ""}],
             "no action or response": [{"field": "comment_value_html", "value": "<br>"}],
@@ -766,7 +825,8 @@ class TestMacrosHelpdeskRefuses(UnitTestCase):
         mapped_team = self.build([{"field": "status", "value": "open"}], {"type": "Group", "id": 10})
         self.assertIsNone(mapped_team[2]["refusal"])
 
-    def test_a_refused_macro_is_left_out_of_the_plan_and_the_run(self):
+    @patch.object(targets, "set_tags_to_none", return_value=False)  # An app that refuses it.
+    def test_a_refused_macro_is_left_out_of_the_plan_and_the_run(self, _set_tags_to_none):
         from unittest.mock import MagicMock
 
         from zendesk_to_frappe_helpdesk.zendesk_migration.macros import migrate as macros
@@ -820,6 +880,14 @@ class TestViewMeaning(UnitTestCase):
         for field in ("updated_at", "PENDING", "SOLVED"):
             with self.subTest(field), patch.object(targets, "extended", return_value=True):
                 self.assertIsNone(self.filters({"field": field, "operator": "greater_than", "value": "48"})[0])
+
+    def test_hours_since_created_filter_on_creation_even_without_the_app(self):
+        """Zendesk's NEW counts the hours since the ticket was created, which every site records."""
+        with patch.object(targets, "extended", return_value=False):
+            filters, _reasons = self.filters({"field": "NEW", "operator": "less_than", "value": "24"})
+            self.assertEqual(list(filters["creation"]), ["timespan", "today"])
+            self.assertNotIn("status", filters)
+            self.assertIsNone(self.filters({"field": "NEW", "operator": "greater_than", "value": "24"})[0])
 
     def test_hours_since_an_update_less_than_reach_up_to_now_with_a_warning(self):
         from frappe.utils import get_timespan_date_range, getdate
@@ -886,7 +954,10 @@ def macros_step():
 class TestMacroRefusalReasons(UnitTestCase):
     """What refusal and template_error say about a macro, apart from transform_macro."""
 
-    def test_a_macro_is_refused_for_one_reason_in_a_fixed_order_and_only_an_unreadable_template_is_an_error(self):
+    @patch.object(targets, "set_tags_to_none", return_value=False)  # An app that refuses it.
+    def test_a_macro_is_refused_for_one_reason_in_a_fixed_order_and_only_an_unreadable_template_is_an_error(
+        self, _set_tags_to_none
+    ):
         field, value = targets.MACRO_ACTION_FIELDS["field"], targets.MACRO_ACTION_FIELDS["value"]
         status = {field: "status", value: "open"}
         clear_tags = {field: "_set_tags", value: ""}
@@ -910,10 +981,21 @@ class TestMacroRefusalReasons(UnitTestCase):
         self.assertIsNone(template_error(html))
 
 
+class TestMacroSetTagsToNone(UnitTestCase):
+    def test_a_macro_that_removes_every_tag_migrates_where_the_app_allows_it(self):
+        field, value = targets.MACRO_ACTION_FIELDS["field"], targets.MACRO_ACTION_FIELDS["value"]
+        clear_tags = {field: "_set_tags", value: ""}
+        with patch.object(targets, "set_tags_to_none", return_value=True):
+            self.assertIsNone(macros_step().refusal("Global", False, [clear_tags], None))
+        with patch.object(targets, "set_tags_to_none", return_value=False):
+            self.assertIn("update the app", macros_step().refusal("Global", False, [clear_tags], None))
+
+
 class TestMigratableIds(UnitTestCase):
     """The plan reads the macros a page at a time and lists each refused one once."""
 
-    def test_every_page_is_read_and_a_refused_macro_is_listed_once_however_often_it_is_asked(self):
+    @patch.object(targets, "set_tags_to_none", return_value=False)  # An app that refuses it.
+    def test_every_page_is_read_and_a_refused_macro_is_listed_once_however_often_it_is_asked(self, _set_tags_to_none):
         kept = {"id": 1, "title": "Solve", "actions": [{"field": "status", "value": "solved"}]}
         refused = {"id": 2, "title": "Clear", "actions": [{"field": "set_tags", "value": ""}]}
         later = {"id": 3, "title": "Open", "actions": [{"field": "status", "value": "open"}]}

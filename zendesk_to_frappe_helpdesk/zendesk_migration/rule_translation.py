@@ -68,6 +68,14 @@ PLACEHOLDERS = {
     "current_user.first_name": "current_user.first_name",
     "current_user.email": "current_user.email",
 }
+# Zendesk's hours-since conditions on a timestamp -> the app's automation keys. Zendesk's NEW counts the hours since
+# the ticket was created, whatever its status, unlike OPEN, PENDING and the other status names.
+HOURS_SINCE = {
+    "NEW": "_hours_since_created",
+    "updated_at": "_hours_since_update",
+    "requester_updated_at": "_hours_since_requester_update",
+    "assignee_updated_at": "_hours_since_assignee_update",
+}
 PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 NOTIFY_RECIPIENTS = {
     "requester_id": "Requester",
@@ -194,6 +202,8 @@ class RuleTranslator:
         raw, value = zendesk_condition.get("operator"), zendesk_condition.get("value")
         if self.profile.skips_condition(field):
             raise Untranslatable(f"condition on {field} (rules.skip_conditions)")
+        if field in HOURS_SINCE:
+            return self._hours_since(field, raw, value, HOURS_SINCE[field])
         handler = getattr(self, f"_c_{field}", None)
         if handler:
             return handler(raw, value)
@@ -399,14 +409,19 @@ class RuleTranslator:
             raise Untranslatable(f"satisfaction {value!r}")
         return leaf("Ticket", "feedback_rating", operator, rating)
 
-    def _hours_since_status(self, field, raw, value):
+    def _hours_since(self, field, raw, value, key):
+        """An automation's "hours since" condition on the app's *key*. Business hours have no equivalent."""
         if self.context != AUTOMATION:
             raise Untranslatable(f"hours since {field} outside an automation")
         if raw not in ("is", "less_than", "greater_than"):
             raise Untranslatable(f"hours since {field} {raw}")
-        status = self._status(field.lower())
-        key = "_hours_since_status_" + re.sub(r"[^A-Za-z0-9_]", "_", status)
         return leaf("Ticket", key, OPERATORS[raw], str(value))
+
+    def _hours_since_status(self, field, raw, value):
+        status = self._status(field.lower())
+        if not status:
+            raise Untranslatable(f"hours since {field}: no Helpdesk status")
+        return self._hours_since(field, raw, value, "_hours_since_status_" + re.sub(r"[^A-Za-z0-9_]", "_", status))
 
     def _custom_field(self, field_id, raw, value):
         field = self.ticket_field_id_map.get(field_id) or {}
@@ -504,9 +519,15 @@ class RuleTranslator:
         if field == "assignee_id":
             return {**row, "sub_category": "_assignee", "value": self._assignee_action(value)}
         if field in ("current_tags", "set_tags", "remove_tags"):
-            if field == "set_tags":
-                raise Untranslatable("set tags: rules can add and remove tags only")
             tags = ticket_tags(str(value or "").split())
+            if field == "set_tags":
+                if not targets.rules_set_tags():
+                    raise Untranslatable(
+                        f"set tags: this site's {targets.TITLE} rules can add and remove tags only; update the app"
+                    )
+                if not tags and not targets.set_tags_to_none():
+                    raise Untranslatable("set tags to none: it removes every tag, which a Helpdesk rule cannot do")
+                return {**row, "sub_category": targets.RULE_SET_TAGS, "value": ",".join(tags)}
             if not tags:
                 raise Untranslatable("tag action without tags")
             return {

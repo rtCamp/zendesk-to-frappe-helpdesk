@@ -149,6 +149,8 @@ def action_problems(row: dict, context: str) -> list[str]:
         return [f"assignee {value!r} in a {context}"]
     if sub_category in ACTION_SPECIALS:
         return []
+    if sub_category == targets.RULE_SET_TAGS:
+        return [] if targets.rules_set_tags() else ["set tags on an app whose rules cannot set tags"]
     if sub_category in ACTION_FORBIDDEN:
         return [f"actions may not set {sub_category}"]
     df = frappe.get_meta("HD Ticket").get_field(sub_category)

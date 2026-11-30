@@ -41,6 +41,9 @@ ACTION_FIELDS = {
     "message": "message",
 }
 
+# A rule action that replaces every tag on the ticket. Older versions of the app only add and remove tags.
+RULE_SET_TAGS = "_set_tags"
+
 MACRO = "HDX Macro"
 MACRO_FIELDS = {
     "title": "title",
@@ -142,6 +145,25 @@ def extended() -> bool:
     if site not in _installed:
         _installed[site] = APP in frappe.get_installed_apps()
     return _installed[site]
+
+
+def rules_set_tags() -> bool:
+    """Return whether the app's triggers and automations can set a ticket's tags, replacing the ones it has."""
+    if not extended():
+        return False
+    try:
+        from frappe_helpdesk_essentials.rules.validation import SPECIAL_TICKET_ACTIONS
+    except ImportError:
+        return False
+    return RULE_SET_TAGS in SPECIAL_TICKET_ACTIONS
+
+
+def set_tags_to_none() -> bool:
+    """Return whether the app's rules and macros may set tags to none, removing every tag from the ticket.
+
+    The app allows it from the version whose rules can set tags. Older versions refuse a macro that does it.
+    """
+    return rules_set_tags()
 
 
 def reset():

@@ -478,8 +478,11 @@ class MacrosMigration(ZendeskMigrationBase):
         self, available_for: str, restriction_ids, actions: list[dict], response: str | None, image_only: bool = False
     ) -> str | None:
         """Why Helpdesk would refuse the macro as built, or None. Such a macro is left out whole, not altered."""
-        if any(action[MACRO_ACTION["field"]] == SET_TAGS and not action[MACRO_ACTION["value"]] for action in actions):
-            return "it removes every tag, which a Helpdesk macro cannot do"
+        clears_tags = any(
+            action[MACRO_ACTION["field"]] == SET_TAGS and not action[MACRO_ACTION["value"]] for action in actions
+        )
+        if clears_tags and not targets.set_tags_to_none():
+            return f"it removes every tag, which this site's {targets.TITLE} cannot do in a macro; update the app"
         if image_only:
             return "its response is only an image, and Helpdesk refuses a response with no text"
         if not actions and not response:

@@ -354,9 +354,10 @@ class ViewsMigration(ZendeskMigrationBase):
         """Filter for the hours since a status.
 
         frappe_helpdesk_essentials records when the status last changed and when the ticket was solved. Stock
-        Helpdesk records neither.
+        Helpdesk records neither. Zendesk's NEW counts the hours since the ticket was created, whatever its status,
+        so it needs no status timestamp.
         """
-        if not targets.extended():
+        if field != "NEW" and not targets.extended():
             raise Untranslatable(f"{field} {raw_op} {value}h: HD keeps no status timestamps")
         try:
             hours = int(value)
@@ -364,6 +365,9 @@ class ViewsMigration(ZendeskMigrationBase):
             raise Untranslatable(f"{field} {raw_op} {value!r}") from None
         if raw_op not in ("less_than", "greater_than"):
             raise Untranslatable(f"{field} {raw_op} {value}h: only less or greater than")
+        if field == "NEW":
+            timespan, warning = self._timespan(hours, raw_op, "hours since created")
+            return ("creation", "timespan", timespan), warning
         timespan, warning = self._timespan(hours, raw_op, f"hours since {field.lower()}")
         if field == "SOLVED":
             return (targets.SOLVED_ON, "timespan", timespan), warning
