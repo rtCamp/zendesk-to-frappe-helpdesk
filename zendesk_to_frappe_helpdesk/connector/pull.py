@@ -271,7 +271,12 @@ def pull_stream(lease: jobs.Lease, api: Client, writer: staging.Writer, file_id:
     writer.ensure(stream.table, stream.columns)
     row.db_update()
     lease.beat(wait_reason=None)
-    for records, state, done in streams.pages(api, stream, saved):
+    tickets_table = streams.by_entity("tickets").table
+
+    def tickets(since: int, ticket: int, limit: int) -> list:
+        return writer.updated_after(tickets_table, since, ticket, limit)
+
+    for records, state, done in streams.pages(api, stream, saved, tickets):
         lease.check()
         writer.write(stream.table, stream.columns, records)
         row.update({"cursor": json.dumps({**state, "file": file_id}), "ok": (row.ok or 0) + len(records)})

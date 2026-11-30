@@ -200,7 +200,7 @@ const SIGN_IN = [
 // Streams a pull leaves out unless asked, as [Settings field, label].
 const OPTIONAL = [
   ["pull_metric_events", "Also pull ticket metric events (response and resolution times; slow: 100 a request)"],
-  ["pull_email_notifications", "Also pull email notifications (email threading)"],
+  ["pull_email_notifications", "Also pull email notifications (email threading; slow: one request per ticket)"],
 ];
 // [record type, needs Frappe Helpdesk Essentials]
 const CAPABILITIES = [

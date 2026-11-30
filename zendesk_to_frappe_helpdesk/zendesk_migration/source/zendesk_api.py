@@ -27,6 +27,10 @@ class ZendeskError(Exception):
 class Refused(ZendeskError):
     """Zendesk refused the request (4xx). Retrying will not help until a person fixes the cause."""
 
+    def __init__(self, message: str = "", status: int | None = None):
+        super().__init__(message)
+        self.status = status  # The HTTP status Zendesk answered with, when it answered.
+
 
 class RateLimited(ZendeskError):
     def __init__(self, seconds: int):
@@ -109,12 +113,17 @@ class Client:
                 continue
             if response.status_code in (401, 403):
                 check = "sign in with Zendesk again" if self.bearer else "check the email and API token"
-                raise Refused(f"Zendesk refused the sign-in (HTTP {response.status_code}): {check}.")
+                raise Refused(
+                    f"Zendesk refused the sign-in (HTTP {response.status_code}): {check}.", response.status_code
+                )
             if response.status_code >= 500:
                 failures = self.retry(failures, f"HTTP {response.status_code}", params)
                 continue
             if response.status_code != 200:
-                raise Refused(f"Zendesk answered HTTP {response.status_code} for {path}: {response.text[:300]}")
+                raise Refused(
+                    f"Zendesk answered HTTP {response.status_code} for {path}: {response.text[:300]}",
+                    response.status_code,
+                )
             self.headers = response.headers
             return response.json()
 

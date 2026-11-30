@@ -158,6 +158,19 @@ class TestPull(PullTestCase):
         self.assertGreater(steps["groups"]["ok"], 0)  # Lists are read whole every time.
         self.assertEqual(self.staged("zendesk_groups"), self.exported("zendesk_groups"))
 
+    def test_email_notifications_are_read_per_ticket_and_only_for_changed_tickets(self):
+        tickets = len(set(self.exported("zendesk_incremental_tickets")))
+        self.fake.requests.clear()
+        pull.start()
+        self.assertGreaterEqual(self.fake.requests.count("email_notifications"), tickets)
+        with duckdb.connect(staging.path_of(conf.settings().staging_file), read_only=True) as db:
+            staged = db.execute("SELECT count(*) FROM zendesk_email_notifications").fetchone()[0]
+        exported = self.src.rows("SELECT count(*) AS n FROM zendesk_email_notifications")[0]["n"]
+        self.assertEqual(staged, exported)
+        self.fake.requests.clear()
+        pull.start()  # No ticket changed, so no ticket's notifications are read again.
+        self.assertNotIn("email_notifications", self.fake.requests)
+
 
 class TestFieldsThenData(PullTestCase):
     """A Zendesk account is pulled in two parts: its fields first, for the mapping, then its data."""
@@ -484,6 +497,48 @@ class TestRetry(UnitTestCase):
         params = {"per_page": 1000, "page[size]": 150}
         client.retry(0, "HTTP 503", params)
         self.assertEqual(params, {"per_page": 500, "page[size]": zendesk_api.MIN_PAGE})
+
+
+class TestTicketStreams(UnitTestCase):
+    """Zendesk lists email notifications one ticket at a time."""
+
+    def test_a_ticket_zendesk_no_longer_has_is_skipped_and_the_place_is_kept(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.source import streams
+
+        asked = []
+
+        class Api:
+            def get(self, path, params=None):
+                ticket = params["filter[ticket_id]"]
+                asked.append(ticket)
+                if ticket == 2:
+                    raise zendesk_api.Refused("Bad request; 2", 400)
+                return {"email_notifications": [{"ticket_id": ticket}], "after_url": None}
+
+        listed = [(10, 1), (20, 2), (20, 3)]
+
+        def tickets(since, ticket, limit):
+            return [row for row in listed if row > (since, ticket)][:limit]
+
+        stream = streams.by_entity("notifications")
+        with patch.object(streams, "TICKETS_PER_PAGE", 2):
+            pages = list(streams.pages(Api(), stream, {}, tickets))
+            self.assertEqual(asked, [1, 2, 3])
+            self.assertEqual([[row["ticket_id"] for row in rows] for rows, _state, _done in pages], [[1], [3]])
+            self.assertEqual(pages[-1][1:], ({"since": 20, "ticket": 3}, True))
+            asked.clear()
+            self.assertEqual(list(streams.pages(Api(), stream, pages[-1][1], tickets)), [([], pages[-1][1], True)])
+            self.assertEqual(asked, [])
+
+    def test_other_refusals_still_stop_the_stream(self):
+        from zendesk_to_frappe_helpdesk.zendesk_migration.source import streams
+
+        class Api:
+            def get(self, path, params=None):
+                raise zendesk_api.Refused("Zendesk refused the sign-in (HTTP 403)", 403)
+
+        with self.assertRaises(zendesk_api.Refused):
+            streams.ticket_records(Api(), streams.by_entity("notifications"), 1)
 
 
 class TestConnectionTestFailsFast(UnitTestCase):

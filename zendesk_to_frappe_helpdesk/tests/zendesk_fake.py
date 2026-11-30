@@ -6,6 +6,8 @@ token. Tests can make it answer with rate limits or server errors.
 - Lists use cursor pagination with `page[size]`, `links.next` and `meta.has_more`, and take `start_time`
   where Zendesk does.
 - Tickets and users use the cursor-based incremental exports (`after_cursor`, `end_of_stream`).
+- Email notifications are listed one ticket at a time (`filter[ticket_id]`), as Zendesk requires, paged with
+  `after_url`. Without the filter, or for a ticket it does not have, it answers 400.
 - Comments use the time-based ticket events export, one event per comment.
   As in Zendesk, a page reaches past `per_page` to keep the records of one second together.
 """
@@ -129,6 +131,8 @@ class FakeZendesk:
         if path in ("tickets/count.json", "users/count.json"):
             table = CURSOR_EXPORTS[f"incremental/{path.split('/')[0]}/cursor.json"][0]
             return self.reply(request, 200, {"count": {"value": len({row["id"] for row in self.tables[table]})}})
+        if path == "email_notifications":
+            return self.notifications_page(request, query)
         if path in LISTS:
             return self.reply(request, 200, self.list_page(path, query))
         if path in CURSOR_EXPORTS:
@@ -160,6 +164,22 @@ class FakeZendesk:
             "meta": {"has_more": has_more, "after_cursor": str(start + size) if has_more else None},
             "links": {"next": f"{self.url}/api/v2/{path}?{urlencode(params)}" if has_more else None},
         }
+
+    def notifications_page(self, request, query: dict):
+        if "filter[ticket_id]" not in query:
+            return self.reply(
+                request, 400, {"error": "ParameterMissing", "description": "Parameter filter is required"}
+            )
+        ticket = int(query["filter[ticket_id]"])
+        if ticket not in {row["id"] for row in self.tables["zendesk_incremental_tickets"]}:
+            return self.reply(request, 400, {"error": "BadRequest", "description": f"Bad request; {ticket}"})
+        rows = [row for row in self.tables["zendesk_email_notifications"] if row["ticket_id"] == ticket]
+        size = int(query.get("page[size]", 100))
+        start = int(query.get("page[after]", 0))
+        page, more = rows[start : start + size], start + size < len(rows)
+        params = {"page[size]": size, "page[after]": start + size, "filter[ticket_id]": ticket}
+        after = f"{self.url}/api/v2/email_notifications?{urlencode(params)}" if more else None
+        return self.reply(request, 200, {"email_notifications": page, "after_url": after, "before_url": None})
 
     def cursor_page(self, path: str, query: dict) -> dict:
         table, key = CURSOR_EXPORTS[path]

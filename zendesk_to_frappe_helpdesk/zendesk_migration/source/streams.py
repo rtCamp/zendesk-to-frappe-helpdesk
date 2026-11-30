@@ -10,16 +10,20 @@ an Airbyte export. Zendesk pages in three ways, and a stream's `paging` names wh
 - "links": cursor pagination (`page[size]`, `links.next`). With a `since` field the stream asks only for
   records from the newest one it has (`start_time`). Without one it is read whole on every pull, and its
   table starts again.
+- "tickets": one request per ticket (`filter[ticket_id]`), for the tickets the pull file already holds, because
+  Zendesk lists these records only for one ticket at a time. The saved `since` and `ticket` are the last ticket
+  read, by update time and id, so the next pull reads only the tickets updated after it.
 
 pages() yields each page's rows with the state that continues after it, so a pull saves the state with
 the rows and resumes from it after any interruption.
 """
 
 import datetime
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from .adapter import ENTITIES
+from .zendesk_api import Refused
 
 # Adapter type -> the DuckDB type a pulled column takes.
 TYPES = {"bigint": "BIGINT", "boolean": "BOOLEAN", "jsonb": "JSON", "text": "VARCHAR", "timestamptz": "TIMESTAMPTZ"}
@@ -29,7 +33,7 @@ TYPES = {"bigint": "BIGINT", "boolean": "BOOLEAN", "jsonb": "JSON", "text": "VAR
 class Stream:
     entity: str  # An ENTITIES key, which gives the table and columns.
     path: str  # Relative to /api/v2/.
-    paging: str  # "cursor", "time" or "links".
+    paging: str  # "cursor", "time", "links" or "tickets".
     key: str  # The response key that holds the list of records.
     per_page: int = 100
     params: dict = field(default_factory=dict)
@@ -80,7 +84,7 @@ STREAMS = (
     ),
     Stream("scores", "satisfaction_ratings", "links", "satisfaction_ratings", since="updated_at"),
     Stream("metrics", "incremental/ticket_metric_events", "links", "ticket_metric_events", since="time", optional=True),
-    Stream("notifications", "email_notifications", "links", "email_notifications", optional=True),
+    Stream("notifications", "email_notifications", "tickets", "email_notifications", optional=True),
 )
 
 
@@ -138,10 +142,16 @@ def through(rows: list[dict]) -> str | None:
     return datetime.datetime.fromtimestamp(max(times), datetime.UTC).isoformat() if times else None
 
 
-def pages(client, stream: Stream, state: dict) -> Iterator[tuple[list[dict], dict, bool]]:
+TICKETS_PER_PAGE = 50  # Tickets a "tickets" stream reads between two saves of its place.
+
+
+def pages(
+    client, stream: Stream, state: dict, tickets: Callable[[int, int, int], list] | None = None
+) -> Iterator[tuple[list[dict], dict, bool]]:
     """Yield (rows, state after them, whether the stream is done) per page, starting from *state*.
 
-    An empty *state* starts from the beginning."""
+    An empty *state* starts from the beginning. A "tickets" stream needs *tickets*(since, ticket, limit): the
+    pulled tickets after that one, as (update time in Unix seconds, id) pairs, in that order."""
     if stream.paging == "cursor":
         params = {"per_page": stream.per_page, **stream.params}
         if state.get("cursor"):
@@ -194,5 +204,34 @@ def pages(client, stream: Stream, state: dict) -> Iterator[tuple[list[dict], dic
             if done:
                 return
             params = None
+    elif stream.paging == "tickets":
+        position = (int(state.get("since") or 0), int(state.get("ticket") or 0))
+        while True:
+            batch = tickets(*position, TICKETS_PER_PAGE)
+            if batch:
+                position = tuple(batch[-1])
+            rows = [row for _updated, ticket in batch for row in ticket_records(client, stream, ticket)]
+            done = len(batch) < TICKETS_PER_PAGE
+            yield rows, {"since": position[0], "ticket": position[1]}, done
+            if done:
+                return
     else:
         raise ValueError(f"unknown paging {stream.paging!r}")
+
+
+def ticket_records(client, stream: Stream, ticket: int) -> list[dict]:
+    """The records of *stream* for one ticket, every page of them.
+
+    Zendesk answers 400 or 404 for a ticket it no longer has, such as one deleted since it was pulled."""
+    url, params, rows = stream.path, {"page[size]": stream.per_page, "filter[ticket_id]": ticket}, []
+    while url:
+        try:
+            data = client.get(url, params)
+        except Refused as e:
+            if e.status in (400, 404):
+                return rows
+            raise
+        rows += stream.rows(data)
+        more = bool((data.get("meta") or {}).get("has_more"))
+        url, params = data.get("after_url") or ((data.get("links") or {}).get("next") if more else None), None
+    return rows

@@ -164,6 +164,18 @@ class Writer:
         if self.columns(table):
             self.db.execute(f"DELETE FROM {quote(table)}")
 
+    def updated_after(self, table: str, since: int, after: int, limit: int) -> list[tuple[int, int]]:
+        """The records of *table* after (*since*, *after*), as (latest update time in Unix seconds, id), in that
+        order, at most *limit* of them. A record pulled more than once counts once, at its latest update."""
+        if not self.columns(table):
+            return []
+        return self.db.execute(
+            f"SELECT updated, id FROM (SELECT id, coalesce(floor(epoch(max(updated_at))), 0)::BIGINT AS updated "
+            f"FROM {quote(table)} WHERE id IS NOT NULL GROUP BY id) "
+            "WHERE updated > ? OR (updated = ? AND id > ?) ORDER BY updated, id LIMIT ?",
+            [since, since, after, limit],
+        ).fetchall()
+
     def write(self, table: str, columns: dict[str, str], rows: list[dict]):
         """Append *rows* to *table* in one insert."""
         if not rows:
