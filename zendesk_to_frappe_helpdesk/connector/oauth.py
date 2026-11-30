@@ -66,9 +66,22 @@ def stored() -> dict:
             data = json.load(f)
     except (FileNotFoundError, ValueError):
         return {}
-    for key in ("access_token", "refresh_token"):
-        if data.get(key):
-            data[key] = decrypt(data[key])
+    try:
+        for key in ("access_token", "refresh_token"):
+            if data.get(key):
+                data[key] = decrypt(data[key])
+    except frappe.ValidationError:
+        # Encrypted with another encryption key, as after a restore or a site move. The tokens cannot be used, so
+        # drop them and let the admin sign in again, instead of failing every page that asks about the sign-in.
+        frappe.clear_last_message()
+        frappe.log_error(
+            title="Zendesk sign-in could not be read",
+            message=f"{token_path()} was encrypted with another encryption key, so it was removed. "
+            "Sign in with Zendesk again on the Connect step.",
+            defer_insert=True,  # A run may be checking the sign-in in the middle of its batch.
+        )
+        forget()
+        return {}
     return data
 
 

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import frappe
+from cryptography.fernet import Fernet
 from frappe.tests import UnitTestCase
 
 from zendesk_to_frappe_helpdesk.connector import oauth, pull
@@ -158,6 +159,26 @@ class TestTokens(OAuthCase):
             patch.object(oauth.requests, "post", lambda *a, **k: Answer(400, {"error": "invalid_grant"})),
             self.assertRaisesRegex(zendesk_api.Refused, "Sign in with Zendesk again"),
         ):
+            oauth.access_token()
+
+    def test_tokens_from_another_encryption_key_are_dropped_not_raised(self):
+        other_key = Fernet.generate_key().decode()
+        with open(self.path, "w") as f:
+            json.dump(
+                {
+                    "access_token": oauth.encrypt("access-1", other_key),
+                    "refresh_token": oauth.encrypt("refresh-1", other_key),
+                    "expires_at": time.time() + 3600,
+                    "account": BASE,
+                },
+                f,
+            )
+        with patch.object(frappe, "log_error") as logged:
+            self.assertEqual(oauth.status(), {"signed_in": False, "user": ""})
+        logged.assert_called_once()
+        self.assertFalse(os.path.exists(self.path))
+        self.assertNotIn("Encryption key is invalid", str(frappe.local.message_log))
+        with self.assertRaisesRegex(zendesk_api.Refused, "Sign in with Zendesk"):
             oauth.access_token()
 
     def test_no_sign_in_or_another_account_is_refused(self):
