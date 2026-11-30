@@ -52,20 +52,24 @@ class Client:
     def __init__(
         self,
         url: str,
-        email: str,
-        token: str,
+        email: str = "",
+        token: str = "",
         session=None,
         sleep=None,
         on_wait=None,
         retries=RETRIES,
         timeout=TIMEOUT,
         max_sleep=MAX_SLEEP,
+        bearer=None,
     ):
-        if not (email and token):
-            raise Refused("Set the Zendesk admin email and API token.")
+        """*bearer*, for an OAuth sign-in, is called for the access token: bearer(False) for the current one, and
+        bearer(True) for a renewed one once Zendesk refuses it. Without it, the admin's email and API token sign in."""
+        if not (bearer or (email and token)):
+            raise Refused("Set the Zendesk admin email and API token, or sign in with Zendesk.")
         self.base = account_url(url)
         self.origin = urlparse(self.base)[:2]  # Scheme and host. The token is sent nowhere else.
-        self.auth = (f"{email}/token", token)
+        self.bearer = bearer
+        self.auth = None if bearer else (f"{email}/token", token)
         self.session = session or requests.Session()
         self.sleep = sleep or time.sleep
         self.on_wait = on_wait or (lambda seconds: None)  # Called before each rate-limit sleep.
@@ -84,10 +88,11 @@ class Client:
 
     def get(self, path: str, params: dict | None = None) -> dict:
         url, params = self.url(path), dict(params or {})
-        failures = 0
+        failures, renewed = 0, False
         while True:
             try:
-                response = self.session.get(url, params=params, auth=self.auth, timeout=self.timeout)
+                headers = {"Authorization": f"Bearer {self.bearer(False)}"} if self.bearer else None
+                response = self.session.get(url, params=params, auth=self.auth, headers=headers, timeout=self.timeout)
             except requests.RequestException as e:
                 failures = self.retry(failures, f"{type(e).__name__}: {e}", params)
                 continue
@@ -98,10 +103,13 @@ class Client:
                 self.on_wait(seconds)
                 self.sleep(seconds)
                 continue
+            if response.status_code == 401 and self.bearer and not renewed:
+                self.bearer(True)  # An expired or revoked access token: renew it once, then ask again.
+                renewed = True
+                continue
             if response.status_code in (401, 403):
-                raise Refused(
-                    f"Zendesk refused the sign-in (HTTP {response.status_code}): check the email and API token."
-                )
+                check = "sign in with Zendesk again" if self.bearer else "check the email and API token"
+                raise Refused(f"Zendesk refused the sign-in (HTTP {response.status_code}): {check}.")
             if response.status_code >= 500:
                 failures = self.retry(failures, f"HTTP {response.status_code}", params)
                 continue

@@ -100,8 +100,8 @@ System Managers open **`/zendesk_migration`** on the site.
 <tr>
 <td width="50%" valign="top">
 <img src="docs/screenshots/connect.png" alt="Connect step">
-<p><b>1 · Connect.</b> Choose the source: a Zendesk account (URL, admin email, API token) or a PostgreSQL export.
-Secrets never reach the page.</p>
+<p><b>1 · Connect.</b> Choose the source: a Zendesk account, signed in with OAuth or an API token, or a
+PostgreSQL export. Secrets never reach the page.</p>
 </td>
 <td width="50%" valign="top">
 <img src="docs/screenshots/tables.png" alt="Tables step">
@@ -195,8 +195,14 @@ bench restart
 ```
 
 > [!IMPORTANT]
-> Back up the site first (`bench --site $SITE backup --with-files`) and rehearse on a copy. For an account, you need
-> a Zendesk admin email and API token.
+> Back up the site first (`bench --site $SITE backup --with-files`) and rehearse on a copy.
+
+**Signing in to Zendesk.** The Connect step signs in to the account as an admin, with OAuth or an API token. For
+OAuth, add an OAuth client in Zendesk's Admin Center (Apps and integrations, then APIs, then OAuth clients). A Public
+client needs no secret. Add the redirect URL the Connect step shows, save the client's identifier on the page, and
+click **Sign in with Zendesk**. The app asks for read access only, keeps the tokens encrypted in the site's private
+folder, and renews them on its own during long pulls. The command line uses the same sign-in once it's done on the
+page.
 
 ## Going live
 

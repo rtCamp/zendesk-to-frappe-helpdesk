@@ -24,7 +24,7 @@ import frappe
 from frappe import _
 from frappe.utils import convert_utc_to_system_timezone, get_datetime, now
 
-from zendesk_to_frappe_helpdesk.connector import jobs, runs
+from zendesk_to_frappe_helpdesk.connector import jobs, oauth, runs
 from zendesk_to_frappe_helpdesk.connector import settings as conf
 from zendesk_to_frappe_helpdesk.zendesk_migration import ledger
 from zendesk_to_frappe_helpdesk.zendesk_migration.source import staging, streams
@@ -43,6 +43,8 @@ FIELDS, DATA = "fields", "data"
 
 def client(on_wait=None, **options) -> Client:
     account = conf.zendesk_account()
+    if account.get("auth") == oauth.OAUTH:
+        return Client(account.get("url"), bearer=oauth.access_token, on_wait=on_wait, **options)
     return Client(account.get("url"), account.get("email"), account.get("token"), on_wait=on_wait, **options)
 
 

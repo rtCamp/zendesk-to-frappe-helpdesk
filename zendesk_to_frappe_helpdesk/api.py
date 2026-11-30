@@ -1,11 +1,12 @@
 """The connector page's API for System Managers. Each method is one action of connector/."""
 
 import functools
+from urllib.parse import urlencode
 
 import frappe
 import frappe.utils.scheduler
 
-from zendesk_to_frappe_helpdesk.connector import jobs, live, mapping, pull, reset, runs
+from zendesk_to_frappe_helpdesk.connector import jobs, live, mapping, oauth, pull, reset, runs
 from zendesk_to_frappe_helpdesk.connector import settings as conf
 from zendesk_to_frappe_helpdesk.zendesk_migration import targets
 
@@ -74,6 +75,27 @@ def save_settings(values: dict | str) -> dict:
     """Save the connection, storage, API and run options. An empty secret keeps the stored one."""
     _guard()
     return conf.save(frappe.parse_json(values))
+
+
+@frappe.whitelist(methods=["POST"])
+@surfaced
+def zendesk_oauth_start(origin: str) -> dict:
+    """The Zendesk URL where an admin lets this site read the account. *origin* is the page's own address."""
+    _guard()
+    return {"url": oauth.start(origin)}
+
+
+@frappe.whitelist(methods=["GET"])
+def zendesk_oauth_callback(code=None, state=None, error=None, error_description=None):
+    """Where Zendesk sends the admin back after the sign-in. Stores the tokens and returns to the Connect step."""
+    _guard()
+    try:
+        oauth.finish(code, state, error, error_description)
+        query = {"zendesk_oauth": "signed_in"}
+    except oauth.OAuthError as e:
+        query = {"zendesk_oauth_error": str(e)}
+    frappe.local.response["type"] = "redirect"
+    frappe.local.response["location"] = "/zendesk_migration?" + urlencode(query)
 
 
 @frappe.whitelist(methods=["POST"])

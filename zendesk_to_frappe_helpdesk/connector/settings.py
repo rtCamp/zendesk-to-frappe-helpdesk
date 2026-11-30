@@ -28,10 +28,14 @@ CONFIG = {
         "username": "username",
         "password": "password",
     },
-    "zendesk": {"url": "zendesk_url", "email": "zendesk_email", "token": "zendesk_token"},
+    "zendesk": {"url": "zendesk_url", "email": "zendesk_email", "token": "zendesk_token", "auth": "zendesk_auth"},
 }
-SECRETS = ("password", "zendesk_token")
+SECRETS = ("password", "zendesk_token", "zendesk_oauth_client_secret")
+# A change to any of these makes a stored Zendesk sign-in belong to another account or OAuth client.
+SIGN_IN = ("zendesk_url", "zendesk_auth", "zendesk_oauth_client_id", "zendesk_oauth_client_secret")
 EDITABLE = [field for fields in CONFIG.values() for field in fields.values()] + [
+    "zendesk_oauth_client_id",
+    "zendesk_oauth_client_secret",
     "source",
     "pull_metric_events",
     "pull_email_notifications",
@@ -122,6 +126,9 @@ def read() -> dict:
     for field in SECRETS:
         out[f"{field}_set"] = bool(out.pop(field))
     out["staging_file"] = doc.staging_file
+    from zendesk_to_frappe_helpdesk.connector import oauth
+
+    out["zendesk_oauth"] = oauth.status()
     out["batch_limits"] = {"default": DEFAULT_BATCH, "min": MIN_BATCH, "max": MAX_BATCH}
     return out
 
@@ -138,9 +145,14 @@ def save(values: dict) -> dict:
 
         if jobs.busy():
             raise ConnectorError(_("A run or a reset is in progress: finish it before changing the source or mode."))
+    before = {field: getattr(doc, field, None) for field in SIGN_IN}
     for field in EDITABLE:
         if field in values and not (field in SECRETS and not values[field]):
             doc.set(field, values[field])
+    if any(getattr(doc, field, None) != before[field] for field in SIGN_IN):
+        from zendesk_to_frappe_helpdesk.connector import oauth
+
+        oauth.forget()
     # The schema goes into the connection's options, where a space would add options of its own.
     if doc.schema and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", doc.schema):
         raise ConnectorError(_("The schema must be a plain name: letters, digits and underscores."))

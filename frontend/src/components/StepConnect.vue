@@ -14,8 +14,48 @@
       </div>
     </div>
     <h2 class="text-lg font-semibold text-ink-gray-9">{{ zendesk ? "Zendesk account" : "Zendesk export (PostgreSQL)" }}</h2>
+    <div v-if="zendesk" class="flex flex-col gap-2">
+      <span class="text-p-sm text-ink-gray-5">Sign in with</span>
+      <div class="flex flex-wrap gap-2">
+        <Button
+          v-for="[value, text] in SIGN_IN"
+          :key="value"
+          :variant="(S.settings.zendesk_auth || API_TOKEN) === value ? 'subtle' : 'ghost'"
+          :label="text"
+          :disabled="!!S.busy || anyBusy"
+          @click="S.settings.zendesk_auth = value"
+        />
+      </div>
+    </div>
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      <FieldInput v-for="field in zendesk ? ACCOUNT : SOURCE" :key="field[0]" :field="field" />
+      <FieldInput v-for="field in zendesk ? (oauth ? OAUTH_FIELDS : ACCOUNT) : SOURCE" :key="field[0]" :field="field" />
+    </div>
+    <div v-if="zendesk && oauth" class="flex max-w-3xl flex-col gap-3 rounded-lg border border-outline-gray-2 p-4">
+      <p class="text-p-sm text-ink-gray-7">
+        In Zendesk's Admin Center, open Apps and integrations, then APIs, then OAuth clients, and add a client. Add
+        this address to its Redirect URLs, then save its identifier here. A Public client needs nothing more; for a
+        Confidential client, save its secret too.
+      </p>
+      <div class="flex flex-wrap items-center gap-2">
+        <code class="min-w-0 break-all rounded bg-surface-gray-2 px-2 py-1 font-mono text-p-xs text-ink-gray-8">
+          {{ OAUTH_CALLBACK }}
+        </code>
+        <Button variant="ghost" icon-left="lucide-copy" label="Copy" @click="copyCallback" />
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        <Button
+          :variant="signedIn ? 'outline' : 'solid'"
+          :label="signedIn ? 'Sign in again' : 'Sign in with Zendesk'"
+          :loading="S.busy === 'Signing in with Zendesk'"
+          :disabled="!!S.busy || anyBusy"
+          @click="actions.signInWithZendesk"
+        />
+        <Badge
+          :theme="signedIn ? 'green' : 'gray'"
+          :label="signedIn ? `Signed in as ${S.server.settings.zendesk_oauth.user}` : 'Not signed in'"
+        />
+      </div>
+      <p class="text-p-xs text-ink-gray-5">The sign-in asks Zendesk for read access only.</p>
     </div>
     <div v-if="zendesk" class="flex flex-col gap-2">
       <Checkbox
@@ -107,9 +147,22 @@
 </template>
 
 <script setup>
-import { Badge, Button, Checkbox } from "frappe-ui";
+import { Badge, Button, Checkbox, toast } from "frappe-ui";
 import { computed } from "vue";
-import { actions, anyBusy, fmt, fromZendesk, go, POSTGRES, pulled, pullRun, reachable, S, ZENDESK } from "../connector";
+import {
+  actions,
+  anyBusy,
+  fmt,
+  fromZendesk,
+  go,
+  OAUTH_CALLBACK,
+  POSTGRES,
+  pulled,
+  pullRun,
+  reachable,
+  S,
+  ZENDESK,
+} from "../connector";
 import FieldInput from "./FieldInput.vue";
 import PullPanel from "./PullPanel.vue";
 import StepNav from "./StepNav.vue";
@@ -132,7 +185,18 @@ const API = [
   ["zendesk_email", "Zendesk admin email", "text"],
   ["zendesk_token", "Zendesk API token", "password"],
 ];
-const ACCOUNT = [["zendesk_url", "Account URL, such as https://acme.zendesk.com", "text"], ...API];
+const URL_FIELD = ["zendesk_url", "Account URL, such as https://acme.zendesk.com", "text"];
+const ACCOUNT = [URL_FIELD, ...API];
+const OAUTH_FIELDS = [
+  URL_FIELD,
+  ["zendesk_oauth_client_id", "OAuth client identifier", "text"],
+  ["zendesk_oauth_client_secret", "OAuth client secret (Confidential clients)", "password"],
+];
+const API_TOKEN = "API token";
+const SIGN_IN = [
+  [API_TOKEN, "API token"],
+  ["OAuth", "OAuth"],
+];
 // Streams a pull leaves out unless asked, as [Settings field, label].
 const OPTIONAL = [
   ["pull_metric_events", "Also pull ticket metric events (response and resolution times; slow: 100 a request)"],
@@ -148,6 +212,18 @@ const CAPABILITIES = [
 ];
 
 const zendesk = computed(() => (S.settings.source || POSTGRES) === ZENDESK);
+const oauth = computed(() => S.settings.zendesk_auth === "OAuth");
+// Signed in for the saved account and client. Changing either drops the sign-in when saved.
+const signedIn = computed(() => !!S.server.settings.zendesk_oauth?.signed_in);
+
+async function copyCallback() {
+  try {
+    await navigator.clipboard.writeText(OAUTH_CALLBACK);
+    toast.success("Copied.");
+  } catch {
+    toast.error("Copy it by hand: the browser did not allow copying.");
+  }
+}
 const hint = computed(() => {
   if (!zendesk.value || pulled.value) return "";
   return pullRun.value?.file_deleted_on ? "The pulled fields were deleted: pull them again" : "Pull the account's fields first";

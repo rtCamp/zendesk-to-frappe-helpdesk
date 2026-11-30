@@ -27,6 +27,8 @@ TIMEOUT = 60  # Seconds per download
 
 
 class AttachmentMigration(ZendeskMigrationBase):
+    access_token = None  # With an OAuth sign-in: the token the worker threads send, fetched between chunks.
+
     def __init__(self, **kwargs):
         kwargs.setdefault("collection_name", "zendesk_ticket_comments")
         # Each attachment gets one File on its comment. True also adds a copy on the ticket, for Desk's sidebar.
@@ -50,6 +52,7 @@ class AttachmentMigration(ZendeskMigrationBase):
                 # At most one download per worker is held in memory at a time, however many a page has.
                 for start in range(0, len(items), self.workers):
                     chunk = items[start : start + self.workers]
+                    self.access_token = self.current_token()
                     for item, result in zip(chunk, pool.map(self.download, chunk), strict=True):
                         if isinstance(result, Exception):
                             failed += 1
@@ -130,19 +133,31 @@ class AttachmentMigration(ZendeskMigrationBase):
         except requests.RequestException as error:
             return error
 
+    def current_token(self) -> str | None:
+        """The OAuth access token, renewed when it is about to expire, or None without an OAuth sign-in.
+
+        Runs in the main thread: renewing it may wait on another process."""
+        if (self.config.get("zendesk") or {}).get("auth") != "OAuth":
+            return None
+        from zendesk_to_frappe_helpdesk.connector import oauth
+
+        return oauth.access_token()
+
     def auth_for(self, url: str):
         """The Zendesk API credentials for an https URL on the account's own hosts, when configured.
 
         Returns None for any other host, and for plain http, which would send them in the clear.
         """
         zendesk = self.config.get("zendesk") or {}
-        if not (zendesk.get("email") and zendesk.get("token")):
+        if not (self.access_token or (zendesk.get("email") and zendesk.get("token"))):
             return None
         parsed = urlparse(url)
         if parsed.scheme != "https":
             return None
         host = parsed.hostname or ""
         if host.endswith(".zendesk.com") or host in self.profile.get("zendesk", "hosts", default=[]):
+            if self.access_token:
+                return bearer(self.access_token)
             return (f"{zendesk['email']}/token", zendesk["token"])
         return None
 
@@ -197,3 +212,13 @@ class AttachmentMigration(ZendeskMigrationBase):
             "Attachment %s (%s) of ticket %s not copied: %s", item["key"], item["file_name"], item["ticket"], reason
         )
         self.error_csv.add_row([item["key"], str(reason), item["url"]])
+
+
+def bearer(token: str):
+    """A requests auth that sends *token* as an OAuth bearer token."""
+
+    def sign(request):
+        request.headers["Authorization"] = f"Bearer {token}"
+        return request
+
+    return sign

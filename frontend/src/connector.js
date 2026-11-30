@@ -145,10 +145,24 @@ async function refresh() {
   S.settings = { ...S.server.settings };
 }
 
+// Where Zendesk sends an admin back after signing in with OAuth. The OAuth client in Zendesk must list it.
+export const OAUTH_CALLBACK = `${window.location.origin}/api/method/zendesk_to_frappe_helpdesk.api.zendesk_oauth_callback`;
+
+// Coming back from Zendesk's sign-in: say how it went, take the answer out of the address, and show Connect.
+function signInResult() {
+  const params = new URLSearchParams(window.location.search);
+  if (!params.has("zendesk_oauth") && !params.has("zendesk_oauth_error")) return false;
+  const error = params.get("zendesk_oauth_error");
+  if (error) toast.error(error);
+  else toast.success(`Signed in to Zendesk as ${S.server.settings.zendesk_oauth?.user || "an admin"}.`);
+  window.history.replaceState(null, "", window.location.pathname);
+  return true;
+}
+
 export async function boot() {
   try {
     await refresh();
-    S.step = firstStep();
+    S.step = signInResult() ? 0 : firstStep();
     // A source that cannot be read leaves the step empty, with the reason, and Connect is where to fix it.
     if (S.step === 1) await loadSourceTables().catch((e) => toast.error(e.message));
     if (S.step === 2) await openSection(S.server.sections[0]?.section).catch((e) => toast.error(e.message));
@@ -278,6 +292,12 @@ export const actions = {
       await api("save_settings", { values: S.settings });
       S.test = await api("test_connection");
       await refresh();
+    }),
+  signInWithZendesk: () =>
+    act("Signing in with Zendesk", async () => {
+      await api("save_settings", { values: S.settings });
+      const { url } = await api("zendesk_oauth_start", { origin: window.location.origin });
+      window.location.assign(url);
     }),
   saveOptions: (values) =>
     act("Saving", async () => {
