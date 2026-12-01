@@ -36,7 +36,13 @@ STATUS_AGE_CONDITION_FIELDS = {"NEW", "OPEN", "PENDING", "HOLD", "SOLVED", "CLOS
 # Conditions no HD Ticket filter expresses. A view using one goes to manual review.
 NO_FILTER_CONDITION_FIELDS = {"due_at", "organization_id", "support_type"}
 # Conditions every Helpdesk ticket meets, because Helpdesk has no AI agents. Leaving them out changes nothing.
-ALWAYS_TRUE_CONDITIONS = {("support_type", "is", "human"), ("support_type", "is_not", "ai_agent")}
+# Older accounts name the support types; newer ones send "0" for Agent and "1" for AI agent, as in every default view.
+ALWAYS_TRUE_CONDITIONS = {
+    ("support_type", "is", "human"),
+    ("support_type", "is_not", "ai_agent"),
+    ("support_type", "is", "0"),
+    ("support_type", "is_not", "1"),
+}
 
 VIEW_COLUMN_MAP = {
     "subject": "subject",
@@ -257,7 +263,7 @@ class ViewsMigration(ZendeskMigrationBase):
         value = condition.get("value")
         if isinstance(value, list | dict):
             raise Untranslatable(f"{field}: a value of several items")
-        if (field, raw_op, value) in ALWAYS_TRUE_CONDITIONS:
+        if (field, raw_op, str(value)) in ALWAYS_TRUE_CONDITIONS:
             return None, None
         if field in STATUS_AGE_CONDITION_FIELDS:
             return self._status_age(field, raw_op, value)

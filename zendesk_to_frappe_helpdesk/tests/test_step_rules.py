@@ -291,8 +291,13 @@ NO_FILTER_FIELDS = {"organization_id", "due_at"}
 
 def always_true(condition):
     """Every Helpdesk ticket is handled by a person, because Helpdesk has no AI agents."""
-    operator_and_value = (condition.get("operator"), condition.get("value"))
-    return condition.get("field") == "support_type" and operator_and_value == ("is", "human")
+    operator_and_value = (condition.get("operator"), str(condition.get("value")))
+    return condition.get("field") == "support_type" and operator_and_value in (
+        ("is", "human"),
+        ("is_not", "ai_agent"),
+        ("is", "0"),
+        ("is_not", "1"),
+    )
 
 
 def needs_manual_review(conditions, extended):

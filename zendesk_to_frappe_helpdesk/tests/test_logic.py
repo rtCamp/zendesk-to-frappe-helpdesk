@@ -627,6 +627,8 @@ class TestViewFilters(UnitTestCase):
             {"field": "satisfaction_score", "operator": "is", "value": "offered"},
             {"field": "organization_id", "operator": "is", "value": "123"},
             {"field": "support_type", "operator": "is", "value": "ai_agent"},
+            {"field": "support_type", "operator": "is", "value": "1"},
+            {"field": "support_type", "operator": "is_not", "value": "0"},
             {"field": "current_via_id", "operator": "is", "value": "4"},
             {"field": "current_tags", "operator": "includes", "value": "vip urgent"},
             {"field": "custom_fields_501", "operator": "is", "value": "x"},
@@ -679,7 +681,9 @@ class TestViewFilters(UnitTestCase):
             self.filters({"field": "current_tags", "operator": "not_includes", "value": "vip"}),
             {"_user_tags": ["not like", "%vip%"]},
         )
-        self.assertEqual(self.filters({"field": "support_type", "operator": "is", "value": "human"}), {})
+        for operator, value in (("is", "human"), ("is_not", "ai_agent"), ("is", "0"), ("is", 0), ("is_not", "1")):
+            support_type = {"field": "support_type", "operator": operator, "value": value}
+            self.assertEqual(self.filters(support_type), {}, support_type)
         sentiment = {"field": "custom_fields_500", "operator": "is", "value": "sentiment__negative"}
         with patch.object(targets, "extended", return_value=True):
             self.assertEqual(self.filters(sentiment), {TRIAGE["sentiment"]: "Negative"})
