@@ -276,7 +276,10 @@ def pull_stream(lease: jobs.Lease, api: Client, writer: staging.Writer, file_id:
     def tickets(since: int, ticket: int, limit: int) -> list:
         return writer.updated_after(tickets_table, since, ticket, limit)
 
-    for records, state, done in streams.pages(api, stream, saved, tickets):
+    def uncommented(after: int, upto: int | None, limit: int) -> tuple[list, int]:
+        return writer.uncommented_tickets(tickets_table, stream.table, after, upto, limit)
+
+    for records, state, done in streams.pages(api, stream, saved, tickets, uncommented):
         lease.check()
         writer.write(stream.table, stream.columns, records)
         row.update({"cursor": json.dumps({**state, "file": file_id}), "ok": (row.ok or 0) + len(records)})

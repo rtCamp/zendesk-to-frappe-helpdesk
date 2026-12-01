@@ -176,6 +176,30 @@ class Writer:
             [since, since, after, limit],
         ).fetchall()
 
+    def uncommented_tickets(
+        self, tickets: str, comments: str, after: int, upto: int | None, limit: int
+    ) -> tuple[list[tuple[int, int]], int]:
+        """Tickets of *tickets* whose first comment is not in *comments*. Every Zendesk ticket starts with one, its
+        description, made with the ticket, so a ticket without it lacks its earliest comments (FIRST_COMMENT).
+        Deleted tickets are left out, as are tickets already looked at: those with a copy placed at or before
+        *after*.
+
+        Returns ([(place in the file, id)], the last place in the file now): at most *limit* tickets placed after
+        *after* and up to *upto* (or the last place, when None), in that order."""
+        if not self.columns(tickets):
+            return [], 0
+        top = self.db.execute(f"SELECT coalesce(max(_seq), 0) FROM {quote(tickets)}").fetchone()[0]
+        upto = top if upto is None else upto
+        have = f"AND NOT {first_comment(quote(comments), 't')}" if self.columns(comments) else ""
+        rows = self.db.execute(
+            f"SELECT min(t._seq) AS place, t.id FROM {quote(tickets)} t WHERE t._seq > ? AND t._seq <= ? "
+            f"AND t.id IS NOT NULL AND coalesce(t.status::VARCHAR, '') <> 'deleted' {have} "
+            f"AND t.id NOT IN (SELECT id FROM {quote(tickets)} WHERE _seq <= ? AND id IS NOT NULL) "
+            "GROUP BY t.id ORDER BY place LIMIT ?",
+            [after, upto, after, limit],
+        ).fetchall()
+        return [(int(place), int(ticket)) for place, ticket in rows], int(top)
+
     def write(self, table: str, columns: dict[str, str], rows: list[dict]):
         """Append *rows* to *table* in one insert."""
         if not rows:
@@ -192,6 +216,19 @@ class Writer:
             f"columns = {{{spec}}})",
             [self.page_file],
         )
+
+
+# Seconds a ticket's first comment may come after the ticket's own creation time.
+FIRST_COMMENT = 1
+
+
+def first_comment(comments: str, ticket: str) -> str:
+    """SQL that is true when the ticket aliased *ticket* has its first comment in the table *comments*: one made
+    when the ticket was. A ticket without a creation time counts any comment."""
+    return (
+        f"EXISTS (SELECT 1 FROM {comments} c WHERE c.ticket_id = {ticket}.id AND ({ticket}.created_at IS NULL "
+        f"OR c.created_at <= {ticket}.created_at + INTERVAL {FIRST_COMMENT} SECOND))"
+    )
 
 
 def sort_keys(columns: list[str]) -> list[str]:

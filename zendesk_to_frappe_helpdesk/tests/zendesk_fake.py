@@ -139,6 +139,8 @@ class FakeZendesk:
             return self.reply(request, 200, self.cursor_page(path, query))
         if path == "incremental/ticket_events.json":
             return self.reply(request, 200, self.events_page(query))
+        if path.startswith("tickets/") and path.endswith("/comments.json"):
+            return self.comments_page(request, path, query)
         return self.reply(request, 404, {"error": "InvalidEndpoint"})
 
     def reply(self, request, status: int, body: dict, headers: dict | None = None):
@@ -180,6 +182,20 @@ class FakeZendesk:
         params = {"page[size]": size, "page[after]": start + size, "filter[ticket_id]": ticket}
         after = f"{self.url}/api/v2/email_notifications?{urlencode(params)}" if more else None
         return self.reply(request, 200, {"email_notifications": page, "after_url": after, "before_url": None})
+
+    def comments_page(self, request, path: str, query: dict):
+        """A ticket's comments (tickets/{id}/comments.json), as Zendesk lists them."""
+        ticket = int(path.split("/")[1])
+        if ticket not in {row["id"] for row in self.tables["zendesk_incremental_tickets"]}:
+            return self.reply(request, 404, {"error": "RecordNotFound"})
+        rows = [row for row in self.tables["zendesk_ticket_comments"] if row["ticket_id"] == ticket]
+        rows = [{key: value for key, value in row.items() if key != "ticket_id"} for row in rows]
+        size = int(query.get("page[size]", 100))
+        start = int(query.get("page[after]", 0))
+        page, more = rows[start : start + size], start + size < len(rows)
+        params = {"page[size]": size, "page[after]": start + size}
+        following = f"{self.url}/api/v2/{path}?{urlencode(params)}" if more else None
+        return self.reply(request, 200, {"comments": page, "meta": {"has_more": more}, "links": {"next": following}})
 
     def cursor_page(self, path: str, query: dict) -> dict:
         table, key = CURSOR_EXPORTS[path]

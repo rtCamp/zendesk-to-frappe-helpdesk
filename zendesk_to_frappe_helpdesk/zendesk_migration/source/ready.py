@@ -5,7 +5,9 @@ taken at its `updated_at`, has everything it needs in the file:
 
 - every comment it had then: the comments stream has reached past that time (every new comment updates its
   ticket, so no comment of that copy can come later), as have the ratings, metric events and notifications when
-  they are pulled (the run passes that time as *complete_before*);
+  they are pulled (the run passes that time as *complete_before*). A ticket imported into Zendesk has its
+  comments filed in the past, where the export may already have been, so a ticket without its first comment
+  waits until the comments stream has looked it up on its own (the run passes how far as *checked*);
 - its requester, submitter and assignee among the pulled users;
 - a Helpdesk value for its status, priority and type.
 
@@ -105,7 +107,7 @@ def has_tickets(db) -> bool:
     return bool(columns(db, table("tickets")))
 
 
-def classify(db, complete_before, profile, limit: int, relax_users: bool = False) -> dict:
+def classify(db, complete_before, profile, limit: int, relax_users: bool = False, checked: int | None = None) -> dict:
     """Sort the undecided tickets into ready, parked, left out and waiting.
 
     *complete_before* is the time (UTC) up to which every stream a ticket needs is complete. Returns
@@ -128,6 +130,13 @@ def classify(db, complete_before, profile, limit: int, relax_users: bool = False
         )
         or "true"
     )
+    comments = table("comments")
+    if checked is None:
+        looked_up = "true"
+    elif columns(db, comments):
+        looked_up = f"(t._seq <= {int(checked)} OR {staging.first_comment(f'main.{quote(comments)}', 't')})"
+    else:
+        looked_up = f"t._seq <= {int(checked)}"
     missing_user = (
         " || ".join(
             f"CASE WHEN {column} IS NOT NULL AND {column} NOT IN (SELECT id FROM main.{quote(users)}) "
@@ -140,7 +149,8 @@ def classify(db, complete_before, profile, limit: int, relax_users: bool = False
     db.execute(
         f"""CREATE OR REPLACE TEMP TABLE _live_candidates AS
         SELECT id, updated_at, coalesce(status::VARCHAR, '') AS status, coalesce(priority::VARCHAR, '') AS priority,
-            coalesce("type"::VARCHAR, '') AS kind, {missing_user} AS missing_users, {user_known} AS users_known
+            coalesce("type"::VARCHAR, '') AS kind, {missing_user} AS missing_users, {user_known} AS users_known,
+            {looked_up} AS looked_up
         FROM ({latest_copies(db, tickets)}) t
         WHERE id NOT IN (SELECT id FROM {DONE})"""
     )
@@ -154,7 +164,7 @@ def classify(db, complete_before, profile, limit: int, relax_users: bool = False
     rows = db.execute(
         f"""SELECT id, updated_at, status, priority, kind, missing_users, users_known,
             status = 'deleted' AS deleted,
-            updated_at < ? AS complete,
+            updated_at < ? AND looked_up AS complete,
             status NOT IN ({placeholders(statuses)}) AS bad_status,
             (priority <> '' AND priority NOT IN ({placeholders(priorities)})) AS bad_priority,
             (kind <> '' AND kind NOT IN ({placeholders(kinds)})) AS bad_kind

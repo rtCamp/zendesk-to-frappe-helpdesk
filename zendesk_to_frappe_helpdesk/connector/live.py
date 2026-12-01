@@ -582,7 +582,7 @@ class Conductor:
                 saved = json.loads(row.cursor) if row.cursor else {}
                 for key in ("file", "complete_before"):
                     saved.pop(key, None)
-                self.passes[entity] = [streams.pages(self.api, stream, saved), None]
+                self.passes[entity] = [streams.pages(self.api, stream, saved, uncommented=self.uncommented), None]
                 if row.status != "Running":
                     row.update({"status": "Running", "started_on": row.started_on or now()})
                     if stream.counted and not row.planned:
@@ -631,6 +631,17 @@ class Conductor:
                 self.first_caught.setdefault(entity, self.caught[entity])
                 self.next_pass[entity] = time.monotonic() + POLL.get(entity, 600)
             return done
+
+    def uncommented(self, after: int, upto: int | None, limit: int) -> tuple[list, int]:
+        tickets, comments = streams.by_entity("tickets").table, streams.by_entity("comments").table
+        return self.writer.uncommented_tickets(tickets, comments, after, upto, limit)
+
+    def comments_checked(self) -> int | None:
+        """How far the comments stream has looked for tickets the export left without comments (streams.pages)."""
+        row = self.rows.get("comments")
+        if not row:
+            return None
+        return int((json.loads(row.cursor) if row.cursor else {}).get("checked") or 0)
 
     def save_page(self, stream, row, records, state, done, began):
         """Write a page to the pull file, then its cursor and how far the stream's data is complete."""
@@ -760,7 +771,9 @@ class Conductor:
         self.tickets_at_round = self.rows["tickets"].ok or 0
         self.checkpoint()
         cap = CANARY if self.canary else ROUND_BATCHES * self.batch
-        found = ready.classify(self.db, before, self.run.get_profile(), cap, relax_users=relax_users)
+        found = ready.classify(
+            self.db, before, self.run.get_profile(), cap, relax_users=relax_users, checked=self.comments_checked()
+        )
         self.record_classes(found)
         if final and not found["ready"] and found["waiting"]:
             jobs.note(

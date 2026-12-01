@@ -7,6 +7,11 @@ an Airbyte export. Zendesk pages in three ways, and a stream's `paging` names wh
   `cursor`, continues them, on the next page or on the next pull.
 - "time": the time-based ticket events export, whose comment events become the comments. The saved
   `start_time` continues it. Records of the page's last second can come again, and the seal drops repeats.
+  Zendesk files each event under the time it happened, which a ticket imported into Zendesk (the ticket import
+  API) gives in the past. A later pull starts after that time and never sees such comments, so once the export
+  has caught up, the comments stream reads, one ticket at a time, the comments of every pulled ticket that lacks
+  its first comment, the description made with the ticket. The saved `checked` is the last ticket so looked at,
+  by its place in the pull file, so each ticket is looked at once.
 - "links": cursor pagination (`page[size]`, `links.next`). With a `since` field the stream asks only for
   records from the newest one it has (`start_time`). Without one it is read whole on every pull, and its
   table starts again.
@@ -146,12 +151,18 @@ TICKETS_PER_PAGE = 50  # Tickets a "tickets" stream reads between two saves of i
 
 
 def pages(
-    client, stream: Stream, state: dict, tickets: Callable[[int, int, int], list] | None = None
+    client,
+    stream: Stream,
+    state: dict,
+    tickets: Callable[[int, int, int], list] | None = None,
+    uncommented: Callable[[int, int | None, int], tuple[list, int]] | None = None,
 ) -> Iterator[tuple[list[dict], dict, bool]]:
     """Yield (rows, state after them, whether the stream is done) per page, starting from *state*.
 
     An empty *state* starts from the beginning. A "tickets" stream needs *tickets*(since, ticket, limit): the
-    pulled tickets after that one, as (update time in Unix seconds, id) pairs, in that order."""
+    pulled tickets after that one, as (update time in Unix seconds, id) pairs, in that order. With
+    *uncommented*(after, upto, limit), the comments stream then reads the comments of the pulled tickets that lack
+    their first comment (see uncommented_tickets in staging)."""
     if stream.paging == "cursor":
         params = {"per_page": stream.per_page, **stream.params}
         if state.get("cursor"):
@@ -169,6 +180,8 @@ def pages(
 
     elif stream.paging == "time":
         start = int(state.get("start_time") or 0)
+        backfill = uncommented is not None and stream.entity == "comments"
+        checked = int(state.get("checked") or 0)
         while True:
             data = client.get(stream.path, {"start_time": start, "per_page": stream.per_page, **stream.params})
             done = bool(data.get("end_of_stream", True))
@@ -177,10 +190,16 @@ def pages(
             # first second moves on by one, or the same page would come back forever.
             end = int(data.get("end_time") or start)
             following = end if end > start else start + 1
-            yield stream.rows(data), {"start_time": end if done else following}, done
+            start = end if done else following
+            yield (
+                stream.rows(data),
+                ({"start_time": start, "checked": checked} if backfill else {"start_time": start}),
+                (done and not backfill),
+            )
             if done:
-                return
-            start = following
+                break
+        if backfill:
+            yield from backfill_comments(client, uncommented, start, checked)
 
     elif stream.paging == "links":
         since = state.get("since")
@@ -217,6 +236,39 @@ def pages(
                 return
     else:
         raise ValueError(f"unknown paging {stream.paging!r}")
+
+
+def backfill_comments(client, uncommented, start: int, checked: int) -> Iterator[tuple[list[dict], dict, bool]]:
+    """The comments of the pulled tickets whose first comment is not in the pull file, as an imported ticket's may
+    not be. Only the tickets pulled when this began are looked at; later ones wait for the next pass."""
+    upto = None
+    while True:
+        batch, top = uncommented(checked, upto, TICKETS_PER_PAGE)
+        upto = top if upto is None else upto
+        rows = [row for _seq, ticket in batch for row in ticket_comments(client, ticket)]
+        done = len(batch) < TICKETS_PER_PAGE
+        checked = upto if done else batch[-1][0]
+        yield rows, {"start_time": start, "checked": checked}, done
+        if done:
+            return
+
+
+def ticket_comments(client, ticket: int) -> list[dict]:
+    """Every comment of one ticket, as the comments stream stores them. None for a ticket Zendesk no longer has."""
+    url, params, rows = f"tickets/{int(ticket)}/comments.json", {"page[size]": 100}, []
+    while url:
+        try:
+            data = client.get(url, params)
+        except Refused as e:
+            if e.status in (400, 404):
+                return rows
+            raise
+        for comment in data.get("comments") or []:
+            via = comment.get("via")
+            rows.append({**comment, "ticket_id": int(ticket), "via": via if isinstance(via, dict) else None})
+        more = bool((data.get("meta") or {}).get("has_more"))
+        url, params = ((data.get("links") or {}).get("next") if more else None), None
+    return rows
 
 
 def ticket_records(client, stream: Stream, ticket: int) -> list[dict]:

@@ -17,7 +17,7 @@ from frappe.utils.password import get_decrypted_password
 from zendesk_to_frappe_helpdesk.connector import jobs, pull, runs
 from zendesk_to_frappe_helpdesk.connector import settings as conf
 from zendesk_to_frappe_helpdesk.zendesk_migration.profile import use_profile
-from zendesk_to_frappe_helpdesk.zendesk_migration.source import staging, zendesk_api
+from zendesk_to_frappe_helpdesk.zendesk_migration.source import staging, streams, zendesk_api
 
 from .fingerprint import baseline_path, differences, migrate_and_fingerprint
 from .utils import DUMMY_PROFILE, StepTestCase
@@ -170,6 +170,35 @@ class TestPull(PullTestCase):
         self.fake.requests.clear()
         pull.start()  # No ticket changed, so no ticket's notifications are read again.
         self.assertNotIn("email_notifications", self.fake.requests)
+
+    def test_a_later_pull_reads_the_comments_of_a_ticket_imported_with_past_dates(self):
+        """Zendesk files an imported ticket's comments under their own, past, times, before where the last pull
+        left the comments export. The pull reads them from the ticket instead."""
+        tickets, comments = self.fake.tables["zendesk_incremental_tickets"], self.fake.tables["zendesk_ticket_comments"]
+        saved = list(tickets), list(comments)
+        try:
+            pull.start()
+            self.fake.requests.clear()
+            imported = max(row["id"] for row in tickets) + 1000
+            past, later = "2001-02-03T04:05:06Z", "2099-01-01T00:00:00Z"
+            tickets.append({**tickets[0], "id": imported, "created_at": past, "updated_at": later})
+            # Two comments filed before where the last pull left the export, and one after, which the export brings.
+            ids = [max(row["id"] for row in comments) + n for n in (1, 2, 3)]
+            for comment_id, at in zip(ids, (past, past, later), strict=True):
+                comments.append({**comments[0], "id": comment_id, "ticket_id": imported, "created_at": at})
+            pull.start()
+            with duckdb.connect(staging.path_of(conf.settings().staging_file), read_only=True) as db:
+                staged = db.execute(
+                    "SELECT id FROM zendesk_ticket_comments WHERE ticket_id = ? ORDER BY id", [imported]
+                ).fetchall()
+            self.assertEqual([row[0] for row in staged], ids)
+            asked = [path for path in self.fake.requests if path.endswith("/comments.json")]
+            self.assertEqual(asked, [f"tickets/{imported}/comments.json"])  # Only the ticket that needed it.
+            self.fake.requests.clear()
+            pull.start()  # Looked up once: the next pull does not ask again.
+            self.assertFalse([path for path in self.fake.requests if path.endswith("/comments.json")])
+        finally:
+            tickets[:], comments[:] = saved
 
 
 class TestFieldsThenData(PullTestCase):
@@ -539,6 +568,75 @@ class TestTicketStreams(UnitTestCase):
 
         with self.assertRaises(zendesk_api.Refused):
             streams.ticket_records(Api(), streams.by_entity("notifications"), 1)
+
+
+class TestCommentBackfill(UnitTestCase):
+    """The comments of tickets the comments export passed by, read one ticket at a time."""
+
+    def test_after_the_export_the_tickets_without_comments_are_read_and_the_place_is_kept(self):
+        stream = streams.by_entity("comments")
+        asked, calls = [], []
+
+        class Api:
+            def get(self, url, params=None):
+                if url == stream.path:
+                    return {"ticket_events": [], "end_time": 500, "end_of_stream": True}
+                asked.append(url)
+                if url == "tickets/8/comments.json":
+                    raise zendesk_api.Refused("gone", status=404)
+                return {"comments": [{"id": 1, "body": "hi", "via": "web"}], "meta": {"has_more": False}}
+
+        def uncommented(after, upto, limit):
+            calls.append((after, upto))
+            return [(3, 7), (5, 8)], 9
+
+        pages = list(streams.pages(Api(), stream, {"start_time": 400, "checked": 2}, uncommented=uncommented))
+        self.assertEqual(pages[0], ([], {"start_time": 500, "checked": 2}, False))
+        rows, state, done = pages[-1]
+        self.assertEqual((state, done), ({"start_time": 500, "checked": 9}, True))
+        self.assertEqual(rows, [{"id": 1, "body": "hi", "via": None, "ticket_id": 7}])
+        self.assertEqual(asked, ["tickets/7/comments.json", "tickets/8/comments.json"])
+        self.assertEqual(calls, [(2, None)])
+
+    def test_without_a_lookup_the_export_alone_is_read(self):
+        stream = streams.by_entity("comments")
+
+        class Api:
+            def get(self, url, params=None):
+                return {"ticket_events": [], "end_time": 500, "end_of_stream": True}
+
+        self.assertEqual(list(streams.pages(Api(), stream, {})), [([], {"start_time": 500}, True)])
+
+    def test_the_pull_file_names_the_tickets_without_comments(self):
+        import tempfile
+
+        tickets, comments = streams.by_entity("tickets"), streams.by_entity("comments")
+        with tempfile.TemporaryDirectory() as folder, staging.Writer(os.path.join(folder, "pull.duckdb")) as writer:
+            writer.write(
+                tickets.table,
+                tickets.columns,
+                [
+                    {"id": 1, "status": "open", "created_at": "2024-01-01T00:00:00Z"},  # has its first comment
+                    {"id": 2, "status": "open", "updated_at": "2024-01-01T00:00:00Z"},  # imported: none
+                    {"id": 3, "status": "open", "updated_at": "2024-06-01T00:00:00Z"},  # none either
+                    {"id": 4, "status": "deleted", "updated_at": "2024-01-01T00:00:00Z"},
+                    {"id": 2, "status": "solved", "updated_at": "2024-01-02T00:00:00Z"},  # a second copy
+                    {"id": 5, "status": "open", "created_at": "2024-01-01T00:00:00Z"},  # only a later comment
+                ],
+            )
+            writer.write(
+                comments.table,
+                comments.columns,
+                [
+                    {"id": 10, "ticket_id": 1, "created_at": "2024-01-01T00:00:00Z"},
+                    {"id": 11, "ticket_id": 5, "created_at": "2024-02-01T00:00:00Z"},
+                ],
+            )
+            found = writer.uncommented_tickets(tickets.table, comments.table, 0, None, 50)
+            self.assertEqual(found, ([(2, 2), (3, 3), (6, 5)], 6))
+            self.assertEqual(writer.uncommented_tickets(tickets.table, comments.table, 2, None, 1), ([(3, 3)], 6))
+            # Ticket 2 was looked at with its first copy, so its second copy is not looked at again.
+            self.assertEqual(writer.uncommented_tickets(tickets.table, comments.table, 3, 6, 50), ([(6, 5)], 6))
 
 
 class TestConnectionTestFailsFast(UnitTestCase):

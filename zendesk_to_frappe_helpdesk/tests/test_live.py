@@ -339,6 +339,20 @@ class TestReadyRule(UnitTestCase):
         self.assertEqual(found["unmapped"]["status"], {"weird": 1})
         self.assertEqual(found["unmapped"]["priority"], {"urgent": 1})
 
+    def test_a_ticket_without_comments_waits_until_the_comments_stream_looked_it_up(self):
+        tickets = streams.by_entity("tickets")
+        # An imported ticket: last updated long ago, and no comment in the file yet. It is the 8th ticket row.
+        self.writer.write(
+            tickets.table,
+            tickets.columns,
+            [{"id": 16, "status": "open", "requester_id": 1, "updated_at": "2024-01-01T10:00:00Z"}],
+        )
+        before = stamp("2024-02-01T00:00:00")
+        found = ready.classify(self.writer.db, before, self.profile, 100, checked=7)
+        self.assertEqual((found["ready"], found["waiting"]), ([10], 2))
+        found = ready.classify(self.writer.db, before, self.profile, 100, checked=8)
+        self.assertEqual((found["ready"], found["waiting"]), ([10, 16], 1))
+
     def test_a_missing_user_no_longer_parks_a_ticket_when_relaxed(self):
         found = ready.classify(self.writer.db, stamp("2024-02-01T00:00:00"), self.profile, 100, relax_users=True)
         self.assertIn(12, found["ready"])
