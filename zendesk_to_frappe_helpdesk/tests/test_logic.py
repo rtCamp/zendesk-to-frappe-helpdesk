@@ -692,6 +692,36 @@ class TestViewFilters(UnitTestCase):
         category = {"field": f"custom_fields_{DUMMY.category_field}", "operator": "is", "value": "payout"}
         self.assertEqual(self.filters(category), {"ticket_type": "Payout"})
 
+    def test_present_and_not_present_filter_on_whether_the_field_is_set(self):
+        def condition(field, operator, value=None):
+            return {"field": field, "operator": operator, "value": value}
+
+        category = f"custom_fields_{DUMMY.category_field}"
+        self.assertEqual(self.filters(condition(category, "present")), {"ticket_type": ["is", "set"]})
+        self.assertEqual(self.filters(condition(category, "not_present")), {"ticket_type": ["is", "not set"]})
+        with patch.object(targets, "extended", return_value=True):
+            self.assertEqual(
+                self.filters(condition("custom_fields_500", "present")), {TRIAGE["sentiment"]: ["is", "set"]}
+            )
+        self.assertEqual(self.filters(condition("current_tags", "present")), {"_user_tags": ["is", "set"]})
+        self.assertEqual(self.filters(condition("assignee_id", "present")), {"_assign": ["is", "set"]})
+        self.assertEqual(self.filters(condition("assignee_id", "not_present")), {"_assign": ["is", "not set"]})
+        # "Present" adds nothing to a value on the same field; "not present" and a value cannot both hold.
+        payout = condition(category, "is", "payout")
+        self.assertEqual(self.filters(condition(category, "present"), payout), {"ticket_type": "Payout"})
+        self.assertIsNone(self.filters(condition(category, "not_present"), payout))
+        self.assertIsNone(self.filters(condition(category, "present"), condition(category, "not_present")))
+        # A field that was not migrated, or has no Helpdesk filter, still goes to manual review.
+        for untranslatable in (
+            condition("custom_fields_501", "present"),
+            condition("due_at", "present"),
+            condition("organization_id", "not_present"),
+            condition("via_id", "present"),
+        ):
+            self.assertIsNone(self.filters(untranslatable), untranslatable)
+        with patch.object(frappe.db, "exists", return_value=False):
+            self.assertEqual(self.migration().validate_filters({"ticket_type": ["is", "set"]}), [])
+
     def test_personal_views_keep_their_owner(self):
         migration = self.migration()
         with (

@@ -78,6 +78,8 @@ OPERATOR_TRANSLATION = {
 }
 POSITIVE_OPERATORS = {"=", "in"}
 NEGATIVE_OPERATORS = {"!=", "not in"}
+# Zendesk "present" and "not present": the field has a value, or has none.
+PRESENCE_OPERATORS = {"present": "set", "not_present": "not set"}
 
 # Zendesk "less than N hours" -> the Frappe timespan closest to the last N hours. A Frappe timespan is a range
 # of whole days: "today" starts at midnight, "last 7 days" seven days before today, and "last week" is the
@@ -273,6 +275,8 @@ class ViewsMigration(ZendeskMigrationBase):
             raise Untranslatable(f"satisfaction_score {value!r}: only good and bad have a rating")
         if field in NO_FILTER_CONDITION_FIELDS:
             raise Untranslatable(f"{field}: no Helpdesk filter")
+        if raw_op in PRESENCE_OPERATORS:
+            return self._presence_filter(field, raw_op), None
         if field.startswith("custom_fields_"):
             return self._custom_field_filter(field.removeprefix("custom_fields_"), raw_op, value)
         if field == "current_tags":
@@ -382,6 +386,33 @@ class ViewsMigration(ZendeskMigrationBase):
             raise Untranslatable(f"{field}: no Helpdesk status")
         return [("status", "=", status), (targets.STATUS_CHANGED_ON, "timespan", timespan)], warning
 
+    def _presence_filter(self, field, raw_op):
+        """A filter for "*field* is present" or "not present", on the Helpdesk field it was migrated to."""
+        if field.startswith("custom_fields_"):
+            target = self._custom_field_target(field.removeprefix("custom_fields_"))
+        elif field == "current_tags":
+            target = "_user_tags"
+        else:
+            target = VIEW_CONDITION_FIELD_MAP.get(field)
+            if not target:
+                raise Untranslatable(f"{field} {raw_op}: no Helpdesk filter")
+        if target == "_assign":
+            # The `_assign` filter is built from its users: none means "unassigned".
+            return ("_assign", "!=" if raw_op == "present" else "=", "")
+        return (target, "is", PRESENCE_OPERATORS[raw_op])
+
+    def _custom_field_target(self, field_id):
+        """The HD Ticket field a Zendesk custom field was migrated to. Raises Untranslatable when it was not."""
+        triage_field = targets.TRIAGE_SOURCE_FIELDS.get(self.ticket_field_keys.get(field_id))
+        if triage_field:
+            if not targets.extended():
+                raise Untranslatable(f"AI triage filter: {targets.SKIP_REASON}")
+            return triage_field
+        target = active_profile().ticket_field_target(field_id)
+        if not target:
+            raise Untranslatable(f"custom field {field_id}: not migrated")
+        return target
+
     def _custom_field_filter(self, field_id, raw_op, value):
         from zendesk_to_frappe_helpdesk.zendesk_migration.rule_translation import RuleTranslator
         from zendesk_to_frappe_helpdesk.zendesk_migration.rule_translation import (
@@ -391,23 +422,16 @@ class ViewsMigration(ZendeskMigrationBase):
         op = OPERATOR_TRANSLATION.get(raw_op)
         if op not in ("=", "!="):
             raise Untranslatable(f"custom field {field_id} {raw_op}")
-        key = self.ticket_field_keys.get(field_id)
-        triage_field = targets.TRIAGE_SOURCE_FIELDS.get(key)
-        if triage_field:
-            if not targets.extended():
-                raise Untranslatable(f"AI triage filter: {targets.SKIP_REASON}")
+        target = self._custom_field_target(field_id)
+        if target in targets.TRIAGE_SOURCE_FIELDS.values():
             try:
-                mapped = RuleTranslator._triage_value(triage_field, value)
+                mapped = RuleTranslator._triage_value(target, value)
             except RuleUntranslatable as e:
                 raise Untranslatable(str(e)) from e
-            return (triage_field, op, mapped), None
-        profile = active_profile()
-        target = profile.ticket_field_target(field_id)
+            return (target, op, mapped), None
         if target == "ticket_type":
-            return ("ticket_type", op, profile.ticket_type(value)), None
-        if target:
-            return (target, op, custom_fields.ticket_value(self.ticket_fields.get(field_id), value)), None
-        raise Untranslatable(f"custom field {field_id}: not migrated")
+            return ("ticket_type", op, active_profile().ticket_type(value)), None
+        return (target, op, custom_fields.ticket_value(self.ticket_fields.get(field_id), value)), None
 
     def merge_all(self, conds):
         """AND-merge the conditions on each field into one filter per field."""
@@ -417,6 +441,17 @@ class ViewsMigration(ZendeskMigrationBase):
                 merged[field] = (op, value)
                 continue
             prev_op, prev_value = merged[field]
+            if (prev_op, prev_value) == (op, value):
+                continue
+            if "is" in (prev_op, op):
+                # "Is set" adds nothing to a filter on a value, and anything else has no single filter.
+                presence, other = (
+                    ((prev_op, prev_value), (op, value)) if prev_op == "is" else ((op, value), (prev_op, prev_value))
+                )
+                if presence[1] == "set" and other[0] in POSITIVE_OPERATORS and "" not in _as_list(other[1]):
+                    merged[field] = other
+                    continue
+                raise FilterConflict(f"{field}: cannot AND-merge {prev_op} {prev_value} and {op} {value}")
             if prev_op in POSITIVE_OPERATORS and op in POSITIVE_OPERATORS:
                 prev_values = _as_list(prev_value)
                 new_values = _as_list(value)
@@ -554,6 +589,8 @@ class ViewsMigration(ZendeskMigrationBase):
         for field, entry in filters.items():
             if isinstance(entry, list) and len(entry) == 2:
                 op, filter_value = entry
+                if op == "is":
+                    continue  # "is set" or "is not set" names no value.
                 if isinstance(filter_value, list):
                     values = filter_value
                 elif isinstance(filter_value, str) and op in ("in", "not in"):
