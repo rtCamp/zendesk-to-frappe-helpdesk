@@ -11,7 +11,8 @@ an Airbyte export. Zendesk pages in three ways, and a stream's `paging` names wh
   API) gives in the past. A later pull starts after that time and never sees such comments, so once the export
   has caught up, the comments stream reads, one ticket at a time, the comments of every pulled ticket that lacks
   its first comment, the description made with the ticket. The saved `checked` is the last ticket so looked at,
-  by its place in the pull file, so each ticket is looked at once.
+  by its place in the pull file, so each ticket is looked at once, and `looking` says the lookups were under way,
+  so a pull that resumes carries on with them rather than reading the export again.
 - "links": cursor pagination (`page[size]`, `links.next`). With a `since` field the stream asks only for
   records from the newest one it has (`start_time`). Without one it is read whole on every pull, and its
   table starts again.
@@ -182,6 +183,9 @@ def pages(
         start = int(state.get("start_time") or 0)
         backfill = uncommented is not None and stream.entity == "comments"
         checked = int(state.get("checked") or 0)
+        if backfill and state.get("looking"):
+            yield from backfill_comments(client, uncommented, start, checked)
+            return
         while True:
             data = client.get(stream.path, {"start_time": start, "per_page": stream.per_page, **stream.params})
             done = bool(data.get("end_of_stream", True))
@@ -191,11 +195,11 @@ def pages(
             end = int(data.get("end_time") or start)
             following = end if end > start else start + 1
             start = end if done else following
-            yield (
-                stream.rows(data),
-                ({"start_time": start, "checked": checked} if backfill else {"start_time": start}),
-                (done and not backfill),
-            )
+            if not backfill:
+                yield stream.rows(data), {"start_time": start}, done
+            else:
+                looking = {"looking": True} if done else {}
+                yield stream.rows(data), {"start_time": start, "checked": checked, **looking}, False
             if done:
                 break
         if backfill:
@@ -248,7 +252,7 @@ def backfill_comments(client, uncommented, start: int, checked: int) -> Iterator
         rows = [row for _seq, ticket in batch for row in ticket_comments(client, ticket)]
         done = len(batch) < TICKETS_PER_PAGE
         checked = upto if done else batch[-1][0]
-        yield rows, {"start_time": start, "checked": checked}, done
+        yield rows, {"start_time": start, "checked": checked, **({} if done else {"looking": True})}, done
         if done:
             return
 

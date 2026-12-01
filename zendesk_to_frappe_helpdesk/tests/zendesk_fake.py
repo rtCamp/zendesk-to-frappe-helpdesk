@@ -155,6 +155,9 @@ class FakeZendesk:
     def list_page(self, path: str, query: dict) -> dict:
         table, key, since = LISTS[path]
         rows = self.tables[table]
+        if since:
+            # Zendesk's time-based exports list records in time order; the dummy export holds them by ticket.
+            rows = sorted(rows, key=lambda row: seconds(row.get(since)))
         if since and query.get("start_time"):
             rows = [row for row in rows if seconds(row.get(since)) >= int(query["start_time"])]
         size = int(query.get("page[size]", 100))

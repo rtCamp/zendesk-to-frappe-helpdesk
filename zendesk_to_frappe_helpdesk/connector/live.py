@@ -582,7 +582,7 @@ class Conductor:
                 saved = json.loads(row.cursor) if row.cursor else {}
                 for key in ("file", "complete_before"):
                     saved.pop(key, None)
-                self.passes[entity] = [streams.pages(self.api, stream, saved, uncommented=self.uncommented), None]
+                self.passes[entity] = [streams.pages(self.api, stream, saved, self.tickets, self.uncommented), None]
                 if row.status != "Running":
                     row.update({"status": "Running", "started_on": row.started_on or now()})
                     if stream.counted and not row.planned:
@@ -632,6 +632,10 @@ class Conductor:
                 self.next_pass[entity] = time.monotonic() + POLL.get(entity, 600)
             return done
 
+    def tickets(self, since: int, ticket: int, limit: int) -> list:
+        """The pulled tickets after (*since*, *ticket*), for the streams read one ticket at a time."""
+        return self.writer.updated_after(streams.by_entity("tickets").table, since, ticket, limit)
+
     def uncommented(self, after: int, upto: int | None, limit: int) -> tuple[list, int]:
         tickets, comments = streams.by_entity("tickets").table, streams.by_entity("comments").table
         return self.writer.uncommented_tickets(tickets, comments, after, upto, limit)
@@ -661,6 +665,12 @@ class Conductor:
             saved["complete_before"] = max(int(state["since"]) - 1, int(before or 0), reached or 0)
         elif stream.paging == "links":
             saved["complete_before"] = reached if done else before
+        elif stream.paging == "tickets":
+            # Read one pulled ticket at a time, in update order: every ticket updated before the last one read is
+            # in, and at the end of a pass, the last one too. Zendesk's clock says nothing about tickets the pull
+            # file did not hold yet, so the pass's start is not used.
+            since = int(state.get("since") or 0)
+            saved["complete_before"] = max(since + 1 if done else since, int(before or 0))
         row.update({"cursor": json.dumps(saved), "ok": (row.ok or 0) + len(records)})
         if reached := streams.through(records):
             reached = convert_utc_to_system_timezone(get_datetime(reached)).replace(tzinfo=None)

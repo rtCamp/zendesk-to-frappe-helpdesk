@@ -591,12 +591,26 @@ class TestCommentBackfill(UnitTestCase):
             return [(3, 7), (5, 8)], 9
 
         pages = list(streams.pages(Api(), stream, {"start_time": 400, "checked": 2}, uncommented=uncommented))
-        self.assertEqual(pages[0], ([], {"start_time": 500, "checked": 2}, False))
+        self.assertEqual(pages[0], ([], {"start_time": 500, "checked": 2, "looking": True}, False))
         rows, state, done = pages[-1]
         self.assertEqual((state, done), ({"start_time": 500, "checked": 9}, True))
         self.assertEqual(rows, [{"id": 1, "body": "hi", "via": None, "ticket_id": 7}])
         self.assertEqual(asked, ["tickets/7/comments.json", "tickets/8/comments.json"])
         self.assertEqual(calls, [(2, None)])
+
+    def test_a_resumed_pull_carries_on_with_the_lookups(self):
+        stream = streams.by_entity("comments")
+        asked = []
+
+        class Api:
+            def get(self, url, params=None):
+                asked.append(url)
+                return {"comments": [], "meta": {"has_more": False}}
+
+        state = {"start_time": 500, "checked": 2, "looking": True}
+        pages = list(streams.pages(Api(), stream, state, uncommented=lambda after, upto, limit: ([(4, 7)], 9)))
+        self.assertEqual(pages, [([], {"start_time": 500, "checked": 9}, True)])
+        self.assertEqual(asked, ["tickets/7/comments.json"])  # Not the export again.
 
     def test_without_a_lookup_the_export_alone_is_read(self):
         stream = streams.by_entity("comments")
