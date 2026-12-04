@@ -13,7 +13,7 @@ dependencies = [
     "psycopg2-binary==2.9.13",
     "duckdb==1.4.5",  # Must stay within the duckdb release range Frappe itself requires.
     "requests==2.33.1",
-    "PyYAML==6.0.3",
+    "PyYAML==6.0.4",
     # "frappe~=16.0.0" # Installed and managed by bench.
 ]
 
