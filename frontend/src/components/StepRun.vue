@@ -1,0 +1,108 @@
+<template>
+  <div v-if="!run" class="text-p-base text-ink-gray-5">No run yet.</div>
+  <template v-else>
+    <section class="flex flex-col gap-4">
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="font-mono text-lg font-semibold text-ink-gray-9">{{ run.name }}</span>
+        <Badge :theme="THEMES[status]" :label="status" />
+        <span class="ms-auto tabular-nums text-ink-gray-5">{{ clock(elapsed) }}{{ live ? "" : " total" }}</span>
+      </div>
+      <div class="flex items-center gap-3">
+        <Progress class="flex-1" :value="pct" size="sm" />
+        <span class="w-10 text-right tabular-nums text-ink-gray-5">{{ pct }}%</span>
+      </div>
+      <RunActivity :run="run" kind="run" />
+
+      <div class="overflow-x-auto rounded-lg border border-outline-gray-2">
+        <table class="w-full min-w-[720px] text-left">
+          <thead class="bg-surface-gray-1 text-p-sm text-ink-gray-5">
+            <tr>
+              <th v-for="[label, classes] in HEADERS" :key="label" class="px-3.5 py-2 font-normal" :class="classes">{{ label }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="step in run.steps" :key="step.step" class="border-t border-outline-gray-1 text-base">
+              <td class="px-3.5 py-2 tabular-nums text-ink-gray-5">{{ step.idx }}</td>
+              <td class="px-3.5 py-2 font-mono text-p-sm text-ink-gray-8">{{ step.source }}</td>
+              <td class="px-3.5 py-2 text-ink-gray-8">{{ step.target }}</td>
+              <td class="px-3.5 py-2"><Badge :theme="THEMES[stepStatus(run, step)]" :label="stepStatus(run, step)" /></td>
+              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-8">{{ fmt(step.ok) }}</td>
+              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-6">{{ fmt(step.skipped) }}</td>
+              <td class="px-3.5 py-2 text-right tabular-nums" :class="step.failed ? 'text-ink-red-8' : 'text-ink-gray-6'">
+                {{ fmt(step.failed) }}
+              </td>
+              <td class="px-3.5 py-2 text-right tabular-nums text-ink-gray-5">{{ step.seconds ? `${step.seconds} s` : "" }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section v-if="!live && reconciliation" class="flex flex-col gap-4 border-t border-outline-gray-1 pt-6">
+      <h2 class="text-lg font-semibold text-ink-gray-9">Reconciliation</h2>
+      <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatTile label="Missing in Helpdesk" :value="fmt(missing)" />
+        <StatTile
+          label="Sampled tickets differing"
+          :value="`${fmt(differ('tickets'))} / ${fmt(reconciliation.samples?.tickets?.checked)}`"
+        />
+        <StatTile
+          label="Sampled customers differing"
+          :value="`${fmt(differ('customers'))} / ${fmt(reconciliation.samples?.customers?.checked)}`"
+        />
+        <StatTile label="Errors logged" :value="fmt(run.errors)" />
+      </div>
+      <div class="flex flex-wrap gap-2">
+        <Button v-if="S.server.site.essentials" variant="solid" label="Enable rules" :disabled="!!S.busy" @click="actions.rulesOn" />
+        <Button label="Set customer from contact" :disabled="!!S.busy" @click="actions.autoCustomer" />
+        <Button
+          variant="outline"
+          icon-left="lucide-download"
+          label="Report"
+          :link="`/api/method/zendesk_to_frappe_helpdesk.api.download_report?name=${encodeURIComponent(run.name)}`"
+        />
+        <Button variant="outline" icon-right="lucide-external-link" label="Open Helpdesk" link="/helpdesk" />
+      </div>
+    </section>
+  </template>
+</template>
+
+<script setup>
+import { Badge, Button, Progress } from "frappe-ui";
+import { computed } from "vue";
+import { S, THEMES, actions, clock, fmt, run, runLive, statusLabel, stepStatus } from "../connector";
+import RunActivity from "./RunActivity.vue";
+import StatTile from "./StatTile.vue";
+
+const HEADERS = [
+  ["#", "w-10"],
+  ["Source", ""],
+  ["Target", ""],
+  ["Status", "w-28"],
+  ["OK", "w-20 text-right"],
+  ["Skipped", "w-20 text-right"],
+  ["Failed", "w-20 text-right"],
+  ["Time", "w-20 text-right"],
+];
+
+const live = runLive;
+const status = computed(() => statusLabel(run.value));
+const elapsed = computed(() => (live.value ? run.value.elapsed : run.value.seconds || run.value.elapsed));
+// Each step weighs its planned records, at least 1. A running step counts the records it wrote so far.
+const pct = computed(() => {
+  const steps = run.value.steps;
+  const weight = (step) => Math.max(1, step.planned || 0);
+  const progress = (step) =>
+    step.status === "Running" ? Math.min(weight(step), step.ok || 0) : step.status === "Pending" ? 0 : weight(step);
+  const total = steps.reduce((sum, step) => sum + weight(step), 0);
+  const completed = steps.reduce((sum, step) => sum + progress(step), 0);
+  return total ? Math.round((completed / total) * 100) : 0;
+});
+const reconciliation = computed(() =>
+  Object.keys(run.value.reconciliation || {}).length ? run.value.reconciliation : null
+);
+const missing = computed(() =>
+  Object.values(reconciliation.value?.missing || {}).reduce((sum, count) => sum + count, 0)
+);
+const differ = (kind) => (reconciliation.value?.samples?.[kind]?.mismatches || []).length;
+</script>

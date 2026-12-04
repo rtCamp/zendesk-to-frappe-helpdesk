@@ -1,0 +1,7 @@
+# Answers to init's open questions for the dummy export (tests/fixtures/dummy.yaml is built from them).
+attachments.file_url: "/private/files/zendesk/{id}/{file_name}"
+views.custom_columns:
+  "47391813694107": ticket_type
+ai.sub_intents:
+  account_questions: "Account Questions"
+  missing_account: "Missing account"
