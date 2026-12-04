@@ -185,7 +185,7 @@ const API = [
   ["zendesk_email", "Zendesk admin email", "text"],
   ["zendesk_token", "Zendesk API token", "password"],
 ];
-const URL_FIELD = ["zendesk_url", "Account URL, such as https://acme.zendesk.com", "text"];
+const URL_FIELD = ["zendesk_url", "Account URL, such as https://example.zendesk.com", "text"];
 const ACCOUNT = [URL_FIELD, ...API];
 const OAUTH_FIELDS = [
   URL_FIELD,

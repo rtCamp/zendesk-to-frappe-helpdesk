@@ -42,7 +42,7 @@ SOURCE = {
 
 # The test profile, built by `init` from the dummy export (see fixtures/dummy_answers.yaml).
 DUMMY_PROFILE = os.path.join(os.path.dirname(__file__), "fixtures", "dummy.yaml")
-EXTENDED_SKIP_MESSAGE = "install frappe_helpdesk_essentials on zdtest-hdx.localhost first"
+EXTENDED_SKIP_MESSAGE = "install frappe_helpdesk_essentials on the test site first"
 SKIP_MESSAGE = "start zendesk-dummy-pg first: the dummy Zendesk Postgres is not reachable ({})"
 
 

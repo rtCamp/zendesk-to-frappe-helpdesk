@@ -139,7 +139,7 @@ class TestAttachmentCopy(StepTestCase):
         migration = self.migration()
         migration.config = {"zendesk": {"email": "agent@example.test", "token": "test-token"}}
         self.assertEqual(
-            migration.auth_for("https://acme.zendesk.com/attachments/token/x/?name=a.png"),
+            migration.auth_for("https://example.zendesk.com/attachments/token/x/?name=a.png"),
             ("agent@example.test/token", "test-token"),
         )
         self.assertIsNone(migration.auth_for(f"{self.base}/ok"))

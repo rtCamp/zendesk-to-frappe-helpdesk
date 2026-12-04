@@ -12,7 +12,7 @@ the comparison.
 Random document names are made deterministic while the migration runs. Link columns that hold them,
 such as a ticket's customer or a rule's parent, are therefore compared too.
 
-    bench --site zdtest-stock.localhost execute zendesk_to_frappe_helpdesk.tests.fingerprint.record --kwargs "{'force': True}"
+    bench --site $SITE execute zendesk_to_frappe_helpdesk.tests.fingerprint.record --kwargs "{'force': True}"
 """
 
 import hashlib

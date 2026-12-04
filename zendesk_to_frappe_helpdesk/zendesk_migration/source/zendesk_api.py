@@ -44,7 +44,7 @@ def account_url(value: str) -> str:
     The scheme is https unless the URL gives another."""
     value = (value or "").strip().rstrip("/")
     if not value:
-        raise Refused("Set the Zendesk account URL, such as https://acme.zendesk.com.")
+        raise Refused("Set the Zendesk account URL, such as https://example.zendesk.com.")
     url = urlparse(value if "://" in value else f"https://{value}")
     host = url.hostname or ""
     if "." not in host:

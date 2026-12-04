@@ -22,7 +22,7 @@ from zendesk_to_frappe_helpdesk.zendesk_migration.source import zendesk_api
 
 from .test_connector import FakeSettings
 
-BASE = "https://acme.zendesk.com"
+BASE = "https://example.zendesk.com"
 ORIGIN = "https://support.acme.test"
 
 
@@ -77,11 +77,11 @@ class TestSignIn(OAuthCase):
 
         def get(url, headers=None, timeout=None):
             self.assertEqual(headers["Authorization"], "Bearer access-1")
-            return Answer(200, {"user": {"name": "Aryan", "email": "admin@acme.test", "role": "admin"}})
+            return Answer(200, {"user": {"name": "Acme Admin", "email": "admin@acme.test", "role": "admin"}})
 
         with patch.object(oauth.requests, "post", post), patch.object(oauth.requests, "get", get):
             user = oauth.finish("the-code", state)
-        self.assertEqual(user, "Aryan (admin@acme.test)")
+        self.assertEqual(user, "Acme Admin (admin@acme.test)")
         url, body = posted[0]
         self.assertEqual(url, f"{BASE}/oauth/tokens")
         self.assertEqual((body["grant_type"], body["code"], body["scope"]), ("authorization_code", "the-code", "read"))
@@ -91,7 +91,7 @@ class TestSignIn(OAuthCase):
             raw = f.read()
         self.assertNotIn("access-1", raw)  # Encrypted at rest.
         self.assertEqual(oauth.stored()["access_token"], "access-1")
-        self.assertEqual(oauth.status(), {"signed_in": True, "user": "Aryan (admin@acme.test)"})
+        self.assertEqual(oauth.status(), {"signed_in": True, "user": "Acme Admin (admin@acme.test)"})
         self.assertIsNone(frappe.cache.get_value(oauth.STATE_KEY + state))  # A state works once.
 
     def test_a_public_client_signs_in_without_a_secret(self):
@@ -240,11 +240,11 @@ class TestAttachmentsAndSettings(OAuthCase):
         step.config = {"zendesk": {"auth": oauth.OAUTH}}
         step.profile = SimpleNamespace(get=lambda *a, default=None: default)
         step.access_token = "access-1"
-        sign = step.auth_for("https://acme.zendesk.com/attachments/token/abc")
+        sign = step.auth_for("https://example.zendesk.com/attachments/token/abc")
         request = sign(SimpleNamespace(headers={}))
         self.assertEqual(request.headers["Authorization"], "Bearer access-1")
         self.assertIsNone(step.auth_for("https://files.example.test/abc"))
-        self.assertIsNone(step.auth_for("http://acme.zendesk.com/abc"))
+        self.assertIsNone(step.auth_for("http://example.zendesk.com/abc"))
 
     def test_changing_the_account_or_client_forgets_the_sign_in(self):
         oauth.store({"access_token": "a", "refresh_token": "r", "expires_at": time.time() + 3600, "account": BASE})

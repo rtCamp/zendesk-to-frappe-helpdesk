@@ -124,7 +124,7 @@
    "label": "Zendesk API"
   },
   {
-   "description": "Such as https://acme.zendesk.com",
+   "description": "Such as https://example.zendesk.com",
    "fieldname": "zendesk_url",
    "fieldtype": "Data",
    "label": "Account URL"
@@ -284,7 +284,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-01 12:00:00.000000",
+ "modified": "2026-12-04 10:30:46.000000",
  "modified_by": "Administrator",
  "module": "Zendesk to Frappe Helpdesk",
  "name": "Zendesk Migration Settings",

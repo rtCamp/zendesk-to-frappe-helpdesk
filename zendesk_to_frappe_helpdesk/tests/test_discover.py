@@ -67,12 +67,12 @@ def questions(suggestions) -> set[str]:
 class TestInitDerivations(UnitTestCase):
     def test_hosts_come_from_active_brands(self):
         brands = [
-            {"subdomain": "acme", "host_mapping": "help.acme.test", "active": True, "deleted": False},
-            {"subdomain": "acme-old", "host_mapping": None, "active": True, "deleted": True},
-            {"subdomain": "acme", "host_mapping": None, "active": True, "deleted": False},
+            {"subdomain": "example", "host_mapping": "help.acme.test", "active": True, "deleted": False},
+            {"subdomain": "example-old", "host_mapping": None, "active": True, "deleted": True},
+            {"subdomain": "example", "host_mapping": None, "active": True, "deleted": False},
         ]
         suggested = build_suggestions(inventory(brands=brands), SITE, "acme")
-        self.assertEqual(suggested.profile["zendesk"]["hosts"], ["acme.zendesk.com", "help.acme.test"])
+        self.assertEqual(suggested.profile["zendesk"]["hosts"], ["example.zendesk.com", "help.acme.test"])
         self.assertNotIn("zendesk.hosts", questions(suggested))
         self.assertIn("zendesk.hosts", questions(build_suggestions(inventory(), SITE, "acme")))
 
